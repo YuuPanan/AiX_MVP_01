@@ -64,6 +64,23 @@ def check(page, entry, client, *, operator=False):
 
     page.route("**/*", respond)
     page.goto("http://127.0.0.1" + entry)
+    if not operator:
+        page.locator('a[href="#register"]').tap()
+        invitation = page.locator('[data-auth="accept-invitation"]')
+        toggle = page.locator(".auth-form summary")
+        toggle.tap()
+        invitation.locator("button").tap()
+        expect(invitation.locator("[name=email]")).to_be_focused()
+        toggle.evaluate("el => el.scrollIntoView({block: 'center'})")
+        assert toggle.evaluate("""el => {
+          const r = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+        }""")
+        expect(invitation.get_by_role("alert")).to_contain_text("邮箱")
+        toggle.tap()
+        expect(invitation).to_be_hidden()
+        page.locator('a[href="#login"]').tap()
+        expect(page.locator("[data-auth=login]")).to_be_visible()
     page.locator("[name=email]").fill("buyer@example.test")
     page.locator("[name=password]").fill("fixture-password")
     page.locator(".auth-reveal").click()

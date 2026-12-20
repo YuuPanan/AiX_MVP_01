@@ -170,6 +170,28 @@ function bind(form, action) {
   error.setAttribute("role", "alert");
   error.hidden = true;
   form.append(error);
+  if (form.dataset.auth) {
+    // WebKit's validation bubble can cover the invitation toggle on narrow screens.
+    form.addEventListener("invalid", (event) => {
+      event.preventDefault();
+      const field = event.target;
+      if (field !== form.querySelector("input:invalid")) return;
+      error.textContent = {
+        email: "请输入有效的邮箱地址。",
+        password: "请输入 12 至 128 个字符的密码。",
+        invitation_code: "请输入邀请码。",
+      }[field.name] ?? field.validationMessage;
+      (field.closest(".auth-password") ?? field.closest("label")).after(error);
+      error.hidden = false;
+      field.focus();
+      field.scrollIntoView({ block: "center" });
+    }, true);
+    form.addEventListener("input", (event) => {
+      if (!event.target.name || !error.nextElementSibling) return;
+      error.hidden = true;
+      form.append(error);
+    });
+  }
   let busy = false;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
