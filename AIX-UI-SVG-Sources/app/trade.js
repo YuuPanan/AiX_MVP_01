@@ -444,7 +444,11 @@ async function renderRfq(ctx, id) {
       <button type="submit" class="secondary">拒绝询价</button>
     </form></details>` : ""}
   </div>`);
-  panel.querySelector("[data-refresh-quotes]").addEventListener("click", () => { void ctx.refresh(); });
+  const refreshQuotes = () => {
+    ctx.notify("");
+    return ctx.refresh();
+  };
+  panel.querySelector("[data-refresh-quotes]").addEventListener("click", refreshQuotes);
   const quote = panel.querySelector("[data-quote]");
   if (quote) {
     const total = quote.querySelector("[data-quote-total]");
@@ -486,7 +490,7 @@ async function renderRfq(ctx, id) {
         order = await post(ctx, `/quotes/${itemId(form.dataset.acceptQuote)}/accept`);
       } catch (error) {
         if (![403, 404, 409, 503].includes(error.status)) throw error;
-        ctx.showNotice("暂无法确认报价", error.message, "刷新报价", () => ctx.refresh());
+        ctx.showNotice("暂无法确认报价", error.message, "刷新报价", refreshQuotes);
         return;
       }
       ctx.notify("报价已确认，等待运营归档合同。");

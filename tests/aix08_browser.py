@@ -141,7 +141,10 @@ def create_order(buyer, seller, ops, sku, evidence_dir, *, verify_pause, mobile=
     offered = submit(seller, "发送报价", "/quotes", 201).json()
     assert Decimal(expected[0].replace(",", "")) == Decimal(str(offered["amount"]))
     assert expected[1] == offered["snapshot"]["currency"]
+    expect(buyer.locator("#notice")).to_contain_text("等待供应商报价")
     button(buyer, "刷新报价").click()
+    expect(button(buyer, "确认报价并生成订单")).to_be_visible()
+    expect(buyer.locator("#notice")).to_be_hidden()
     order = submit(buyer, "确认报价并生成订单", "/accept").json()
     assert Decimal(str(order["amount"])) == Decimal(str(offered["amount"]))
     order_id = order["id"]
@@ -171,11 +174,13 @@ def verify_credit(buyer, seller, ops, order, evidence_dir):
     expect(button(buyer, "确认合同")).to_be_visible()
     expect(buyer.get_by_text(instructions, exact=True)).to_have_count(0)
     submit(buyer, "确认合同", "/contract/confirm")
+    expect(buyer.locator("#notice")).to_have_text("合同已确认")
     expect(buyer.get_by_text("等待供应方确认合同。", exact=False)).to_be_visible()
     expect(buyer.get_by_text(instructions, exact=True)).to_have_count(0)
     submit(seller, "确认合同", "/contract/confirm")
     button(buyer, "刷新订单").click()
     buyer.get_by_text(instructions, exact=True).first.wait_for()
+    expect(buyer.locator("#notice")).to_be_hidden()
     with buyer.expect_download() as contract_download:
         button(buyer, "下载当前合同").click()
     assert contract_download.value.path().read_bytes() == contract_bytes

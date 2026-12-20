@@ -1170,7 +1170,10 @@ async function renderOrder(ctx, id) {
     };
   }
   updateGuide();
-  panel.querySelector("[data-order-refresh]").onclick = () => { void ctx.refresh(); };
+  panel.querySelector("[data-order-refresh]").onclick = () => {
+    ctx.notify("");
+    void ctx.refresh();
+  };
   const renewalWindow = panel.querySelector("[data-renewal-window]");
   panel.querySelector("[data-blocked-renewal]")?.addEventListener("click", () =>
     ctx.showPurchaseIssue(ctx.purchaseBlocked, "暂无法续单"));
