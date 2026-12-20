@@ -2,7 +2,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844"><g id="Phone 01 Quote Requests" font-family="Inter, Arial, sans-serif"><rect id="Phone 01 Quote Requests Background" width="390" height="844" fill="#FAFAF8" /><g id="Phone 01 Quote Requests Content" transform="scale(0.951220) translate(-92 -188)"><text x="124" y="226" font-size="14" font-weight="700" fill="#111111">9:41</text>
     <path d="M128 268 L118 278 L128 288" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
     <text x="297" y="285" font-size="21" font-weight="700" text-anchor="middle" fill="#111111">Quote Requests</text>
-    <circle cx="464" cy="277" r="10" fill="none" stroke="#111111" stroke-width="2" /><path d="M471 284 L479 292" stroke="#111111" stroke-width="2" />
     <rect x="116" y="310" width="72" height="38" rx="12" fill="#111111" /><text x="152" y="335" font-size="14" text-anchor="middle" fill="#FFFFFF">All</text>
     <rect x="196" y="310" width="86" height="38" rx="12" fill="#F1F1EF" /><text x="239" y="335" font-size="14" text-anchor="middle" fill="#4F4F4B">Pending</text>
     <rect x="290" y="310" width="94" height="38" rx="12" fill="#F1F1EF" /><text x="337" y="335" font-size="14" text-anchor="middle" fill="#4F4F4B">Approved</text>

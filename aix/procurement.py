@@ -7,14 +7,14 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, Numeric, String, UniqueConstraint, func, or_, select, text, update
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Numeric, Select, String, UniqueConstraint, and_, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .audit import AuditLog, audit
-from .catalog import Product, Supplier, get_published_product
+from .catalog import Product, Supplier, SupplierEvidence, get_intake, get_published_product, published_products, require_open_intake
 from .db import DB, Base, utcnow
-from .identity import CurrentUser, Membership, Operator, Organization, User, require_role
+from .identity import CurrentUser, Membership, Operator, Organization, User, require_independent_personal, require_role
 
 router = APIRouter(tags=["procurement"])
 CENT = Decimal("0.01")
@@ -42,6 +42,9 @@ class RFQ(Base):
     buyer_organization_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), index=True)
     supplier_organization_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), index=True)
     product_id: Mapped[str] = mapped_column(ForeignKey("products.id"))
+    reorder_of_order_id: Mapped[str | None] = mapped_column(
+        ForeignKey("orders.id", name="fk_rfqs_reorder_of_order", use_alter=True),
+    )
     quantity: Mapped[Decimal] = mapped_column(Numeric(12, 3))
     requirements: Mapped[str] = mapped_column(String(3000))
     compute_schedule: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
@@ -103,6 +106,7 @@ class Payment(Base):
     verified_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
     verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     bank_credited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    compute_capacity_review: Mapped[str | None] = mapped_column(String(32))
 
 
 class PaymentReceipt(Base):
@@ -152,6 +156,8 @@ class Refund(Base):
     state: Mapped[str] = mapped_column(String(24), default="REQUESTED")
     external_reference: Mapped[str | None] = mapped_column(String(160), unique=True)
     evidence_ref: Mapped[str | None] = mapped_column(String(500))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    capacity_review: Mapped[str | None] = mapped_column(String(12))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -173,6 +179,13 @@ class RFQInput(BaseModel):
     quantity: Quantity | None = None
     requirements: OptionalNotes | None = None
     compute_schedule: ComputeScheduleInput | None = None
+
+
+class ReorderInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    organization_id: ShortText
+    starts_at: AwareDatetime | None = None
 
 
 class RFQView(BaseModel):
@@ -333,6 +346,13 @@ class RefundReview(BaseModel):
 class RefundConfirmation(BaseModel):
     external_reference: ShortText
     evidence_ref: Reference
+    amount: Amount
+    currency: Currency
+
+
+class RefundCapacityReview(BaseModel):
+    evidence_ref: Reference
+    note: Notes
 
 
 class RefundView(RefundInput):
@@ -343,6 +363,8 @@ class RefundView(RefundInput):
     external_reference: str | None
     evidence_ref: str | None
     created_at: datetime
+    confirmed_at: datetime | None
+    capacity_review: Literal["PENDING", "RESOLVED"] | None
 
 
 class StatementView(BaseModel):
@@ -353,6 +375,16 @@ class StatementView(BaseModel):
     verified_paid: Decimal
     verified_refunded: Decimal
     payment_status: str
+    pending_verification: Decimal
+    buyer_title: str | None = None
+
+
+class ImageStatementView(StatementView):
+    billed_images: int
+    image_usage_amount: Decimal
+
+
+BillingStatement = ImageStatementView | StatementView
 
 
 class ComputeReservationSummary(BaseModel):
@@ -365,10 +397,11 @@ class ComputeReservationSummary(BaseModel):
 class OrderDetail(OrderView):
     contract: ContractView | None
     payment: PaymentView | None
-    statement: StatementView
+    statement: BillingStatement
     disputes: list[DisputeView]
     refunds: list[RefundView]
     compute_reservation: ComputeReservationSummary | None
+    compute_capacity_review: str | None
 
 
 class TimelineEvent(BaseModel):
@@ -465,6 +498,32 @@ def require_order_state(order: Order, *states: str) -> None:
         raise HTTPException(409, f"Action unavailable in order state {order.state}")
 
 
+def require_order_authorization(db: Session, order: Order, *, lock: bool = True) -> Product:
+    try:
+        product = get_published_product(db, order.snapshot["product_id"], lock=lock)
+    except HTTPException as error:
+        if error.status_code == 404:
+            raise HTTPException(409, "Order authorization requires operations review") from None
+        raise
+    if (
+        product.supplier_id != order.supplier_id or product.market != order.market
+        or product.version != order.snapshot.get("product_version", product.version)
+        or product.publication_evidence_id != order.snapshot.get("publication_evidence_id", product.publication_evidence_id)
+    ):
+        raise HTTPException(409, "Order authorization requires operations review")
+    return product
+
+
+def order_has_active_authorization(now: datetime):
+    version = Order.snapshot["product_version"].as_integer()
+    evidence_id = Order.snapshot["publication_evidence_id"].as_string()
+    return published_products(now).where(
+        Product.id == Order.snapshot["product_id"].as_string(), Product.supplier_id == Order.supplier_id,
+        Product.market == Order.market, or_(version.is_(None), Product.version == version),
+        or_(evidence_id.is_(None), Product.publication_evidence_id == evidence_id),
+    ).exists()
+
+
 def transition(db: Session, user: User, order: Order, to_state: str, action: str, details: dict | None = None) -> None:
     previous = order.state
     order.state = to_state
@@ -483,10 +542,12 @@ def quote_view(quote: Quote) -> QuoteView:
 
 
 def transaction_snapshot(product: Product, supplier: Supplier, buyer: Organization, seller: Organization,
-                         rfq: RFQ, payload: QuoteInput) -> dict:
+                         rfq: RFQ, payload: QuoteInput, evidence: SupplierEvidence) -> dict:
     snapshot = {
         "product_id": product.id,
         "product_version": product.version,
+        "publication_evidence_id": evidence.id,
+        "publication_evidence_valid_until": evidence.valid_until.isoformat(),
         "name": product.name,
         "market": product.market,
         "specification": product.specification,
@@ -498,9 +559,10 @@ def transaction_snapshot(product: Product, supplier: Supplier, buyer: Organizati
         "tax_and_fees": str(payload.tax_and_fees),
         "buyer_organization_id": buyer.id,
         "buyer_organization_name": buyer.name,
+        "buyer_account_type": "PERSONAL" if buyer.personal_owner_id is not None else "COMPANY",
         "buyer_registration_country": buyer.registration_country,
         "supplier_organization_id": seller.id,
-        "supplier_organization_name": seller.name,
+        "supplier_organization_name": supplier.name if seller.personal_owner_id is not None else seller.name,
         "supplier_registration_country": seller.registration_country,
         "supplier_id": supplier.id,
         "requirements": rfq.requirements,
@@ -511,23 +573,85 @@ def transaction_snapshot(product: Product, supplier: Supplier, buyer: Organizati
     return snapshot
 
 
+def buyer_subject(db: Session, user: User, organization_id: str) -> Organization:
+    subject = db.get(Organization, organization_id)
+    if subject is None:
+        raise HTTPException(404, "Organization not found")
+    if subject.personal_owner_id is None:
+        # Enterprise role changes take this row lock before updating membership.
+        db.refresh(subject, with_for_update={"read": True, "key_share": True})
+    require_role(db, user, organization_id, *BUYERS)
+    return subject
+
+
 @router.post("/rfqs", response_model=RFQView, status_code=201)
 def submit_rfq(payload: RFQInput, db: DB, user: CurrentUser):
-    require_role(db, user, payload.organization_id, *BUYERS)
+    require_independent_personal(db, buyer_subject(db, user, payload.organization_id))
+    require_open_intake(db)
     product = get_published_product(db, payload.product_id, lock=True)
+    return create_rfq(db, user, payload, product)
+
+
+def create_rfq(db: Session, user: User, payload: RFQInput, product: Product, *, source: Order | None = None) -> RFQ:
     quantity, schedule = rfq_quantity_and_schedule(payload, product)
     supplier = db.get(Supplier, product.supplier_id)
     if supplier.organization_id == payload.organization_id:
         raise HTTPException(409, "Buyer and supplier must be different organizations")
+    if source is not None and schedule is not None:
+        from .fulfillment import check_reorder_compute_window
+
+        check_reorder_compute_window(db, product, schedule)
     rfq = RFQ(
         buyer_organization_id=payload.organization_id, supplier_organization_id=supplier.organization_id,
         product_id=product.id, quantity=quantity, requirements=payload.requirements or "", compute_schedule=schedule,
+        reorder_of_order_id=source.id if source is not None else None,
     )
     db.add(rfq)
     db.flush()
-    audit(db, user, "rfq", rfq.id, "rfq.submitted")
+    audit(db, user, "rfq", rfq.id, "rfq.submitted", {"reorder_of_order_id": source.id} if source is not None else None)
     db.commit()
     return rfq
+
+
+def require_matching_reorder_product(source: Order, product: Product) -> None:
+    if (
+        product.id != source.snapshot.get("product_id", product.id) or product.market != source.market
+        or product.supplier_id != source.supplier_id
+        or product.supplier.organization_id != source.supplier_organization_id or product.currency != source.currency
+        or product.specification != source.snapshot.get("specification") or product.unit != source.snapshot.get("unit")
+        or product.service_region != source.snapshot.get("service_region")
+    ):
+        raise HTTPException(409, "Historical product specifications no longer match")
+
+
+@router.post("/orders/{order_id}/reorder", response_model=RFQView, status_code=201)
+def reorder(order_id: str, payload: ReorderInput, db: DB, user: CurrentUser) -> RFQ:
+    source = get_order(db, user, order_id, organization_id=payload.organization_id)
+    if source.buyer_organization_id != payload.organization_id:
+        raise HTTPException(404, "Order not found")
+    require_independent_personal(db, buyer_subject(db, user, source.buyer_organization_id))
+    require_order_state(source, "COMPLETED")
+    require_open_intake(db)
+    prior = db.get(RFQ, source.rfq_id)
+    product = get_published_product(db, prior.product_id, lock=True)
+    require_matching_reorder_product(source, product)
+    historical_schedule = source.snapshot.get("compute_schedule")
+    schedule = None
+    if source.market == "COMPUTE":
+        if historical_schedule is None:
+            raise HTTPException(409, "Historical order has no reusable Compute schedule")
+        if payload.starts_at is None:
+            raise HTTPException(422, "Compute renewal requires a new start time")
+        schedule = ComputeScheduleInput(
+            gpu_count=historical_schedule["gpu_count"], duration_hours=historical_schedule["duration_hours"],
+            starts_at=payload.starts_at,
+        )
+    elif payload.starts_at is not None:
+        raise HTTPException(422, "Start time is only accepted for Compute renewal")
+    return create_rfq(db, user, RFQInput(
+        organization_id=source.buyer_organization_id, product_id=product.id, quantity=prior.quantity,
+        requirements=prior.requirements, compute_schedule=schedule,
+    ), product, source=source)
 
 
 @router.get("/rfqs", response_model=list[RFQView])
@@ -566,12 +690,20 @@ def issue_quote(rfq_id: str, payload: QuoteInput, db: DB, user: CurrentUser):
         require_role(db, user, rfq.supplier_organization_id, *SELLERS)
     if rfq.state not in ("SUBMITTED", "QUOTED"):
         raise HTTPException(409, "RFQ cannot be quoted")
+    require_open_intake(db)
     product = get_published_product(db, rfq.product_id, lock=True)
     validate_quantity(rfq.quantity, product.unit)
     require_future_schedule(rfq.compute_schedule)
+    if rfq.reorder_of_order_id is not None:
+        require_matching_reorder_product(db.get(Order, rfq.reorder_of_order_id), product)
+        if rfq.compute_schedule is not None:
+            from .fulfillment import check_reorder_compute_window
+
+            check_reorder_compute_window(db, product, rfq.compute_schedule)
     if payload.expires_at <= utcnow():
         raise HTTPException(422, "Quote expiration must be in the future")
     supplier = db.get(Supplier, product.supplier_id)
+    evidence = db.get(SupplierEvidence, product.publication_evidence_id)
     buyer = db.get(Organization, rfq.buyer_organization_id)
     seller = db.get(Organization, rfq.supplier_organization_id)
     with localcontext() as context:
@@ -581,7 +713,7 @@ def issue_quote(rfq_id: str, payload: QuoteInput, db: DB, user: CurrentUser):
     if not Decimal("0") < amount < Decimal("1e21"):
         raise HTTPException(422, "Quote total is outside supported currency precision")
     quote = Quote(rfq_id=rfq.id, amount=amount, expires_at=payload.expires_at,
-                  snapshot=transaction_snapshot(product, supplier, buyer, seller, rfq, payload))
+                  snapshot=transaction_snapshot(product, supplier, buyer, seller, rfq, payload, evidence))
     rfq.state = "QUOTED"
     db.add(quote)
     db.flush()
@@ -614,19 +746,31 @@ def accept_quote(quote_id: str, db: DB, user: CurrentUser):
     if rfq_id is None:
         raise HTTPException(404, "Quote not found")
     rfq = get_rfq(db, user, rfq_id, lock=True)
-    require_role(db, user, rfq.buyer_organization_id, *BUYERS)
+    buyer = buyer_subject(db, user, rfq.buyer_organization_id)
     existing = db.scalar(select(Order).where(Order.rfq_id == rfq.id))
     if existing is not None:
         if existing.quote_id == quote_id:
             return existing
         raise HTTPException(409, "A different quote was accepted")
+    require_independent_personal(db, buyer)
+    require_open_intake(db)
     quote = db.get(Quote, quote_id)
-    product = get_published_product(db, rfq.product_id, lock=True)
+    try:
+        product = get_published_product(db, rfq.product_id, lock=True)
+    except HTTPException as error:
+        if error.status_code == 404:
+            raise HTTPException(409, "Quote cannot be accepted because product authorization is no longer valid") from None
+        raise
     if rfq.state != "QUOTED" or quote.state != "SENT" or quote.expires_at <= utcnow():
         raise HTTPException(409, "Quote is no longer available")
     require_future_schedule(quote.snapshot.get("compute_schedule"))
-    if product.version != quote.snapshot["product_version"]:
+    if (
+        product.version != quote.snapshot["product_version"]
+        or product.publication_evidence_id != quote.snapshot.get("publication_evidence_id", product.publication_evidence_id)
+    ):
         raise HTTPException(409, "Product changed after the quote was issued")
+    if rfq.reorder_of_order_id is not None:
+        require_matching_reorder_product(db.get(Order, rfq.reorder_of_order_id), product)
     snapshot = {**quote.snapshot, "quote_id": quote.id, "buyer_accepted_by": user.id, "amount": str(quote.amount)}
     order = Order(buyer_organization_id=rfq.buyer_organization_id, supplier_organization_id=rfq.supplier_organization_id,
                   supplier_id=product.supplier_id, rfq_id=rfq.id, quote_id=quote.id, market=product.market,
@@ -639,6 +783,10 @@ def accept_quote(quote_id: str, db: DB, user: CurrentUser):
     db.flush()
     audit(db, user, "rfq", rfq.id, "quote.accepted", {"quote_id": quote.id, "order_id": order.id})
     audit(db, user, "order", order.id, "order.created", {"quote_id": quote.id, "to_state": order.state})
+    if rfq.reorder_of_order_id is not None and rfq.compute_schedule is not None:
+        from .fulfillment import ensure_compute_reservation
+
+        ensure_compute_reservation(db, order, user)
     db.commit()
     return order
 
@@ -663,27 +811,40 @@ def require_token_calls_settled(db: Session, order: Order) -> None:
         raise HTTPException(409, "Reconcile unresolved Token calls before refunding the order")
 
 
-def statement(order: Order, payment: Payment | None, refunds: list[Refund]) -> StatementView:
+def statement(
+    order: Order, payment: Payment | None, refunds: list[Refund], pending_amount: Decimal | None = None,
+    *, image_usage: tuple[int | None, Decimal | None] | None = None,
+) -> BillingStatement:
     refunded = sum((refund.amount for refund in refunds if refund.state == "PROCESSED"), ZERO)
+    pending = pending_amount if pending_amount is not None and payment is None and order.state == "PAYMENT_PENDING" else ZERO
     if payment is None:
-        status = "UNPAID"
+        status = "PENDING_VERIFICATION" if pending else "UNPAID"
     elif refunded == payment.amount:
         status = "REFUNDED"
-    elif any(refund.state in ("REQUESTED", "APPROVED") for refund in refunds):
+    elif any(refund.state == "APPROVED" for refund in refunds):
+        status = "REFUND_APPROVED"
+    elif any(refund.state == "REQUESTED" for refund in refunds):
         status = "REFUND_REQUESTED"
     elif refunded:
         status = "PARTIALLY_REFUNDED"
     else:
         status = "PAID"
-    return StatementView(order_id=order.id, order_state=order.state, currency=order.currency, amount=order.amount,
-                         verified_paid=payment.amount if payment else ZERO, verified_refunded=refunded,
-                         payment_status=status)
+    fields = dict(order_id=order.id, order_state=order.state, currency=order.currency, amount=order.amount,
+                  verified_paid=payment.amount if payment else ZERO, verified_refunded=refunded,
+                  payment_status=status, pending_verification=pending, buyer_title=order.snapshot.get("buyer_organization_name"))
+    if image_usage is not None:
+        images, amount = image_usage
+        return ImageStatementView(**fields, billed_images=images or 0, image_usage_amount=amount or ZERO)
+    return StatementView(**fields)
 
 
 @router.get("/orders", response_model=list[OrderView])
 def list_orders(db: DB, user: CurrentUser, organization_id: str | None = None, state: ShortText | None = None,
-                limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0)] = 0):
+                limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0)] = 0,
+                rfq_id: ShortText | None = None):
     query = visible_to(select(Order), Order, user, organization_id)
+    if rfq_id is not None:
+        query = query.where(Order.rfq_id == rfq_id)
     if state is not None:
         query = query.where(Order.state == state)
     return db.scalars(query.order_by(Order.created_at.desc(), Order.id).limit(limit).offset(offset)).all()
@@ -699,16 +860,27 @@ def compute_reservation_summary(db: Session, order: Order) -> ComputeReservation
 
 
 def visible_contract(
-    db: Session, order: Order, contract: Contract | None, user: User,
-    reservation: ComputeReservationSummary | None,
+    db: Session, order: Order, contract: Contract | None,
+    reservation: ComputeReservationSummary | None, *, may_read_payment: bool,
 ) -> ContractView | None:
     if contract is None:
         return None
     view = ContractView.model_validate(contract)
-    if user.is_operator or "compute_schedule" not in order.snapshot:
+    if not may_read_payment or contract.buyer_confirmed_at is None or contract.supplier_confirmed_at is None:
+        view.payment_instructions = None
         return view
-    if (order.state != "CANCELLED" and contract.buyer_confirmed_at
-            and contract.supplier_confirmed_at and reservation is not None):
+    product_paused = select(Product.id).join(Product.supplier).where(
+        Product.id == order.snapshot.get("product_id"),
+        or_(Product.paused_at.is_not(None), Supplier.status == "SUSPENDED"),
+    ).exists()
+    if get_intake(db).paused or db.scalar(select(product_paused)):
+        view.payment_instructions = None
+        return view
+    if "compute_schedule" not in order.snapshot:
+        return view
+    payment = db.get(Payment, order.id)
+    if (order.state != "CANCELLED" and reservation is not None
+            and (payment is None or payment.compute_capacity_review is None)):
         if reservation.status in ("CONFIRMED", "PROVISIONED"):
             return view
         if reservation.status == "HELD":
@@ -722,64 +894,76 @@ def visible_contract(
 
 @router.get("/orders/{order_id}", response_model=OrderDetail)
 def read_order(order_id: str, db: DB, user: CurrentUser, organization_id: str | None = None):
-    from .attachments import REF_PREFIX, may_read_private_order_docs
+    from .attachments import may_read_private_order_docs
 
-    order = get_order(db, user, order_id, organization_id=organization_id)
+    # Read the order, receipt and balances before any concurrent payment transition can change them.
+    order = get_order(db, user, order_id, lock=True, organization_id=organization_id)
     contract = db.get(Contract, order.id)
     reservation = compute_reservation_summary(db, order)
     payment = db.get(Payment, order.id)
     refunds = order_refunds(db, order.id)
     disputes = db.scalars(select(Dispute).where(Dispute.order_id == order.id)
                           .order_by(Dispute.created_at, Dispute.id)).all()
+    may_read_payment = may_read_private_order_docs(db, order, user, organization_id)
     visible_payment = payment
-    if payment and payment.bank_credited_at is not None and not user.is_operator:
-        visible_payment = PaymentView.model_validate(payment).model_copy(update={"evidence_ref": None})
     visible_refunds = refunds
-    contract_summary = visible_contract(db, order, contract, user, reservation)
-    if not may_read_private_order_docs(db, order, user, organization_id):
+    if not may_read_payment:
         redacted_references = {"external_reference": None, "evidence_ref": None}
-        if organization_id is not None and contract_summary is not None:
-            contract_summary.payment_instructions = None
-        if payment and (organization_id is not None or payment.evidence_ref.startswith(REF_PREFIX)):
+        if payment:
             visible_payment = PaymentView.model_validate(payment).model_copy(update=redacted_references)
         visible_refunds = [
             RefundView.model_validate(refund).model_copy(update=redacted_references)
-            if organization_id is not None or (refund.evidence_ref or "").startswith(REF_PREFIX) else refund
             for refund in refunds
         ]
+    elif payment and payment.bank_credited_at is not None and not user.is_operator:
+        visible_payment = PaymentView.model_validate(payment).model_copy(update={"evidence_ref": None})
     return {
         **OrderView.model_validate(order).model_dump(),
-        "contract": contract_summary,
+        "contract": visible_contract(db, order, contract, reservation, may_read_payment=may_read_payment),
         "payment": visible_payment,
-        "statement": statement(order, payment, refunds),
+        "statement": read_statement(db, order, payment, refunds),
         "disputes": disputes,
         "refunds": visible_refunds,
         "compute_reservation": reservation,
+        "compute_capacity_review": payment.compute_capacity_review if payment else None,
     }
 
 
 @router.get("/orders/{order_id}/timeline", response_model=list[TimelineEvent])
 def order_timeline(order_id: str, db: DB, user: CurrentUser,
                    limit: Annotated[int, Query(ge=1, le=100)] = 50,
-                   after_id: Annotated[int, Query(ge=0)] = 0):
-    get_order(db, user, order_id)
+                   after_id: Annotated[int, Query(ge=0)] = 0, organization_id: str | None = None):
+    get_order(db, user, order_id, organization_id=organization_id)
     return db.scalars(select(AuditLog).where(AuditLog.entity_type == "order", AuditLog.entity_id == order_id,
                                             AuditLog.id > after_id).order_by(AuditLog.id).limit(limit)).all()
+
+
+def csv_cell(value):
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠")):
+        return "'" + value
+    return value
 
 
 @router.get(
     "/orders/{order_id}/statement.csv", response_class=Response,
     responses={200: {"content": {"text/csv": {"schema": {"type": "string"}}}}},
 )
-def export_order_statement(order_id: str, db: DB, user: CurrentUser) -> Response:
+def export_order_statement(order_id: str, db: DB, user: CurrentUser, organization_id: str | None = None) -> Response:
     # Keep the export consistent with concurrent payment and refund transitions.
-    order = get_order(db, user, order_id, lock=True)
-    record = statement(order, db.get(Payment, order.id), order_refunds(db, order.id))
+    order = get_order(db, user, order_id, lock=True, organization_id=organization_id)
+    record = read_statement(db, order, db.get(Payment, order.id), order_refunds(db, order.id))
     output = StringIO(newline="")
     rows = writer(output)
-    rows.writerow(("order_id", "order_state", "currency", "amount", "verified_paid", "verified_refunded", "payment_status"))
-    rows.writerow((record.order_id, record.order_state, record.currency, format(record.amount, "f"),
-                   format(record.verified_paid, "f"), format(record.verified_refunded, "f"), record.payment_status))
+    columns = ("order_id", "order_state", "currency", "amount", "verified_paid", "verified_refunded",
+               "payment_status", "pending_verification", "buyer_title")
+    values = (record.order_id, record.order_state, record.currency, format(record.amount, "f"),
+              format(record.verified_paid, "f"), format(record.verified_refunded, "f"), record.payment_status,
+              format(record.pending_verification, "f"), csv_cell(record.buyer_title))
+    if isinstance(record, ImageStatementView):
+        columns += ("billed_images", "image_usage_amount")
+        values += (str(record.billed_images), format(record.image_usage_amount, "f"))
+    rows.writerow(columns)
+    rows.writerow(values)
     return Response(
         content=output.getvalue(), media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="aix-statement-{order.id}.csv"'},
@@ -795,7 +979,7 @@ def archive_contract(order_id: str, payload: ContractInput, db: DB, user: Operat
     contract = db.get(Contract, order.id)
     if contract is not None:
         if ContractView.model_validate(contract).model_dump(exclude={"buyer_confirmed_at", "supplier_confirmed_at"}) == payload.model_dump():
-            return contract
+            return visible_contract(db, order, contract, compute_reservation_summary(db, order), may_read_payment=True)
         raise HTTPException(409, "Contract version is already fixed")
     require_order_state(order, "CONTRACT_PENDING")
     attachment = require_order_attachment(db, order, payload.evidence_ref, "CONTRACT")
@@ -809,11 +993,13 @@ def archive_contract(order_id: str, payload: ContractInput, db: DB, user: Operat
     db.add(contract)
     audit(db, user, "order", order.id, "contract.archived", {"version": contract.version, "sha256": contract.sha256})
     db.commit()
-    return contract
+    return visible_contract(db, order, contract, None, may_read_payment=True)
 
 
 @router.post("/orders/{order_id}/contract/confirm", response_model=ContractView)
 def confirm_contract(order_id: str, payload: ContractConfirmation, db: DB, user: CurrentUser):
+    from .attachments import may_read_private_order_docs
+
     order = get_order(db, user, order_id, lock=True)
     if payload.organization_id == order.buyer_organization_id:
         require_role(db, user, payload.organization_id, *BUYERS)
@@ -826,22 +1012,25 @@ def confirm_contract(order_id: str, payload: ContractConfirmation, db: DB, user:
     contract = db.get(Contract, order.id)
     if contract is None:
         raise HTTPException(409, "Archive a contract version before confirming it")
-    if getattr(contract, field) is not None:
-        return visible_contract(db, order, contract, user, compute_reservation_summary(db, order))
-    require_order_state(order, "CONTRACT_PENDING")
-    setattr(contract, field, utcnow())
-    audit(db, user, "order", order.id, "contract.confirmed", {"organization_id": payload.organization_id,
-                                                               "version": contract.version})
-    if contract.buyer_confirmed_at and contract.supplier_confirmed_at:
-        transition(db, user, order, "PAYMENT_PENDING", "payment.awaiting_verification")
-    db.commit()
-    return visible_contract(db, order, contract, user, compute_reservation_summary(db, order))
+    if getattr(contract, field) is None:
+        require_order_state(order, "CONTRACT_PENDING")
+        setattr(contract, field, utcnow())
+        audit(db, user, "order", order.id, "contract.confirmed", {"organization_id": payload.organization_id,
+                                                                   "version": contract.version})
+        if contract.buyer_confirmed_at and contract.supplier_confirmed_at:
+            transition(db, user, order, "PAYMENT_PENDING", "payment.awaiting_verification")
+        db.commit()
+    may_read_payment = may_read_private_order_docs(db, order, user, payload.organization_id)
+    return visible_contract(db, order, contract, compute_reservation_summary(db, order),
+                            may_read_payment=may_read_payment)
 
 
 def normalized_payment(payload: PaymentInput) -> PaymentInput:
     channel = payload.channel.lower()
     if len(channel) > 160:
         raise HTTPException(422, "Normalized payment channel is too long")
+    if channel.startswith("aix-sandbox") or payload.external_reference.casefold().startswith("aix-sandbox"):
+        raise HTTPException(422, "Sandbox payment references are unavailable in the pilot")
     return payload.model_copy(update={"channel": channel})
 
 
@@ -855,18 +1044,48 @@ def pending_payment_receipt(db: Session, order: Order) -> PaymentReceipt | None:
     return db.scalar(select(PaymentReceipt).where(PaymentReceipt.order_id == order.id, PaymentReceipt.state == "PENDING"))
 
 
+def is_image_order(order: Order) -> bool:
+    return order.market == "TOKEN_API" and order.snapshot.get("unit") == "IMAGE"
+
+
+def image_usage_rollup(order_ids: list[str] | Select):
+    from .token import Usage
+
+    return select(
+        Usage.order_id,
+        func.sum(Usage.billable_units).label("billed_images"),
+        func.sum(Usage.amount).label("image_usage_amount"),
+    ).where(Usage.order_id.in_(order_ids), Usage.status == "RECORDED", Usage.unit == "IMAGE").group_by(Usage.order_id)
+
+
+def read_statement(db: Session, order: Order, payment: Payment | None, refunds: list[Refund]) -> BillingStatement:
+    receipt = pending_payment_receipt(db, order) if order.state == "PAYMENT_PENDING" else None
+    image_usage = None
+    if is_image_order(order):
+        rollup = db.execute(image_usage_rollup([order.id])).one_or_none()
+        image_usage = (rollup.billed_images, rollup.image_usage_amount) if rollup is not None else (0, ZERO)
+    return statement(order, payment, refunds, receipt.amount if receipt is not None else None, image_usage=image_usage)
+
+
 def record_verified_payment(
     db: Session, user: User, order: Order, payload: PaymentInput, *, bank_credited_at: datetime,
 ) -> None:
     require_pending_payment(order, payload)
+    capacity_review = None
     if "compute_schedule" in order.snapshot:
-        from .fulfillment import confirm_compute_reservation
+        from .fulfillment import ComputeCapacityUnavailable, confirm_compute_reservation
 
-        confirm_compute_reservation(db, order, user)
-    payment = Payment(order_id=order.id, verified_by=user.id, bank_credited_at=bank_credited_at, **payload.model_dump())
+        try:
+            confirm_compute_reservation(db, order, user)
+        except ComputeCapacityUnavailable as error:
+            capacity_review = error.reason
+    payment = Payment(order_id=order.id, verified_by=user.id, bank_credited_at=bank_credited_at,
+                      compute_capacity_review=capacity_review, **payload.model_dump())
     db.add(payment)
     transition(db, user, order, "PAID", "payment.verified",
                {"channel": payload.channel, "verification": "BANK_CREDIT"})
+    if capacity_review is not None:
+        audit(db, user, "order", order.id, "COMPUTE_CAPACITY_REVIEW", {"reason": capacity_review})
     try:
         db.flush()
     except IntegrityError as error:
@@ -893,6 +1112,10 @@ def submit_payment_receipt(order_id: UUID, payload: PaymentInput, db: DB, user: 
         if PaymentInput.model_validate(receipt, from_attributes=True) == payload:
             return receipt
         raise HTTPException(409, "Order already has a pending payment receipt")
+    if db.scalar(select(Payment.order_id).where(
+        Payment.channel == payload.channel, Payment.external_reference == payload.external_reference,
+    )) is not None:
+        raise HTTPException(409, "Payment reference already linked to another order")
     receipt = PaymentReceipt(
         order_id=order.id, attachment_id=attachment.id, submitted_by=user.id,
         **payload.model_dump(exclude={"evidence_ref"}),
@@ -906,13 +1129,13 @@ def submit_payment_receipt(order_id: UUID, payload: PaymentInput, db: DB, user: 
 
 @router.get("/orders/{order_id}/payment-receipts", response_model=list[PaymentReceiptView])
 def list_payment_receipts(
-    order_id: UUID, db: DB, user: CurrentUser,
+    order_id: UUID, db: DB, user: CurrentUser, organization_id: str | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0)] = 0,
 ):
     from .attachments import may_read_private_order_docs
 
-    order = get_order(db, user, str(order_id))
-    if not may_read_private_order_docs(db, order, user):
+    order = get_order(db, user, str(order_id), organization_id=organization_id)
+    if not may_read_private_order_docs(db, order, user, organization_id):
         raise HTTPException(404, "Payment receipts not found")
     rows = select(PaymentReceipt).where(PaymentReceipt.order_id == order.id)
     return db.scalars(rows.order_by(PaymentReceipt.submitted_at.desc(), PaymentReceipt.id).limit(limit).offset(offset)).all()
@@ -966,13 +1189,55 @@ def review_payment_receipt(
     return receipt
 
 
+def require_verified_credit(db: Session, order: Order) -> None:
+    from .attachments import require_order_attachment
+
+    payment = db.get(Payment, order.id)
+    if payment is None or payment.bank_credited_at is None:
+        raise HTTPException(409, "Verified receiving account credit is required")
+    if payment.compute_capacity_review is not None:
+        raise HTTPException(409, "Compute capacity requires operations review")
+    credit = normalized_payment(PaymentInput.model_validate(payment, from_attributes=True))
+    receipt = db.scalar(select(PaymentReceipt).where(
+        PaymentReceipt.order_id == order.id, PaymentReceipt.state == "APPROVED",
+        PaymentReceipt.channel == credit.channel, PaymentReceipt.external_reference == credit.external_reference,
+        PaymentReceipt.amount == credit.amount, PaymentReceipt.currency == credit.currency,
+    ))
+    bank_file = require_order_attachment(db, order, credit.evidence_ref, "BANK_CREDIT")
+    buyer_file = require_order_attachment(db, order, receipt.evidence_ref, "PAYMENT") if receipt else None
+    if bank_file is None or buyer_file is None or bank_file.sha256 == buyer_file.sha256:
+        raise HTTPException(409, "Independent receiving account credit proof is required")
+
+
+def flag_compute_capacity_review(db: Session, user: User, order: Order, reason: str) -> None:
+    payment = db.get(Payment, order.id)
+    if payment.compute_capacity_review != reason:
+        payment.compute_capacity_review = reason
+        audit(db, user, "order", order.id, "COMPUTE_CAPACITY_REVIEW", {"reason": reason})
+
+
 @router.post("/orders/{order_id}/start-fulfillment", response_model=OrderView)
 def start_fulfillment(order_id: str, db: DB, user: Operator):
+    from .fulfillment import ComputeCapacityUnavailable, require_confirmed_compute_capacity
+
     order = get_order(db, user, order_id, lock=True)
     if order.state == "FULFILLING":
+        require_order_authorization(db, order)
+        payment = db.get(Payment, order.id)
+        if payment and payment.compute_capacity_review:
+            raise HTTPException(409, "Compute capacity requires operations review")
         return order
     require_order_state(order, "PAID")
+    require_open_intake(db)
     require_no_approved_refund(db, order)
+    require_verified_credit(db, order)
+    require_order_authorization(db, order)
+    try:
+        require_confirmed_compute_capacity(db, order)
+    except ComputeCapacityUnavailable as error:
+        flag_compute_capacity_review(db, user, order, error.reason)
+        db.commit()
+        raise HTTPException(409, "Compute capacity requires operations review") from None
     transition(db, user, order, "FULFILLING", "fulfillment.started")
     db.commit()
     return order
@@ -987,7 +1252,10 @@ def deliver_order(order_id: str, payload: EvidenceInput, db: DB, user: CurrentUs
     if not user.is_operator:
         require_role(db, user, order.supplier_organization_id, *SELLERS)
     require_order_state(order, "FULFILLING")
+    require_open_intake(db)
     require_no_approved_refund(db, order)
+    require_verified_credit(db, order)
+    require_order_authorization(db, order)
     require_order_attachment(db, order, payload.evidence_ref, "DELIVERY")
     require_fulfillment_evidence(db, order)
     transition(db, user, order, "DELIVERED", "order.delivered", payload.model_dump())
@@ -997,11 +1265,16 @@ def deliver_order(order_id: str, payload: EvidenceInput, db: DB, user: CurrentUs
 
 @router.post("/orders/{order_id}/acceptance", response_model=OrderView)
 def accept_delivery(order_id: str, payload: AcceptanceInput, db: DB, user: CurrentUser):
+    from .fulfillment import require_fulfillment_evidence
+
     order = get_order(db, user, order_id, lock=True)
     require_role(db, user, order.buyer_organization_id, *BUYERS)
     if order.state in ("ACCEPTED", "COMPLETED"):
         return order
     require_order_state(order, "DELIVERED")
+    require_no_approved_refund(db, order)
+    require_verified_credit(db, order)
+    require_fulfillment_evidence(db, order)
     transition(db, user, order, "ACCEPTED", "delivery.accepted", payload.model_dump(exclude_none=True))
     db.commit()
     return order
@@ -1009,10 +1282,14 @@ def accept_delivery(order_id: str, payload: AcceptanceInput, db: DB, user: Curre
 
 @router.post("/orders/{order_id}/complete", response_model=OrderView)
 def complete_order(order_id: str, db: DB, user: Operator):
+    from .fulfillment import require_fulfillment_evidence
+
     order = get_order(db, user, order_id, lock=True)
     if order.state == "COMPLETED":
         return order
     require_order_state(order, "ACCEPTED")
+    require_verified_credit(db, order)
+    require_fulfillment_evidence(db, order)
     if any(refund.state in ("REQUESTED", "APPROVED") for refund in order_refunds(db, order.id)):
         raise HTTPException(409, "Resolve the pending refund before completing the order")
     transition(db, user, order, "COMPLETED", "order.completed")
@@ -1048,7 +1325,8 @@ def add_dispute_evidence(order_id: str, dispute_id: str, payload: EvidenceInput,
 
     order = get_order(db, user, order_id, lock=True)
     get_dispute(db, order, dispute_id)
-    require_order_attachment(db, order, payload.evidence_ref, "DISPUTE")
+    if require_order_attachment(db, order, payload.evidence_ref, "DISPUTE") is None:
+        raise HTTPException(422, "Upload a dispute attachment before submitting evidence")
     audit(db, user, "order", order.id, "dispute.evidence_added", {**payload.model_dump(), "dispute_id": dispute_id})
     db.commit()
 
@@ -1058,10 +1336,24 @@ def resolve_dispute(order_id: str, dispute_id: str, payload: DisputeResolution, 
     order = get_order(db, user, order_id, lock=True)
     dispute = get_dispute(db, order, dispute_id)
     require_order_state(order, "DISPUTED", "CANCELLED")
+    if payload.redeliver:
+        if order.state == "CANCELLED":
+            raise HTTPException(409, "A cancelled order cannot be redelivered")
+        require_no_approved_refund(db, order)
     if payload.redeliver and order.market == "TOKEN_API" and any(
         refund.state in ("APPROVED", "PROCESSED") for refund in order_refunds(db, order.id)
     ):
         raise HTTPException(409, "The original Token entitlement cannot be reopened after refund approval")
+    if payload.redeliver:
+        require_verified_credit(db, order)
+        require_order_authorization(db, order)
+        from .fulfillment import ComputeCapacityUnavailable, Provision, require_confirmed_compute_capacity
+
+        if "compute_schedule" in order.snapshot and db.get(Provision, order.id) is None:
+            try:
+                require_confirmed_compute_capacity(db, order)
+            except ComputeCapacityUnavailable:
+                raise HTTPException(409, "Recheck the original Compute capacity before redelivery") from None
     dispute.decision = payload.decision
     dispute.resolved_at = utcnow()
     state = order.state if order.state == "CANCELLED" else (
@@ -1130,32 +1422,72 @@ def verify_refund(order_id: str, refund_id: str, payload: RefundConfirmation, db
 
     order = get_order(db, user, order_id, lock=True)
     refund = get_refund(db, order, refund_id)
+    if payload.amount != refund.amount or payload.currency != order.currency:
+        raise HTTPException(422, "External refund must match the approved amount and order currency")
     if (refund.state == "PROCESSED" and refund.external_reference == payload.external_reference
             and refund.evidence_ref == payload.evidence_ref):
         return refund
     if refund.state != "APPROVED":
         raise HTTPException(409, "Only an approved refund can be confirmed")
-    require_order_attachment(db, order, payload.evidence_ref, "REFUND")
+    if payload.external_reference.casefold().startswith("aix-sandbox"):
+        raise HTTPException(422, "Sandbox payment references are unavailable in the pilot")
+    attachment = require_order_attachment(db, order, payload.evidence_ref, "REFUND")
+    if attachment is None:
+        raise HTTPException(422, "Upload a refund attachment before confirming external payment")
     require_token_calls_settled(db, order)
     payment = db.get(Payment, order.id)
+    refunded = statement(order, payment, order_refunds(db, order.id)).verified_refunded + refund.amount
+    if refunded > payment.amount:
+        raise HTTPException(422, "Refund exceeds the remaining paid amount")
     refund.state = "PROCESSED"
     refund.external_reference = payload.external_reference
-    refund.evidence_ref = payload.evidence_ref
+    refund.evidence_ref = attachment.reference
+    refund.confirmed_at = utcnow()
     try:
-        refunded = statement(order, payment, order_refunds(db, order.id)).verified_refunded
         details = {"refund_id": refund.id, "amount": str(refund.amount)}
         if refunded == payment.amount:
-            if "compute_schedule" in order.snapshot:
-                from .fulfillment import release_compute_reservation
+            if order.market == "COMPUTE":
+                from .fulfillment import Provision, Reservation, release_compute_reservation
 
-                release_compute_reservation(db, order, user)
+                reservation = db.get(Reservation, order.id)
+                if db.get(Provision, order.id) or (reservation and reservation.status == "PROVISIONED"):
+                    refund.capacity_review = "PENDING"
+                    audit(db, user, "order", order.id, "GPU_REFUND_REVIEW", {"refund_id": refund.id})
+                else:
+                    release_compute_reservation(db, order, user)
             transition(db, user, order, "CANCELLED", "refund.verified", details)
         else:
             audit(db, user, "order", order.id, "refund.verified", details)
         db.commit()
-    except IntegrityError:
+    except IntegrityError as error:
+        if getattr(getattr(error.orig, "diag", None), "constraint_name", None) != "order_refunds_external_reference_key":
+            raise
         db.rollback()
         raise HTTPException(409, "Refund reference already linked to another refund") from None
+    return refund
+
+
+@router.post("/orders/{order_id}/refund-requests/{refund_id}/capacity-review", response_model=RefundView)
+def resolve_refund_capacity_review(order_id: str, refund_id: str, payload: RefundCapacityReview, db: DB, user: Operator):
+    from .attachments import Attachment, require_order_attachment
+    from .fulfillment import Provision
+
+    order = get_order(db, user, order_id, lock=True)
+    refund = get_refund(db, order, refund_id)
+    if refund.state != "PROCESSED" or refund.capacity_review != "PENDING":
+        raise HTTPException(409, "Refund is not awaiting GPU capacity review")
+    proof = require_order_attachment(db, order, payload.evidence_ref, "DELIVERY")
+    if proof is None:
+        raise HTTPException(422, "Upload a GPU disposition attachment before closing this review")
+    provision = db.get(Provision, order.id)
+    opening = db.get(Attachment, provision.opening_attachment_id) if provision and provision.opening_attachment_id else None
+    if opening and opening.sha256 == proof.sha256:
+        raise HTTPException(422, "GPU disposition proof must differ from the opening proof")
+    refund.capacity_review = "RESOLVED"
+    audit(db, user, "order", order.id, "GPU_REFUND_REVIEW_RESOLVED", {
+        "refund_id": refund.id, "evidence_ref": proof.reference, "note": payload.note,
+    })
+    db.commit()
     return refund
 
 
@@ -1172,16 +1504,30 @@ def supplier_overview(organization_id: str, db: DB, user: CurrentUser) -> dict[s
     return {"active_orders": active_orders, "pending_quotes": pending_quotes}
 
 
-@router.get("/billing/statements", response_model=list[StatementView])
+@router.get("/billing/statements", response_model=list[BillingStatement])
 def billing_statements(db: DB, user: CurrentUser, organization_id: str | None = None,
                        limit: Annotated[int, Query(ge=1, le=100)] = 50,
                        offset: Annotated[int, Query(ge=0)] = 0):
-    query = visible_to(select(Order, Payment).outerjoin(Payment, Payment.order_id == Order.id),
-                       Order, user, organization_id)
-    rows = db.execute(query.order_by(Order.created_at.desc(), Order.id).limit(limit).offset(offset)).all()
-    refunds_by_order = {order.id: [] for order, _ in rows}
-    if refunds_by_order:
-        refunds = db.scalars(select(Refund).where(Refund.order_id.in_(refunds_by_order)))
-        for refund in refunds:
-            refunds_by_order[refund.order_id].append(refund)
-    return [statement(order, payment, refunds_by_order[order.id]) for order, payment in rows]
+    if organization_id is not None and not user.is_operator:
+        require_role(db, user, organization_id)
+    page = visible_to(select(Order.id), Order, user, organization_id).order_by(
+        Order.created_at.desc(), Order.id,
+    ).limit(limit).offset(offset).cte()
+    image_usage = image_usage_rollup(select(page.c.id)).subquery()
+    # Fetch the page, refunds and metered usage in one snapshot.
+    query = select(Order, Payment, PaymentReceipt.amount, Refund, image_usage.c.billed_images,
+                   image_usage.c.image_usage_amount).select_from(Order).join(
+        page, page.c.id == Order.id,
+    ).outerjoin(Payment, Payment.order_id == Order.id).outerjoin(PaymentReceipt, and_(
+        PaymentReceipt.order_id == Order.id, PaymentReceipt.state == "PENDING", Order.state == "PAYMENT_PENDING",
+    )).outerjoin(Refund, Refund.order_id == Order.id).outerjoin(
+        image_usage, image_usage.c.order_id == Order.id,
+    ).order_by(Order.created_at.desc(), Order.id)
+    entries = {}
+    for order, payment, pending, refund, images, usage_amount in db.execute(query):
+        totals = (images, usage_amount) if is_image_order(order) else None
+        _, _, _, refunds, _ = entries.setdefault(order.id, (order, payment, pending, [], totals))
+        if refund is not None:
+            refunds.append(refund)
+    return [statement(order, payment, refunds, pending, image_usage=totals)
+            for order, payment, pending, refunds, totals in entries.values()]

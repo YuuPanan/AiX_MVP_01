@@ -5,12 +5,12 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_serializer, model_validator
-from sqlalchemy import JSON, DateTime, ForeignKey, Numeric, String, UniqueConstraint, exists, func, or_, select
+from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, Numeric, String, UniqueConstraint, case, exists, func, or_, select
 from sqlalchemy.orm import Mapped, Session, contains_eager, mapped_column, relationship
 
 from .audit import audit
 from .db import Base, DB, utcnow
-from .identity import CurrentUser, Operator, Organization, User, require_role
+from .identity import CurrentUser, Operator, Organization, User, require_independent_personal, require_role
 
 
 Market = Literal["TOKEN_API", "COMPUTE"]
@@ -48,6 +48,7 @@ class SupplierEvidence(Base):
     reference: Mapped[str] = mapped_column(String(500))
     valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Product(Base):
@@ -64,12 +65,23 @@ class Product(Base):
     service_region: Mapped[str] = mapped_column(String(80))
     status: Mapped[str] = mapped_column(String(16), index=True)
     version: Mapped[int] = mapped_column(default=1)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     publication_evidence_id: Mapped[str | None] = mapped_column(ForeignKey("supplier_evidence.id"))
     supplier: Mapped[Supplier] = relationship()
 
     @property
     def supplier_name(self) -> str:
         return self.supplier.name
+
+
+class PilotIntake(Base):
+    __tablename__ = "pilot_intake"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_pilot_intake_singleton"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    paused: Mapped[bool]
+    reason: Mapped[str | None] = mapped_column(String(500))
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class SupplierInput(BaseModel):
@@ -116,10 +128,15 @@ class EvidenceView(BaseModel):
     reference: str
     valid_until: datetime | None
     reviewed_at: datetime | None
+    revoked_at: datetime | None
 
 
 class ReviewInput(BaseModel):
     decision: Literal["APPROVED", "REJECTED", "SUSPENDED"]
+    reason: Reference
+
+
+class RevokeEvidenceInput(BaseModel):
     reason: Reference
 
 
@@ -166,6 +183,7 @@ class ProductView(ProductInput):
     supplier_name: str
     status: Literal["DRAFT", "PUBLISHED"]
     version: int
+    paused_at: AwareDatetime | None
 
     @field_serializer("unit_price")
     def serialize_price(self, unit_price: Decimal) -> str:
@@ -174,6 +192,32 @@ class ProductView(ProductInput):
 
 class PublishInput(BaseModel):
     evidence_id: str | None = None
+
+
+class PauseInput(BaseModel):
+    paused: Annotated[bool, Field(strict=True)]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500, pattern=r"^[^\x00]+$")]
+
+
+class IntakeView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    paused: bool
+    reason: str | None
+    updated_at: AwareDatetime | None
+
+
+def get_intake(db: Session, *, lock: Literal["shared", "exclusive"] | None = None) -> PilotIntake:
+    intake = db.get(PilotIntake, 1, with_for_update={"read": lock == "shared"} if lock else None)
+    if intake is None:
+        raise HTTPException(503, "Pilot intake settings are unavailable")
+    return intake
+
+
+def require_open_intake(db: Session) -> None:
+    # Hold a shared lock until commit so a pause and a new entry have a definite order.
+    if get_intake(db, lock="shared").paused:
+        raise HTTPException(409, "Pilot intake is paused")
 
 
 def get_supplier(db: Session, supplier_id: str, *, lock: bool = False) -> Supplier:
@@ -188,22 +232,28 @@ def check_supplier_access(db: Session, user: User, supplier: Supplier) -> None:
         require_role(db, user, supplier.organization_id, "OWNER", "SUPPLIER")
 
 
+def active_rights(now: datetime):
+    return (SupplierEvidence.revoked_at.is_(None), SupplierEvidence.valid_until > now)
+
+
 def rights_evidence(supplier: Supplier, now: datetime):
     return select(SupplierEvidence).where(
         SupplierEvidence.supplier_id == supplier.id,
         SupplierEvidence.kind == RIGHTS_KIND[supplier.market],
-        SupplierEvidence.valid_until > now,
+        *active_rights(now),
     )
 
 
-def published_products():
+def published_products(now: datetime | None = None):
     return select(Product).join(Product.supplier).options(contains_eager(Product.supplier)).where(
-        Product.status == "PUBLISHED", Supplier.status == "APPROVED",
+        Product.status == "PUBLISHED", Product.paused_at.is_(None), Supplier.status == "APPROVED",
+        Product.market == Supplier.market,
         exists().where(
             SupplierEvidence.id == Product.publication_evidence_id,
             SupplierEvidence.supplier_id == Supplier.id,
+            SupplierEvidence.kind == case(RIGHTS_KIND, value=Product.market),
             SupplierEvidence.reviewed_at.is_not(None),
-            SupplierEvidence.valid_until > utcnow(),
+            *active_rights(now or utcnow()),
         ),
     )
 
@@ -226,11 +276,35 @@ def get_published_product(db: Session, product_id: str, *, lock: bool = False) -
 router = APIRouter(tags=["Supplier and catalog"])
 
 
+@router.get("/admin/intake", response_model=IntakeView)
+def read_intake(db: DB, _user: Operator) -> PilotIntake:
+    return get_intake(db)
+
+
+@router.patch("/admin/intake", response_model=IntakeView)
+def change_intake(body: PauseInput, db: DB, user: Operator) -> IntakeView:
+    intake = get_intake(db, lock="exclusive")
+    if intake.paused == body.paused:
+        return IntakeView.model_validate(intake)
+    intake.paused = body.paused
+    intake.reason = body.reason
+    intake.updated_at = utcnow()
+    action = "pilot.intake_paused" if body.paused else "pilot.intake_resumed"
+    audit(db, user, "pilot_intake", str(intake.id), action, {"reason": body.reason})
+    result = IntakeView.model_validate(intake)
+    db.commit()
+    return result
+
+
 @router.post("/suppliers", response_model=SupplierView, status_code=201)
 def register_supplier(body: SupplierInput, db: DB, user: CurrentUser) -> Supplier:
     require_role(db, user, body.organization_id, "OWNER", "SUPPLIER")
+    organization = db.get(Organization, body.organization_id)
+    require_independent_personal(db, organization)
+    if organization.personal_owner_id is not None and user.email.casefold() in body.name.casefold():
+        raise HTTPException(422, "Use a public supplier name without your account email")
     # Lock the organization before enforcing one supplier per market.
-    db.get(Organization, body.organization_id, with_for_update=True)
+    db.refresh(organization, with_for_update=True)
     if db.scalar(select(Supplier.id).where(
         Supplier.organization_id == body.organization_id, Supplier.market == body.market,
     )) is not None:
@@ -284,10 +358,27 @@ def list_evidence(supplier_id: str, db: DB, user: CurrentUser) -> list[SupplierE
     ).order_by(SupplierEvidence.id)))
 
 
+@router.post("/admin/suppliers/{supplier_id}/evidences/{evidence_id}/revoke", response_model=EvidenceView)
+def revoke_evidence(supplier_id: str, evidence_id: str, body: RevokeEvidenceInput, db: DB, user: Operator):
+    supplier = get_supplier(db, supplier_id, lock=True)
+    evidence = db.get(SupplierEvidence, evidence_id)
+    if evidence is None or evidence.supplier_id != supplier.id or evidence.kind != RIGHTS_KIND[supplier.market]:
+        raise HTTPException(404, "Supplier authorization evidence not found")
+    if evidence.revoked_at is None:
+        evidence.revoked_at = utcnow()
+        audit(db, user, "supplier", supplier.id, "supplier.authorization_revoked", {
+            "evidence_id": evidence.id, "reason": body.reason,
+        })
+        db.commit()
+    return evidence
+
+
 @router.post("/suppliers/{supplier_id}/submit", response_model=SupplierView)
 def submit_supplier(supplier_id: str, db: DB, user: CurrentUser) -> Supplier:
-    supplier = get_supplier(db, supplier_id, lock=True)
+    supplier = get_supplier(db, supplier_id)
     check_supplier_access(db, user, supplier)
+    require_independent_personal(db, db.get(Organization, supplier.organization_id))
+    db.refresh(supplier, with_for_update=True)
     if supplier.status not in ("DRAFT", "REJECTED", "APPROVED"):
         raise HTTPException(409, "Supplier cannot submit for review in this state")
     if db.scalar(rights_evidence(supplier, utcnow()).limit(1)) is None:
@@ -311,7 +402,10 @@ def supplier_review_queue(
 
 @router.post("/admin/suppliers/{supplier_id}/review", response_model=SupplierView)
 def review_supplier(supplier_id: str, body: ReviewInput, db: DB, user: Operator) -> Supplier:
-    supplier = get_supplier(db, supplier_id, lock=True)
+    supplier = get_supplier(db, supplier_id)
+    if body.decision == "APPROVED":
+        require_independent_personal(db, db.get(Organization, supplier.organization_id))
+    db.refresh(supplier, with_for_update=True)
     allowed_states = {"APPROVED": ("SUBMITTED", "SUSPENDED"), "REJECTED": ("SUBMITTED",), "SUSPENDED": ("APPROVED",)}
     if supplier.status not in allowed_states[body.decision]:
         raise HTTPException(409, "Supplier review decision is not valid in this state")
@@ -339,6 +433,7 @@ def review_supplier(supplier_id: str, body: ReviewInput, db: DB, user: Operator)
 def create_product(body: ProductInput, db: DB, user: CurrentUser) -> Product:
     supplier = get_supplier(db, body.supplier_id)
     check_supplier_access(db, user, supplier)
+    require_independent_personal(db, db.get(Organization, supplier.organization_id))
     if supplier.market != body.market:
         raise HTTPException(422, "Product market must match the supplier's market")
     product = Product(id=str(uuid4()), status="DRAFT", **body.model_dump())
@@ -357,20 +452,42 @@ def list_supplier_products(supplier_id: str, db: DB, user: CurrentUser) -> list[
     return list(db.scalars(select(Product).where(Product.supplier_id == supplier.id).order_by(Product.id)))
 
 
-@router.post("/products/{product_id}/publish", response_model=ProductView)
-def publish_product(product_id: str, db: DB, user: Operator, body: PublishInput | None = None) -> Product:
+def lock_product_for_review(db: Session, product_id: str, *, publishing: bool = False) -> tuple[Supplier, Product]:
     supplier_id = db.scalar(select(Product.supplier_id).where(Product.id == product_id))
     if supplier_id is None:
         raise HTTPException(404, "Product not found")
-    supplier = get_supplier(db, supplier_id, lock=True)
+    supplier = get_supplier(db, supplier_id)
+    if publishing:
+        require_independent_personal(db, db.get(Organization, supplier.organization_id))
+    db.refresh(supplier, with_for_update=True)
     product = db.get(Product, product_id, with_for_update=True)
+    return supplier, product
+
+
+@router.patch("/admin/products/{product_id}/pause", response_model=ProductView)
+def change_product_pause(product_id: str, body: PauseInput, db: DB, user: Operator) -> ProductView:
+    _, product = lock_product_for_review(db, product_id)
+    if product.status != "PUBLISHED":
+        raise HTTPException(409, "Publish the product before changing its pause state")
+    if (product.paused_at is not None) == body.paused:
+        return ProductView.model_validate(product)
+    product.paused_at = utcnow() if body.paused else None
+    action = "product.paused" if body.paused else "product.resumed"
+    audit(db, user, "product", product.id, action, {"reason": body.reason})
+    result = ProductView.model_validate(product)
+    db.commit()
+    return result
+
+
+@router.post("/products/{product_id}/publish", response_model=ProductView)
+def publish_product(product_id: str, db: DB, user: Operator, body: PublishInput | None = None) -> Product:
+    supplier, product = lock_product_for_review(db, product_id, publishing=True)
     if supplier.status != "APPROVED":
         raise HTTPException(409, "Supplier approval is required")
-    # shortcut: publish only the implemented text adapter, expand when the gateway supports other modalities and units.
-    if product.market == "TOKEN_API" and (
-        product.specification["api_type"] != "TEXT" or product.unit not in PILOT_TOKEN_UNITS
-    ):
-        raise HTTPException(409, "The pilot supports text API products billed by tokens or requests")
+    if product.market == "TOKEN_API":
+        valid_units = {"TEXT": PILOT_TOKEN_UNITS, "IMAGE": ("IMAGE",)}
+        if product.unit not in valid_units.get(product.specification.get("api_type"), ()):
+            raise HTTPException(409, "The pilot supports text APIs billed by tokens or requests and image APIs billed per image")
     evidence_query = rights_evidence(supplier, utcnow()).where(SupplierEvidence.reviewed_at.is_not(None))
     if body and body.evidence_id:
         evidence_query = evidence_query.where(SupplierEvidence.id == body.evidence_id)

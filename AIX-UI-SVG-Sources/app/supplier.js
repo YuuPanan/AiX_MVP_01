@@ -1,6 +1,7 @@
+import { navigationIcon } from "./mobile-trade.js";
+
 const supplierHome = "prototype_screens/prototype_supplier_01_01_supplier_home.svg";
 const supplierProducts = "prototype_screens/prototype_supplier_06_06_my_products.svg";
-const svgNS = "http://www.w3.org/2000/svg";
 const markets = { COMPUTE: "算力", TOKEN_API: "模型 API" };
 const statuses = {
   DRAFT: "草稿", SUBMITTED: "待审核", APPROVED: "已批准",
@@ -11,8 +12,9 @@ const evidenceKinds = {
 };
 const units = {
   GPU_HOUR: "GPU 小时", INSTANCE: "实例", RESERVATION: "预留", SERVICE: "服务",
-  TOKEN: "Token", INPUT_TOKEN: "输入 Token", OUTPUT_TOKEN: "输出 Token", REQUEST: "请求",
+  TOKEN: "Token", INPUT_TOKEN: "输入 Token", OUTPUT_TOKEN: "输出 Token", REQUEST: "请求", IMAGE: "张图片",
 };
+const textUnits = ["TOKEN", "INPUT_TOKEN", "OUTPUT_TOKEN", "REQUEST"];
 const attachmentAccept = "application/pdf,image/png,image/jpeg";
 const post = (ctx, path, body) => ctx.api(path, { method: "POST", body });
 
@@ -31,66 +33,58 @@ function options(entries, escape) {
 }
 
 async function dashboard(ctx) {
-  const { svg, panel } = await ctx.mount(supplierHome, {
-    title: "供应商工作台", top: 780, bottom: 780, remove: ["Bottom Navigation", "Status_Bar"],
-  });
-  svg.removeAttribute("aria-hidden");
-  svg.removeAttribute("role");
-  svg.setAttribute("aria-label", "供应商工作台");
-  panel.hidden = true;
-  const content = svg.querySelector('[id="01 Supplier Home Content"]');
-  const setText = (x, y, text) => {
-    const node = content.querySelector(`text[x="${x}"][y="${y}"]`);
-    if (node) node.textContent = text;
-  };
-  content.querySelector('[x="24"][y="84"]')?.remove();
-  content.querySelector('circle[cx="285"][cy="123"]')?.remove();
-  content.querySelector('path[d="M280 134 H290"]')?.remove();
-  content.querySelector('path[stroke="#FF641A"]')?.remove();
-  setText(24, 176, "供应商工作台");
-  setText(40, 228, "进行中订单");
-  setText(162, 228, "待报价询价");
-  setText(40, 270, "…");
-  setText(162, 270, "…");
-  setText(40, 320, "当前企业");
-  const orgName = ctx.organizationName ?? "供应团队";
-  const company = content.querySelector('text[x="40"][y="354"]');
-  company.setAttribute("font-size", "17");
-  company.textContent = orgName.length <= 14 ? orgName : `${orgName.slice(0, 14)}…`;
-  const companyTitle = document.createElementNS(svgNS, "title");
-  companyTitle.textContent = orgName;
-  company.append(companyTitle);
-
-  const shortcuts = content.querySelector('[id="Home Shortcuts"]');
-  const sourceNodes = [...shortcuts.children];
-  for (const [index, [hash, label]] of [
-    ["rfqs", "处理询价"], ["orders", "查看订单"], ["supply/products", "管理商品"], ["wallet", "订单账单"],
-  ].entries()) {
-    const nodes = sourceNodes.slice(index * 4, index * 4 + 4);
-    const link = document.createElementNS(svgNS, "a");
-    link.setAttribute("href", `#${hash}`);
-    link.setAttribute("aria-label", label);
-    link.setAttribute("pointer-events", "all");
-    link.setAttribute("tabindex", "0");
-    nodes.at(-1).textContent = label;
-    shortcuts.insertBefore(link, nodes[0]);
-    link.append(...nodes);
+  const title = ctx.isPersonal ? "个人供应工作台" : "供应商工作台";
+  let panel;
+  if (ctx.mobile) {
+    panel = ctx.mountMobile({ title, active: "supply" });
+  } else {
+    const { svg, panel: desktopPanel } = await ctx.mount(supplierHome, {
+      title, top: 170, crop: 113, remove: ["Home Overview", "Home Shortcuts", "Bottom Navigation"],
+    });
+    const header = svg.getElementById("01 Supplier Home Content");
+    header.querySelector('text[x="24"][y="132"]')?.remove();
+    header.querySelector('circle[cx="285"][cy="123"]')?.remove();
+    header.querySelector('path[d="M280 134 H290"]')?.remove();
+    header.querySelector('text[x="24"][y="176"]').textContent = title;
+    panel = desktopPanel;
   }
 
+  const shortcuts = [
+    ["rfqs", "rfqs", "处理询价"], ["orders", "orders", "查看订单"],
+    ["supply/products", "supply", "管理商品"], ["wallet", "wallet", "订单账单"],
+  ];
+  panel.insertAdjacentHTML("beforeend", `<section class="stack">
+    <section class="record stack supplier-summary" aria-label="供给概览">
+      <p class="muted">${ctx.isPersonal ? "当前身份" : "当前企业"}</p>
+      <h2>${ctx.escape(ctx.organizationName ?? "供应团队")}</h2>
+      <div class="supplier-dashboard-grid">
+        <div class="supplier-metric"><span class="muted">进行中订单</span><strong data-active-orders>…</strong></div>
+        <div class="supplier-metric"><span class="muted">待报价询价</span><strong data-pending-quotes>…</strong></div>
+      </div>
+    </section>
+    <h2>工作入口</h2>
+    <div class="supplier-dashboard-grid supplier-shortcuts">${shortcuts.map(([path, icon, label]) =>
+      `<a class="secondary" href="#${path}">${navigationIcon(icon)}<span>${label}</span></a>`
+    ).join("")}</div>
+    ${ctx.mobile ? `<div class="actions supplier-secondary-actions">
+      <a class="secondary" href="#monitor">订单监控</a><a class="secondary" href="#notifications">通知</a>
+    </div>` : ""}
+  </section>`);
+  const orders = panel.querySelector("[data-active-orders]");
+  const quotes = panel.querySelector("[data-pending-quotes]");
   try {
     const counts = await ctx.api(`/organizations/${encodeURIComponent(ctx.organizationId)}/supplier-overview`);
-    setText(40, 270, String(counts.active_orders));
-    setText(162, 270, String(counts.pending_quotes));
+    orders.textContent = String(counts.active_orders);
+    quotes.textContent = String(counts.pending_quotes);
   } catch (error) {
-    setText(40, 270, "—");
-    setText(162, 270, "—");
+    orders.textContent = quotes.textContent = "—";
     ctx.notify(error.message);
   }
 }
 
-async function productPanel(ctx, title) {
+async function productPanel(ctx, { title, back, backLabel }) {
   const { svg, panel } = await ctx.mount(supplierProducts, {
-    title, top: 126, bottom: 780,
+    title, back, backLabel, top: 126,
     remove: ["Bottom Navigation", "Product H100", "Product 4090", "Product A100", "Product API"],
   });
   const content = svg.querySelector('[id="06 My Products Content"]');
@@ -104,7 +98,10 @@ async function productPanel(ctx, title) {
 }
 
 async function listSuppliers(ctx, operator) {
-  const panel = await productPanel(ctx, operator ? "供应审核" : "供应商品与资质");
+  const panel = await productPanel(ctx, {
+    title: operator ? "供应审核" : ctx.isPersonal ? "个人供应申请与资质" : "供应商品与资质",
+    back: operator ? undefined : "#supply", backLabel: "返回供应商工作台",
+  });
   const e = ctx.escape;
   let suppliers;
   if (operator) {
@@ -116,9 +113,15 @@ async function listSuppliers(ctx, operator) {
     suppliers = await ctx.api(ctx.scoped("/suppliers"));
   }
   const availableMarkets = Object.entries(markets).filter(([market]) => !suppliers.some((item) => item.market === market));
-  panel.innerHTML = `
+  const canApply = !operator && (!ctx.isPersonal || !ctx.hasCompanies);
+  const hasApproved = suppliers.some((item) => item.status === "APPROVED");
+  panel.insertAdjacentHTML("beforeend", `
     <div class="stack">
-      ${operator ? "" : '<a class="secondary" href="#supply">返回供应商工作台</a>'}
+      ${ctx.isPersonal ? `<h2>个人供应申请</h2>
+        ${ctx.hasCompanies ? '<p class="muted">此处保留个人供应记录。新申请请使用具备供应权限的企业身份。</p>' : ""}
+      ` : ""}
+      ${!operator && (!hasApproved || (ctx.isPersonal && ctx.hasCompanies))
+        ? '<button type="button" class="secondary" data-supplier-listing>上架商品</button>' : ""}
       <section class="stack" aria-label="供应档案">
         ${suppliers.length ? suppliers.map((item) => `
           <article class="record stack">
@@ -128,15 +131,28 @@ async function listSuppliers(ctx, operator) {
           </article>
         `).join("") : '<p class="muted">当前没有供应档案。</p>'}
       </section>
-      ${!operator && availableMarkets.length ? `
+      ${canApply && availableMarkets.length ? `
         <form data-register-supplier class="record stack">
-          <h2>登记供应档案</h2>
-          <label>供应商名称<input name="name" maxlength="120" required></label>
+          <h2>${ctx.isPersonal ? "登记个人供应档案" : "登记供应档案"}</h2>
+          <label>${ctx.isPersonal ? "公开供应商名称" : "供应商名称"}<input name="name" maxlength="120" required></label>
           <label>市场<select name="market">${options(availableMarkets, e)}</select></label>
           <button class="primary" type="submit">登记供应档案</button>
         </form>` : ""}
-    </div>`;
+    </div>`);
   const form = panel.querySelector("[data-register-supplier]");
+  panel.querySelector("[data-supplier-listing]")?.addEventListener("click", () => {
+    if (ctx.isPersonal && ctx.hasCompanies) {
+      ctx.showNotice("暂无法上架商品", "个人供应记录仍可查看。请切换至具有供应权限的企业，再提交新的供应申请。",
+        ctx.openCompanySupply ? "切换至企业供应" : "返回个人页", ctx.openCompanySupply || (() => ctx.route("profile")));
+    } else if (suppliers.length) {
+      const progress = suppliers.map((item) => `${markets[item.market]}：${statuses[item.status]}`).join("，");
+      ctx.showNotice("暂无法上架商品", `供应商通过审核并核验资质后才可上架商品。当前进度：${progress}。`,
+        "查看审核资料", () => ctx.route(`supply/${encodeURIComponent(suppliers[0].id)}`));
+    } else {
+      ctx.showNotice("暂无法上架商品", `请先登记${ctx.isPersonal ? "个人" : ""}供应档案并提交资质审核。`,
+        ctx.isPersonal ? "申请个人供应" : "登记企业供应档案", () => form?.elements.name.focus());
+    }
+  });
   if (form) ctx.bind(form, async (fields) => {
     const supplier = await post(ctx, "/suppliers", {
       organization_id: ctx.organizationId, name: fields.name.trim(), market: fields.market,
@@ -146,8 +162,8 @@ async function listSuppliers(ctx, operator) {
   });
 }
 
-function productForm(compute, e) {
-  const marketUnits = compute ? ["GPU_HOUR", "INSTANCE", "RESERVATION", "SERVICE"] : ["TOKEN", "INPUT_TOKEN", "OUTPUT_TOKEN", "REQUEST"];
+function productForm(compute, e, allowImages) {
+  const marketUnits = compute ? ["GPU_HOUR", "INSTANCE", "RESERVATION", "SERVICE"] : textUnits;
   return `<form class="record stack" data-product>
     <h2>新建商品</h2>
     <label>商品名称<input name="name" maxlength="120" required></label>
@@ -157,6 +173,7 @@ function productForm(compute, e) {
       <label>显存（GB）<input name="vram_gb" type="number" min="1" max="1024" required></label>
       <label>物理机房地区<input name="physical_region" maxlength="80" placeholder="例如 us-east-1" required></label>
     ` : `
+      ${allowImages ? '<label>模型类型<select name="api_type"><option value="TEXT">文本</option><option value="IMAGE">图片生成</option></select></label>' : ""}
       <label>模型名称<input name="model" maxlength="120" required></label>
       <label>模型版本<input name="model_version" maxlength="120" required></label>
     `}
@@ -178,20 +195,27 @@ async function supplierDetails(ctx, id, operator) {
   const e = ctx.escape;
   const path = `/suppliers/${encodeURIComponent(id)}`;
   const supplier = await ctx.api(path);
-  if (!operator && supplier.organization_id !== ctx.organizationId) throw new Error("当前企业无法访问此供应档案。");
+  if (!operator && supplier.organization_id !== ctx.organizationId) throw new Error("当前主体无法访问此供应档案。");
   const compute = supplier.market === "COMPUTE";
   const rightKind = compute ? "COMPUTE_RIGHTS" : "TOKEN_AUTHORIZATION";
-  const panel = await productPanel(ctx, operator ? "供应审核" : "供应商品与资质");
+  const panel = await productPanel(ctx, {
+    title: operator ? "供应审核" : ctx.isPersonal ? "个人供应资质" : "供应商品与资质",
+    back: "#supply/products", backLabel: "返回供应档案",
+  });
   const [evidence, products, attachments] = await Promise.all([
     ctx.api(`${path}/evidences`), ctx.api(`${path}/products`), ctx.api(`${path}/attachments?limit=100`),
   ]);
-  const activeRights = evidence.filter((item) => item.kind === rightKind && Date.parse(item.valid_until) > Date.now());
+  const activeRights = evidence.filter((item) =>
+    item.kind === rightKind && !item.revoked_at && Date.parse(item.valid_until) > Date.now());
   const currentReviewed = activeRights.filter((item) => item.reviewed_at);
   const fileByRef = new Map(attachments.map((item) => [item.reference, item]));
-  const canEditEvidence = !operator && supplier.status !== "SUBMITTED";
-  const canSubmit = !operator && activeRights.length && ["DRAFT", "REJECTED", "APPROVED"].includes(supplier.status);
-  panel.innerHTML = `<div class="stack">
-    <a class="secondary" href="#supply/products">返回供应档案</a>
+  const canManageApplication = !operator && (!ctx.isPersonal || !ctx.hasCompanies);
+  const canEditEvidence = canManageApplication && supplier.status !== "SUBMITTED";
+  const canSubmit = canManageApplication && activeRights.length && ["DRAFT", "REJECTED", "APPROVED"].includes(supplier.status);
+  const canCreateProduct = canManageApplication && supplier.status === "APPROVED" && currentReviewed.length > 0;
+  const review = reviewOptions[supplier.status];
+  const supplierAction = review?.length === 1 ? review[0][1] : null;
+  panel.insertAdjacentHTML("beforeend", `<div class="stack">
     <div class="record stack">
       <h2>${e(supplier.name)}</h2>
       <span class="muted">${e(markets[supplier.market])} · ${e(statuses[supplier.status])}</span>
@@ -202,7 +226,7 @@ async function supplierDetails(ctx, id, operator) {
       ${evidence.length ? evidence.map((item) => {
         const file = fileByRef.get(item.reference);
         return `<div class="stack">
-          <strong>${e(evidenceKinds[item.kind])} · ${item.reviewed_at ? "已审" : "待审"}</strong>
+          <strong>${e(evidenceKinds[item.kind])} · ${item.revoked_at ? "已撤销" : item.reviewed_at ? "已审" : "待审"}</strong>
           <span class="muted">${e(labelTime(item.valid_until))}</span>
           ${file ? `<button class="secondary" type="button" data-file="${e(file.id)}">下载 ${e(file.filename)}</button>` : `<span class="muted">${e(item.reference)}</span>`}
         </div>`;
@@ -216,10 +240,10 @@ async function supplierDetails(ctx, id, operator) {
         <button type="submit" class="secondary">上传并登记凭证</button>
       </form>` : ""}
       ${canSubmit ? '<form data-submit><button type="submit" class="primary">提交供应审核</button></form>' : ""}
-      ${operator && reviewOptions[supplier.status] ? `<form data-review class="stack">
-        <label>审核决定<select name="decision">${options(reviewOptions[supplier.status], e)}</select></label>
-        <label>审核说明<textarea name="reason" maxlength="500" required></textarea></label>
-        <button type="submit" class="primary">保存审核决定</button>
+      ${operator && review ? `<form data-review class="stack">
+        <label>审核决定<select name="decision">${options(review, e)}</select></label>
+        <label>${supplierAction ? `${supplierAction}原因` : "审核说明"}<textarea name="reason" maxlength="500" required></textarea></label>
+        <button type="submit" class="primary">${supplierAction ? `${supplierAction}供应商` : "保存审核决定"}</button>
       </form>` : ""}
     </section>
     <section class="stack" aria-label="供应商品">
@@ -230,6 +254,13 @@ async function supplierDetails(ctx, id, operator) {
           ${compute ? `
             <details data-resources="${e(item.id)}"><summary>算力资源</summary><div class="stack" data-resources-body></div></details>
           ` : ""}
+          ${operator && item.status === "PUBLISHED" ? `<details>
+            <summary>商品交易 · ${item.paused_at ? "已暂停" : "已开放"}</summary>
+            <form data-pause-product="${e(item.id)}" data-paused="${Boolean(item.paused_at)}" class="stack">
+              <label>${item.paused_at ? "恢复" : "暂停"}原因<textarea name="reason" maxlength="500" required></textarea></label>
+              <button type="submit" class="secondary">${item.paused_at ? "恢复" : "暂停"}商品交易</button>
+            </form>
+          </details>` : ""}
           ${operator && supplier.status === "APPROVED" && item.status === "DRAFT" && currentReviewed.length ? `
             <form data-publish="${e(item.id)}" class="stack">
               <label>发布凭证<select name="evidence_id">${options(currentReviewed.map(
@@ -240,45 +271,80 @@ async function supplierDetails(ctx, id, operator) {
           ` : ""}
         </article>`).join("") : '<p class="muted">暂无商品。</p>'}
     </section>
-    ${operator ? "" : productForm(compute, e)}
-  </div>`;
+    ${canCreateProduct ? productForm(compute, e, !ctx.mobile) : !operator
+      ? '<button type="button" class="secondary" data-supplier-listing>上架商品</button>' : ""}
+  </div>`);
 
   const save = (form, action, text) => {
     if (form) ctx.bind(form, async (fields) => {
-      await action(fields);
+      try {
+        await action(fields);
+      } catch (error) {
+        if (!form.matches("[data-product]") || ![403, 404, 409, 503].includes(error.status)) throw error;
+        ctx.showNotice("暂无法上架商品", error.message, "刷新供应档案", () => ctx.refresh());
+        return;
+      }
       ctx.notify(text);
       await ctx.refresh();
     });
   };
   const evidenceForm = panel.querySelector("[data-evidence]");
+  panel.querySelector("[data-supplier-listing]")?.addEventListener("click", () => {
+    if (ctx.isPersonal && ctx.hasCompanies) {
+      ctx.showNotice("暂无法上架商品", "请使用具备供应权限的企业身份办理新上架。现有个人供应记录仍可查看。",
+        ctx.openCompanySupply ? "切换至企业供应" : "返回个人页", ctx.openCompanySupply || (() => ctx.route("profile")));
+    } else {
+      ctx.showNotice("暂无法上架商品", `当前供应档案：${statuses[supplier.status]}。供应商及商品对应资质审核通过后方可上架。`,
+        supplier.status === "SUBMITTED" ? "刷新审核进度" : "查看供应资质", () => {
+          if (supplier.status === "SUBMITTED") return ctx.refresh();
+          panel.querySelector('[aria-label="供应商凭证"]').scrollIntoView({ block: "start" });
+          evidenceForm?.elements.kind.focus();
+        });
+    }
+  });
   if (evidenceForm) {
     const syncValidity = () => {
       evidenceForm.elements.valid_until.required = evidenceForm.elements.kind.value !== "BENCHMARK";
     };
     evidenceForm.elements.kind.addEventListener("change", syncValidity);
+    let staged;
     save(evidenceForm, async (fields) => {
       const valid_until = fields.valid_until ? expiry(fields.valid_until) : null;
-      const uploaded = await ctx.upload(`${path}/attachments`, fields.file);
-      await post(ctx, `${path}/evidences`, { kind: fields.kind, reference: uploaded.reference, valid_until });
+      if (!staged || staged.file !== fields.file) {
+        const uploaded = await ctx.upload(`${path}/attachments`, fields.file);
+        staged = { file: fields.file, reference: uploaded.reference };
+      }
+      await post(ctx, `${path}/evidences`, { kind: fields.kind, reference: staged.reference, valid_until });
     }, "已登记供应凭证。");
   }
   save(panel.querySelector("[data-submit]"), () => post(ctx, `${path}/submit`), "供应档案已提交审核。");
   save(panel.querySelector("[data-review]"), (fields) => post(ctx, `/admin${path}/review`, {
     decision: fields.decision, reason: fields.reason.trim(),
-  }), "已保存审核决定。");
-  save(panel.querySelector("[data-product]"), (fields) => post(ctx, "/products", {
+  }), supplierAction ? `已${supplierAction}供应商。` : "已保存审核决定。");
+  const productDraft = panel.querySelector("[data-product]");
+  productDraft?.elements.api_type?.addEventListener("change", (event) => {
+    const available = event.target.value === "IMAGE" ? ["IMAGE"] : textUnits;
+    productDraft.elements.unit.innerHTML = options(available.map((unit) => [unit, units[unit]]), e);
+  });
+  save(productDraft, (fields) => post(ctx, "/products", {
     supplier_id: supplier.id, market: supplier.market,
     name: fields.name.trim(), service_region: fields.service_region.trim(),
     unit: fields.unit, currency: fields.currency, unit_price: fields.unit_price,
     specification: compute ? {
       gpu_model: fields.gpu_model.trim(), gpu_count: Number(fields.gpu_count),
       vram_gb: Number(fields.vram_gb), physical_region: fields.physical_region.trim(),
-    } : { model: fields.model.trim(), model_version: fields.model_version.trim(), api_type: "TEXT" },
+    } : { model: fields.model.trim(), model_version: fields.model_version.trim(), api_type: fields.api_type ?? "TEXT" },
   }), "已创建商品草稿。");
   for (const form of panel.querySelectorAll("[data-publish]")) {
     save(form, (fields) => post(ctx, `/products/${encodeURIComponent(form.dataset.publish)}/publish`, {
       evidence_id: fields.evidence_id,
     }), "商品已发布。");
+  }
+  for (const form of panel.querySelectorAll("[data-pause-product]")) {
+    const paused = form.dataset.paused !== "true";
+    save(form, (fields) => ctx.api(`/admin/products/${encodeURIComponent(form.dataset.pauseProduct)}/pause`, {
+      method: "PATCH", body: { paused, reason: fields.reason.trim() },
+    }), paused ? "商品交易已暂停。" : "商品交易已恢复。");
   }
   for (const button of panel.querySelectorAll("[data-file]")) {
     button.addEventListener("click", async () => {
@@ -311,7 +377,7 @@ async function supplierDetails(ctx, id, operator) {
 async function renderResources(ctx, body, product, activeRights, evidence, fileByRef, operator, save) {
   const e = ctx.escape;
   const resources = await ctx.api(`/compute/resources?product_id=${encodeURIComponent(product.id)}`);
-  const benchmarks = evidence.filter((item) => item.kind === "BENCHMARK" && (
+  const benchmarks = evidence.filter((item) => item.kind === "BENCHMARK" && !item.revoked_at && (
     !item.valid_until || Date.parse(item.valid_until) > Date.now()
   ));
   const documentOptions = (docs) => options(docs.map((item) => [
@@ -321,8 +387,10 @@ async function renderResources(ctx, body, product, activeRights, evidence, fileB
     ${resources.length ? resources.map((item) => `<div class="record stack">
       <strong>${e(item.gpu_model)} · ${e(item.gpu_count)} 卡 · ${e(item.physical_region)}</strong>
       <span class="muted">${item.verified_at ? "已核验" : "待核验"} · 权属有效至 ${e(labelTime(item.rights_valid_until))}</span>
+      <p>权属凭证 ${e(fileByRef.get(item.ownership_reference)?.filename ?? item.ownership_reference)}<br>
+        基准报告 ${e(fileByRef.get(item.benchmark_reference)?.filename ?? item.benchmark_reference)}</p>
       ${operator && !item.verified_at ? `<form class="stack" data-check-resource="${e(item.id)}">
-        <label>核验说明<textarea name="note" maxlength="500" required></textarea></label>
+        <label>权属、基准与容量核验说明<textarea name="note" maxlength="500" required></textarea></label>
         <button type="submit" class="primary">核验算力资源</button></form>` : ""}
       </div>`).join("") : '<p class="muted">暂无已登记的算力资源。</p>'}
     ${!operator ? activeRights.length && benchmarks.length ? `
@@ -351,7 +419,7 @@ async function renderResources(ctx, body, product, activeRights, evidence, fileB
 export async function renderSupplier(ctx, id) {
   const operator = ctx.role === "operator";
   if (!operator && (ctx.role !== "supplier" || !ctx.organizationId)) {
-    throw new Error("请切换至有供给权限的企业。");
+    throw new Error("请切换至有供给权限的身份。");
   }
   if (!id && !operator) return dashboard(ctx);
   if (!id || id === "products") return listSuppliers(ctx, operator);

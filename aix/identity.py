@@ -35,10 +35,14 @@ class LoginSession(Base):
 
 class Organization(Base):
     __tablename__ = "organizations"
+    __table_args__ = (UniqueConstraint("personal_owner_id", name="uq_organizations_personal_owner_id"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     name: Mapped[str] = mapped_column(String(120))
     registration_country: Mapped[str | None] = mapped_column(String(2))
+    personal_owner_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", name="fk_organizations_personal_owner_id"),
+    )
 
 
 class Membership(Base):
@@ -68,11 +72,19 @@ OrganizationName = Annotated[
 ]
 Country = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
 DUMMY_HASH = f"{'0' * 32}:{'0' * 64}"
+SANDBOX_EMAIL_SUFFIX = "@aix-sandbox.example.com"
 
 
 class Credentials(BaseModel):
     email: EmailStr
     password: Password
+
+    @field_validator("email")
+    @classmethod
+    def reject_sample_account(cls, value: str) -> str:
+        if value.casefold().endswith(SANDBOX_EMAIL_SUFFIX):
+            raise ValueError("Sandbox accounts are unavailable in the pilot")
+        return value
 
 
 class UserView(BaseModel):
@@ -81,6 +93,10 @@ class UserView(BaseModel):
     id: str
     email: str
     is_operator: bool
+
+
+class ProfileView(UserView):
+    personal_organization_id: str | None
 
 
 class SessionView(BaseModel):
@@ -97,6 +113,12 @@ class PasswordChange(BaseModel):
 class OrganizationInput(BaseModel):
     name: OrganizationName
     registration_country: Country | None = None
+
+
+class OrganizationCreate(OrganizationInput):
+    model_config = ConfigDict(extra="forbid")
+
+    owner_email: EmailStr
 
 
 class OrganizationPatch(BaseModel):
@@ -147,6 +169,10 @@ class MemberView(BaseModel):
     role: Literal["OWNER", "BUYER", "FINANCE", "SUPPLIER"]
 
 
+class AcceptedInvitationView(MemberView):
+    organization_id: str
+
+
 def password_digest(password: str, salt: bytes) -> str:
     return hashlib.scrypt(
         password.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=64 * 1024**2, dklen=32
@@ -178,6 +204,11 @@ def add_user(db: Session, credentials: Credentials, *, is_operator: bool = False
         if getattr(getattr(error.orig, "diag", None), "constraint_name", None) == "uq_users_email":
             raise HTTPException(409, "Account already exists") from None
         raise
+    if not is_operator:
+        personal = Organization(id=str(uuid4()), name="个人采购", personal_owner_id=user.id)
+        db.add(personal)
+        db.flush()
+        db.add(Membership(organization_id=personal.id, user_id=user.id, role="OWNER"))
     return user
 
 
@@ -210,7 +241,10 @@ ActiveSession = Annotated[LoginSession, Depends(active_session)]
 
 
 def current_user(db: DB, session: ActiveSession) -> User:
-    return db.get(User, session.user_id)
+    user = db.get(User, session.user_id)
+    if user is None or user.email.casefold().endswith(SANDBOX_EMAIL_SUFFIX):
+        raise HTTPException(401, "Valid bearer token required", headers={"WWW-Authenticate": "Bearer"})
+    return user
 
 
 CurrentUser = Annotated[User, Depends(current_user)]
@@ -225,13 +259,30 @@ def operator(user: CurrentUser) -> User:
 Operator = Annotated[User, Depends(operator)]
 
 
-def require_role(db: Session, user: User, organization_id: str, *roles: str) -> Membership:
+def require_role(
+    db: Session, user: User, organization_id: str, *roles: str, enterprise_only: bool = False,
+) -> Membership:
     membership = db.get(Membership, (organization_id, user.id))
-    if membership is None:
+    if membership is None or (
+        enterprise_only and db.get(Organization, organization_id).personal_owner_id is not None
+    ):
         raise HTTPException(404, "Organization not found")
     if roles and membership.role not in roles:
         raise HTTPException(403, "Organization role is not permitted")
     return membership
+
+
+def require_independent_personal(db: Session, organization: Organization) -> None:
+    owner_id = organization.personal_owner_id
+    if owner_id is None:
+        return
+    # Enterprise admission and new personal business serialize on the same account row.
+    db.scalar(select(User.id).where(User.id == owner_id).with_for_update(key_share=True))
+    affiliation = db.scalar(select(Membership.organization_id).join(Organization).where(
+        Membership.user_id == owner_id, Organization.personal_owner_id.is_(None),
+    ).limit(1))
+    if affiliation is not None:
+        raise HTTPException(403, "New personal transactions require an unaffiliated account")
 
 
 router = APIRouter(tags=["Identity"])
@@ -291,9 +342,12 @@ def change_password(body: PasswordChange, db: DB, user: CurrentUser) -> None:
     db.commit()
 
 
-@router.get("/users/me", response_model=UserView)
-def me(user: CurrentUser) -> User:
-    return user
+@router.get("/users/me")
+def me(db: DB, user: CurrentUser) -> ProfileView:
+    personal_id = None if user.is_operator else db.scalar(
+        select(Organization.id).where(Organization.personal_owner_id == user.id),
+    )
+    return ProfileView(id=user.id, email=user.email, is_operator=user.is_operator, personal_organization_id=personal_id)
 
 
 def organization_view(organization: Organization, member: Membership) -> OrganizationView:
@@ -304,13 +358,21 @@ def organization_view(organization: Organization, member: Membership) -> Organiz
 
 
 @router.post("/organizations", status_code=201)
-def create_organization(body: OrganizationInput, db: DB, user: CurrentUser) -> OrganizationView:
-    organization = Organization(id=str(uuid4()), **body.model_dump())
+def create_organization(body: OrganizationCreate, db: DB, user: Operator) -> OrganizationView:
+    owner_email = body.owner_email.lower()
+    if owner_email.endswith(SANDBOX_EMAIL_SUFFIX):
+        raise HTTPException(404, "Owner account not found")
+    owner_id = db.scalar(select(User.id).where(User.email == owner_email).with_for_update(key_share=True))
+    if owner_id is None:
+        raise HTTPException(404, "Owner account not found")
+    organization = Organization(
+        id=str(uuid4()), name=body.name, registration_country=body.registration_country,
+    )
     db.add(organization)
     db.flush()
-    membership = Membership(organization_id=organization.id, user_id=user.id, role="OWNER")
+    membership = Membership(organization_id=organization.id, user_id=owner_id, role="OWNER")
     db.add(membership)
-    audit(db, user, "organization", organization.id, "organization.created")
+    audit(db, user, "organization", organization.id, "organization.created", {"owner_user_id": owner_id})
     db.commit()
     return organization_view(organization, membership)
 
@@ -318,20 +380,20 @@ def create_organization(body: OrganizationInput, db: DB, user: CurrentUser) -> O
 @router.get("/organizations")
 def list_organizations(db: DB, user: CurrentUser) -> list[OrganizationView]:
     rows = db.execute(select(Organization, Membership).join(Membership).where(
-        Membership.user_id == user.id,
+        Membership.user_id == user.id, Organization.personal_owner_id.is_(None),
     ).order_by(Organization.name, Organization.id))
     return [organization_view(organization, member) for organization, member in rows]
 
 
 @router.get("/organizations/{organization_id}")
 def get_organization(organization_id: str, db: DB, user: CurrentUser) -> OrganizationView:
-    membership = require_role(db, user, organization_id)
+    membership = require_role(db, user, organization_id, enterprise_only=True)
     return organization_view(db.get(Organization, organization_id), membership)
 
 
 @router.patch("/organizations/{organization_id}")
 def update_organization(organization_id: str, body: OrganizationPatch, db: DB, user: CurrentUser) -> OrganizationView:
-    membership = require_role(db, user, organization_id, "OWNER")
+    membership = require_role(db, user, organization_id, "OWNER", enterprise_only=True)
     organization = db.get(Organization, organization_id, with_for_update=True)
     changes = {
         field: value for field, value in body.model_dump(exclude_unset=True).items()
@@ -348,7 +410,7 @@ def update_organization(organization_id: str, body: OrganizationPatch, db: DB, u
 
 @router.get("/organizations/{organization_id}/members")
 def list_members(organization_id: str, db: DB, user: CurrentUser) -> list[MemberView]:
-    require_role(db, user, organization_id, "OWNER")
+    require_role(db, user, organization_id, "OWNER", enterprise_only=True)
     rows = db.execute(select(Membership, User.email).join(User, User.id == Membership.user_id).where(
         Membership.organization_id == organization_id,
     ).order_by(User.email))
@@ -372,7 +434,7 @@ def revoke_pending_invitations(db: Session, organization_id: str, email: str, no
 
 @router.get("/organizations/{organization_id}/invitations", response_model=list[InvitationSummary])
 def list_invitations(organization_id: str, db: DB, user: CurrentUser):
-    require_role(db, user, organization_id, "OWNER")
+    require_role(db, user, organization_id, "OWNER", enterprise_only=True)
     return db.scalars(select(OrganizationInvitation)
         .where(*active_invitations(organization_id, utcnow()))
         .distinct(OrganizationInvitation.email)
@@ -384,7 +446,7 @@ def list_invitations(organization_id: str, db: DB, user: CurrentUser):
 def create_invitation(
     organization_id: str, body: InvitationInput, db: DB, user: CurrentUser, response: Response,
 ) -> InvitationView:
-    require_role(db, user, organization_id, "OWNER")
+    require_role(db, user, organization_id, "OWNER", enterprise_only=True)
     db.get(Organization, organization_id, with_for_update=True)
     email = body.email.lower()
     if db.scalar(select(Membership.user_id).join(User, User.id == Membership.user_id).where(
@@ -407,7 +469,7 @@ def create_invitation(
 
 @router.delete("/organizations/{organization_id}/invitations", status_code=204)
 def revoke_invitation(organization_id: str, email: EmailStr, db: DB, user: CurrentUser) -> None:
-    require_role(db, user, organization_id, "OWNER")
+    require_role(db, user, organization_id, "OWNER", enterprise_only=True)
     db.get(Organization, organization_id, with_for_update=True)
     count = revoke_pending_invitations(db, organization_id, email.lower(), utcnow())
     if not count:
@@ -417,14 +479,17 @@ def revoke_invitation(organization_id: str, email: EmailStr, db: DB, user: Curre
 
 
 @router.post("/organization-invitations/accept", status_code=201)
-def accept_invitation(body: InvitationAcceptance, db: DB, user: CurrentUser) -> MemberView:
+def accept_invitation(body: InvitationAcceptance, db: DB, user: CurrentUser) -> AcceptedInvitationView:
     digest = token_digest(body.invitation_code)
     organization_id = db.scalar(select(OrganizationInvitation.organization_id).where(
         OrganizationInvitation.token_hash == digest, OrganizationInvitation.email == user.email,
     ))
     if organization_id is None:
         raise HTTPException(404, "Invitation not found or expired")
-    db.get(Organization, organization_id, with_for_update=True)
+    db.scalar(select(User.id).where(User.id == user.id).with_for_update(key_share=True))
+    organization = db.get(Organization, organization_id, with_for_update=True)
+    if organization.personal_owner_id is not None:
+        raise HTTPException(404, "Invitation not found or expired")
     now = utcnow()
     invitation = db.scalar(select(OrganizationInvitation).where(
         *active_invitations(organization_id, now), OrganizationInvitation.email == user.email,
@@ -437,14 +502,16 @@ def accept_invitation(body: InvitationAcceptance, db: DB, user: CurrentUser) -> 
     revoke_pending_invitations(db, organization_id, user.email, now)
     db.add(Membership(organization_id=organization_id, user_id=user.id, role=invitation.role))
     audit(db, user, "organization", organization_id, "membership.accepted", {"role": invitation.role})
-    view = MemberView(user_id=user.id, email=user.email, role=invitation.role)
+    view = AcceptedInvitationView(
+        user_id=user.id, email=user.email, role=invitation.role, organization_id=organization_id,
+    )
     db.commit()
     return view
 
 
 @router.patch("/organizations/{organization_id}/members/{member_id}")
 def change_role(organization_id: str, member_id: str, body: RoleInput, db: DB, user: CurrentUser) -> MemberView:
-    require_role(db, user, organization_id, "OWNER")
+    require_role(db, user, organization_id, "OWNER", enterprise_only=True)
     db.get(Organization, organization_id, with_for_update=True)
     member = db.get(Membership, (organization_id, member_id), with_for_update=True)
     if member is None:
@@ -462,7 +529,7 @@ def change_role(organization_id: str, member_id: str, body: RoleInput, db: DB, u
 
 @router.delete("/organizations/{organization_id}/members/{member_id}", status_code=204)
 def remove_member(organization_id: str, member_id: str, db: DB, user: CurrentUser) -> None:
-    require_role(db, user, organization_id, "OWNER")
+    require_role(db, user, organization_id, "OWNER", enterprise_only=True)
     db.get(Organization, organization_id, with_for_update=True)
     member = db.get(Membership, (organization_id, member_id), with_for_update=True)
     if member is None:

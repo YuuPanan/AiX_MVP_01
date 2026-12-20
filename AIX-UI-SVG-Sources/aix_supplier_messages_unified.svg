@@ -10,8 +10,6 @@
   <g id="Header" font-family="Inter, Arial, sans-serif">
     <text x="24" y="76" font-size="26" font-weight="800" fill="#111111">AI<tspan fill="#FF641A">X</tspan></text>
     <text x="24" y="115" font-size="22" font-weight="700" fill="#111111">Messages</text>
-    <rect x="332" y="78" width="34" height="34" rx="12" fill="#F1F1EF"/>
-    <path d="M342 89 H356 M342 96 H352 M342 103 H348" stroke="#111111" stroke-width="1.7" stroke-linecap="round"/>
   </g>
 
   <g id="Message Filters" font-family="Inter, Arial, sans-serif">

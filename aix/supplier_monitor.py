@@ -2,9 +2,9 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import AwareDatetime, BaseModel, ConfigDict
-from sqlalchemy import func, literal, select, union_all
+from sqlalchemy import case, func, literal, select, union_all
 
 from .audit import AuditLog
 from .catalog import Product
@@ -23,6 +23,8 @@ ORDER_ACTIONS = (
 QUOTE_ACTIONS = ("rfq.submitted", "rfq.declined", "quote.sent", "quote.accepted")
 SYSTEM_ACTIONS = (
     "COMPUTE_RESERVATION_HELD", "COMPUTE_RESERVATION_CONFIRMED", "COMPUTE_RESERVATION_RELEASED", "COMPUTE_SLA_EVENT",
+    "COMPUTE_CAPACITY_REVIEW", "COMPUTE_CAPACITY_REVIEW_RESOLVED", "GPU_REFUND_REVIEW", "GPU_REFUND_REVIEW_RESOLVED",
+    "TOKEN_CALL_REVIEW_REQUIRED", "TOKEN_CALL_RECONCILED",
 )
 PageLimit = Annotated[int, Query(ge=1, le=100)]
 
@@ -45,6 +47,7 @@ class SupplierEvent(BaseModel):
     created_at: AwareDatetime
     to_state: str | None
     event_kind: str | None
+    request_id: str | None
 
 
 class SLAActivity(BaseModel):
@@ -85,9 +88,14 @@ def supplier_order(order: Order) -> SupplierOrder:
 
 def event_columns():
     return (
-        AuditLog.id, AuditLog.action, AuditLog.created_at,
+        AuditLog.id, AuditLog.action, AuditLog.created_at, AuditLog.request_id,
         AuditLog.details["to_state"].as_string().label("to_state"),
-        AuditLog.details["kind"].as_string().label("event_kind"),
+        case(
+            (AuditLog.action.in_(("TOKEN_CALL_REVIEW_REQUIRED", "COMPUTE_CAPACITY_REVIEW")),
+             AuditLog.details["reason"].as_string()),
+            (AuditLog.action == "TOKEN_CALL_RECONCILED", AuditLog.details["outcome"].as_string()),
+            else_=AuditLog.details["kind"].as_string(),
+        ).label("event_kind"),
     )
 
 
@@ -133,12 +141,7 @@ def read_supplier_order(organization_id: str, order_id: UUID, db: DB, user: Curr
     )
 
 
-@router.get("/supplier-notifications", response_model=SupplierNotifications)
-def list_supplier_notifications(
-    organization_id: str, db: DB, user: CurrentUser, category: Category | None = None, limit: PageLimit = 25,
-    before_id: Annotated[int, Query(ge=1, le=2**31 - 1)] | None = None,
-) -> SupplierNotifications:
-    require_role(db, user, organization_id, *SELLERS)
+def notification_feed(organization_id: str, category: Category | None = None):
     queries = []
     for name, actions in (("ORDERS", ORDER_ACTIONS), ("SYSTEM", SYSTEM_ACTIONS)):
         if category is None or category == name:
@@ -157,11 +160,33 @@ def list_supplier_notifications(
             AuditLog.entity_type == "rfq", AuditLog.action.in_(QUOTE_ACTIONS),
             RFQ.supplier_organization_id == organization_id,
         ))
+    return (union_all(*queries) if len(queries) > 1 else queries[0]).subquery()
+
+
+@router.get("/supplier-notifications", response_model=SupplierNotifications)
+def list_supplier_notifications(
+    organization_id: str, db: DB, user: CurrentUser, category: Category | None = None, limit: PageLimit = 25,
+    before_id: Annotated[int, Query(ge=1, le=2**31 - 1)] | None = None,
+) -> SupplierNotifications:
+    require_role(db, user, organization_id, *SELLERS)
+    feed = notification_feed(organization_id, category)
+    query = select(feed)
     if before_id is not None:
-        queries = [query.where(AuditLog.id < before_id) for query in queries]
-    feed = (union_all(*queries) if len(queries) > 1 else queries[0]).subquery()
-    rows = db.execute(select(feed).order_by(feed.c.id.desc()).limit(limit + 1)).mappings().all()
+        query = query.where(feed.c.id < before_id)
+    rows = db.execute(query.order_by(feed.c.id.desc()).limit(limit + 1)).mappings().all()
     return SupplierNotifications(
         items=[SupplierNotification.model_validate(row) for row in rows[:limit]],
         next_before_id=rows[limit - 1]["id"] if len(rows) > limit else None,
     )
+
+
+@router.get("/supplier-notifications/{event_id}", response_model=SupplierNotification)
+def read_supplier_notification(
+    organization_id: str, event_id: Annotated[int, Path(ge=1, le=2**31 - 1)], db: DB, user: CurrentUser,
+) -> SupplierNotification:
+    require_role(db, user, organization_id, *SELLERS)
+    feed = notification_feed(organization_id)
+    row = db.execute(select(feed).where(feed.c.id == event_id)).mappings().one_or_none()
+    if row is None:
+        raise HTTPException(404, "Supplier notification not found")
+    return SupplierNotification.model_validate(row)

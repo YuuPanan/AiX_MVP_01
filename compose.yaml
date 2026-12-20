@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: "${AIX_POSTGRES_PASSWORD:?Set AIX_POSTGRES_PASSWORD before starting Docker Compose}"
       POSTGRES_DB: aix
     ports:
-      - "127.0.0.1:5436:5432"
+      - "127.0.0.1:${AIX_POSTGRES_PORT:-5436}:5432"
     volumes:
       - aix_dev_db:/var/lib/postgresql/data
     healthcheck:
@@ -23,7 +23,7 @@ services:
       CLAMD_CONF_AlertExceedsMax: "yes"
       CLAMD_CONF_StreamMaxLength: 5M
     ports:
-      - "127.0.0.1:13310:3310"
+      - "127.0.0.1:${AIX_CLAMD_PORT:-13310}:3310"
     volumes:
       - aix_clamav_signatures:/var/lib/clamav
 

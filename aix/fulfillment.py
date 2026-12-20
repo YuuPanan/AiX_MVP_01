@@ -9,15 +9,24 @@ from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, and
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .audit import audit
-from .catalog import Product, SupplierEvidence, check_supplier_access, get_published_product, get_supplier
+from .catalog import Product, Supplier, SupplierEvidence, check_supplier_access, get_supplier, require_open_intake
 from .db import Base, DB, utcnow
 from .identity import CurrentUser, Operator, User
-from .procurement import Contract, Order, get_order, require_order_state
+from .procurement import (
+    Contract, Order, Payment, get_order, require_no_approved_refund, require_order_authorization,
+    require_order_state, require_verified_credit,
+)
 
 router = APIRouter(tags=["compute"])
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 Reference = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
 Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+class ComputeCapacityUnavailable(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class Resource(Base):
@@ -157,7 +166,7 @@ class SLAView(SLAInput):
 
 def require_verified_compute_resource(db: Session, order: Order) -> None:
     product_id = order.snapshot["product_id"]
-    get_published_product(db, product_id, lock=True)
+    require_order_authorization(db, order)
     verified = db.scalar(select(Resource.id).where(
         Resource.product_id == product_id,
         Resource.verified_at.is_not(None),
@@ -183,17 +192,19 @@ def reservation_view(db: Session, order: Order) -> ReservationView | None:
 
 
 def capacity_available(db: Session, resource: Resource, starts_at: datetime, ends_at: datetime,
-                       gpu_count: int, now: datetime) -> bool:
+                       gpu_count: int, now: datetime, *, exclude_order_id: str | None = None) -> bool:
     # Both writers hold the resource row lock. Provisioned reservations are counted by the actual provision.
-    overlapping = db.execute(union_all(
-        select(Provision.starts_at, Provision.ends_at, Provision.gpu_count).where(
-            Provision.resource_id == resource.id, Provision.starts_at < ends_at, Provision.ends_at > starts_at,
-        ),
-        select(Reservation.starts_at, Reservation.ends_at, Reservation.gpu_count).where(
-            Reservation.resource_id == resource.id, Reservation.starts_at < ends_at, Reservation.ends_at > starts_at,
-            or_(Reservation.status == "CONFIRMED", and_(Reservation.status == "HELD", Reservation.expires_at > now)),
-        ),
-    )).all()
+    provisions = select(Provision.starts_at, Provision.ends_at, Provision.gpu_count).where(
+        Provision.resource_id == resource.id, Provision.starts_at < ends_at, Provision.ends_at > starts_at,
+    )
+    reservations = select(Reservation.starts_at, Reservation.ends_at, Reservation.gpu_count).where(
+        Reservation.resource_id == resource.id, Reservation.starts_at < ends_at, Reservation.ends_at > starts_at,
+        or_(Reservation.status == "CONFIRMED", and_(Reservation.status == "HELD", Reservation.expires_at > now)),
+    )
+    if exclude_order_id is not None:
+        provisions = provisions.where(Provision.order_id != exclude_order_id)
+        reservations = reservations.where(Reservation.order_id != exclude_order_id)
+    overlapping = db.execute(union_all(provisions, reservations)).all()
     changes = [(starts_at, gpu_count), (ends_at, -gpu_count)]
     for start, end, count in overlapping:
         changes.extend(((max(start, starts_at), count), (min(end, ends_at), -count)))
@@ -206,16 +217,40 @@ def capacity_available(db: Session, resource: Resource, starts_at: datetime, end
 
 
 def require_schedule_rights(db: Session, order: Order, ends_at: datetime, *, lock: bool = True) -> Product:
-    try:
-        product = get_published_product(db, order.snapshot["product_id"], lock=lock)
-    except HTTPException as error:
-        if error.status_code == 404:
-            raise HTTPException(409, "Scheduled product is no longer available") from None
-        raise
+    product = require_order_authorization(db, order, lock=lock)
+    require_window_rights(db, product, ends_at)
+    return product
+
+
+def require_window_rights(db: Session, product: Product, ends_at: datetime) -> None:
     evidence = db.get(SupplierEvidence, product.publication_evidence_id)
     if evidence is None or evidence.valid_until is None or evidence.valid_until < ends_at:
         raise HTTPException(409, "Supplier authorization must cover the entire scheduled window")
-    return product
+
+
+def available_compute_resource(
+    db: Session, product: Product, starts_at: datetime, ends_at: datetime, gpu_count: int,
+) -> tuple[Resource, datetime]:
+    resources = db.scalars(select(Resource).where(
+        Resource.product_id == product.id,
+        Resource.verified_at.is_not(None),
+        Resource.rights_valid_until >= ends_at,
+        Resource.gpu_count >= gpu_count,
+    ).order_by(Resource.id).with_for_update()).all()
+    now = utcnow()
+    if starts_at <= now:
+        raise HTTPException(409, "Scheduled start has passed")
+    for resource in resources:
+        if capacity_available(db, resource, starts_at, ends_at, gpu_count, now):
+            return resource, now
+    raise HTTPException(409, "No verified capacity for the scheduled window")
+
+
+def check_reorder_compute_window(db: Session, product: Product, schedule: dict) -> None:
+    starts_at = datetime.fromisoformat(schedule["starts_at"])
+    ends_at = datetime.fromisoformat(schedule["ends_at"])
+    require_window_rights(db, product, ends_at)
+    available_compute_resource(db, product, starts_at, ends_at, schedule["gpu_count"])
 
 
 def verified_resource_covers(resource: Resource | None, ends_at: datetime) -> bool:
@@ -233,9 +268,13 @@ def compute_reservation_allows_payment(db: Session, order: Order) -> bool:
             return False
         raise
     resource = db.get(Resource, reservation.resource_id)
+    now = utcnow()
     return (
         verified_resource_covers(resource, reservation.ends_at)
-        and reservation_status(reservation, utcnow()) == "HELD"
+        and resource.product_id == order.snapshot["product_id"]
+        and reservation_status(reservation, now) == "HELD"
+        and capacity_available(db, resource, reservation.starts_at, reservation.ends_at, reservation.gpu_count,
+                               now, exclude_order_id=order.id)
     )
 
 
@@ -255,50 +294,68 @@ def ensure_compute_reservation(db: Session, order: Order, user: User) -> None:
     product = require_schedule_rights(db, order, ends_at)
     if reservation is not None and reservation_status(reservation, utcnow()) == "HELD":
         resource = db.get(Resource, reservation.resource_id, with_for_update=True)
-        if reservation_status(reservation, utcnow()) == "HELD":
-            if not verified_resource_covers(resource, ends_at):
+        now = utcnow()
+        if reservation_status(reservation, now) == "HELD":
+            if not verified_resource_covers(resource, ends_at) or resource.product_id != product.id:
                 raise HTTPException(409, "Verified resource must cover the entire scheduled window")
+            if not capacity_available(db, resource, starts_at, ends_at, gpu_count, now, exclude_order_id=order.id):
+                raise HTTPException(409, "No verified capacity for the scheduled window")
             return
-    resources = db.scalars(select(Resource).where(
-        Resource.product_id == product.id,
-        Resource.verified_at.is_not(None),
-        Resource.rights_valid_until >= ends_at,
-        Resource.gpu_count >= gpu_count,
-    ).order_by(Resource.id).with_for_update()).all()
+    resource, now = available_compute_resource(db, product, starts_at, ends_at, gpu_count)
+    if reservation is None:
+        reservation = Reservation(order_id=order.id)
+        db.add(reservation)
+    reservation.resource_id = resource.id
+    reservation.gpu_count = gpu_count
+    reservation.starts_at = starts_at
+    reservation.ends_at = ends_at
+    reservation.expires_at = min(now + timedelta(hours=24), starts_at)
+    reservation.status = "HELD"
+    audit(db, user, "order", order.id, "COMPUTE_RESERVATION_HELD", {
+        "resource_id": resource.id, "expires_at": reservation.expires_at.isoformat(),
+    })
+
+
+def require_reserved_compute_capacity(db: Session, order: Order, status: str) -> tuple[Reservation, Resource]:
+    reservation = db.get(Reservation, order.id)
+    if reservation is None or reservation.status != status:
+        raise ComputeCapacityUnavailable("RESERVATION_MISSING")
     now = utcnow()
-    if starts_at <= now:
-        raise HTTPException(409, "Scheduled start has passed")
-    for resource in resources:
-        if not capacity_available(db, resource, starts_at, ends_at, gpu_count, now):
-            continue
-        if reservation is None:
-            reservation = Reservation(order_id=order.id)
-            db.add(reservation)
-        reservation.resource_id = resource.id
-        reservation.gpu_count = gpu_count
-        reservation.starts_at = starts_at
-        reservation.ends_at = ends_at
-        reservation.expires_at = min(now + timedelta(hours=24), starts_at)
-        reservation.status = "HELD"
-        audit(db, user, "order", order.id, "COMPUTE_RESERVATION_HELD", {
-            "resource_id": resource.id, "expires_at": reservation.expires_at.isoformat(),
-        })
-        return
-    raise HTTPException(409, "No verified capacity for the scheduled window")
+    if reservation_status(reservation, now) == "EXPIRED" or reservation.ends_at <= now:
+        raise ComputeCapacityUnavailable("RESERVATION_EXPIRED")
+    schedule = order.snapshot["compute_schedule"]
+    if (reservation.starts_at, reservation.ends_at, reservation.gpu_count) != (
+        datetime.fromisoformat(schedule["starts_at"]), datetime.fromisoformat(schedule["ends_at"]), schedule["gpu_count"],
+    ):
+        raise ComputeCapacityUnavailable("CAPACITY_UNAVAILABLE")
+    try:
+        product = require_schedule_rights(db, order, reservation.ends_at)
+    except HTTPException as error:
+        if error.status_code == 409:
+            raise ComputeCapacityUnavailable("AUTHORIZATION_UNAVAILABLE") from error
+        raise
+    resource = db.get(Resource, reservation.resource_id, with_for_update=True)
+    now = utcnow()
+    if reservation_status(reservation, now) == "EXPIRED" or reservation.ends_at <= now:
+        raise ComputeCapacityUnavailable("RESERVATION_EXPIRED")
+    if not verified_resource_covers(resource, reservation.ends_at) or resource.product_id != product.id:
+        raise ComputeCapacityUnavailable("RESOURCE_UNAVAILABLE")
+    if not capacity_available(db, resource, reservation.starts_at, reservation.ends_at, reservation.gpu_count,
+                              now, exclude_order_id=order.id):
+        raise ComputeCapacityUnavailable("CAPACITY_UNAVAILABLE")
+    return reservation, resource
+
+
+def require_confirmed_compute_capacity(db: Session, order: Order) -> tuple[Reservation, Resource] | None:
+    if order.snapshot.get("compute_schedule") is not None:
+        return require_reserved_compute_capacity(db, order, "CONFIRMED")
+    return None
 
 
 def confirm_compute_reservation(db: Session, order: Order, user: User) -> None:
     if order.snapshot.get("compute_schedule") is None:
         return
-    reservation = db.get(Reservation, order.id)
-    if reservation is None or reservation_status(reservation, utcnow()) != "HELD":
-        raise HTTPException(409, "An active Compute reservation is required for payment confirmation")
-    require_schedule_rights(db, order, reservation.ends_at)
-    resource = db.get(Resource, reservation.resource_id, with_for_update=True)
-    if reservation_status(reservation, utcnow()) != "HELD":
-        raise HTTPException(409, "Compute reservation expired during payment confirmation")
-    if not verified_resource_covers(resource, reservation.ends_at):
-        raise HTTPException(409, "Verified resource must cover the entire scheduled window")
+    reservation, _ = require_reserved_compute_capacity(db, order, "HELD")
     reservation.status = "CONFIRMED"
     audit(db, user, "order", order.id, "COMPUTE_RESERVATION_CONFIRMED", {"resource_id": reservation.resource_id})
 
@@ -325,22 +382,47 @@ def get_reservation(order_id: UUID, db: DB, user: CurrentUser):
 @router.post("/compute/orders/{order_id}/reservation", response_model=ReservationView)
 def refresh_reservation(order_id: UUID, db: DB, user: Operator):
     order = get_order(db, user, str(order_id), lock=True)
-    require_order_state(order, "CONTRACT_PENDING", "PAYMENT_PENDING")
     if order.snapshot.get("compute_schedule") is None:
         raise HTTPException(409, "Order has no Compute schedule")
     if db.get(Contract, order.id) is None:
         raise HTTPException(409, "Archive a contract before renewing a reservation")
-    ensure_compute_reservation(db, order, user)
+    if order.state in ("PAID", "FULFILLING"):
+        payment = db.get(Payment, order.id)
+        if payment is None or payment.compute_capacity_review is None:
+            raise HTTPException(409, "Order is not awaiting Compute capacity review")
+        require_no_approved_refund(db, order)
+        reservation = db.get(Reservation, order.id)
+        try:
+            if reservation is not None and reservation.status == "CONFIRMED":
+                require_confirmed_compute_capacity(db, order)
+            else:
+                ensure_compute_reservation(db, order, user)
+                db.flush()
+                confirm_compute_reservation(db, order, user)
+        except ComputeCapacityUnavailable as error:
+            raise HTTPException(409, f"Compute capacity is unavailable: {error.reason}") from None
+        payment.compute_capacity_review = None
+        audit(db, user, "order", order.id, "COMPUTE_CAPACITY_REVIEW_RESOLVED")
+    else:
+        require_order_state(order, "CONTRACT_PENDING", "PAYMENT_PENDING")
+        ensure_compute_reservation(db, order, user)
     db.flush()
     reservation = reservation_view(db, order)
     db.commit()
     return reservation
 
 
-@router.post("/compute/resources", response_model=ResourceView, status_code=201)
-def register_resource(body: ResourceInput, db: DB, user: CurrentUser):
+def require_resource_documents(db: Session, supplier: Supplier, ownership_reference: str, benchmark_reference: str) -> None:
     from .attachments import require_supplier_attachment
 
+    ownership = require_supplier_attachment(db, supplier, ownership_reference)
+    benchmark = require_supplier_attachment(db, supplier, benchmark_reference)
+    if ownership is None or benchmark is None or ownership.sha256 == benchmark.sha256:
+        raise HTTPException(422, "Distinct ownership and benchmark attachments are required")
+
+
+@router.post("/compute/resources", response_model=ResourceView, status_code=201)
+def register_resource(body: ResourceInput, db: DB, user: CurrentUser):
     product = db.get(Product, str(body.product_id))
     if product is None or product.market != "COMPUTE":
         raise HTTPException(404, "Compute product not found")
@@ -356,8 +438,7 @@ def register_resource(body: ResourceInput, db: DB, user: CurrentUser):
         raise HTTPException(422, "Resource must match the product specification")
     if body.rights_valid_until <= utcnow():
         raise HTTPException(422, "Resource rights have expired")
-    require_supplier_attachment(db, supplier, body.ownership_reference)
-    require_supplier_attachment(db, supplier, body.benchmark_reference)
+    require_resource_documents(db, supplier, body.ownership_reference, body.benchmark_reference)
     row = Resource(
         id=str(uuid4()),
         product_id=product.id,
@@ -388,6 +469,8 @@ def verify_resource(resource_id: UUID, body: VerificationInput, db: DB, user: Op
         raise HTTPException(409, "Resource already verified")
     if row.rights_valid_until <= utcnow():
         raise HTTPException(409, "Resource rights have expired")
+    product = db.get(Product, row.product_id)
+    require_resource_documents(db, get_supplier(db, product.supplier_id), row.ownership_reference, row.benchmark_reference)
     row.verified_by = user.id
     row.verified_at = utcnow()
     audit(db, user, "compute_resource", row.id, "VERIFIED", {"note": body.note})
@@ -399,31 +482,42 @@ def verify_resource(resource_id: UUID, body: VerificationInput, db: DB, user: Op
 def provision_order(order_id: UUID, body: ProvisionInput, db: DB, user: Operator):
     """Record a supplier instance after opening. The pilot requires its opening evidence."""
     from .attachments import require_order_attachment
+    from .procurement import flag_compute_capacity_review
 
     order = get_order(db, user, str(order_id), lock=True)
     require_order_state(order, "FULFILLING")
     if order.market != "COMPUTE":
         raise HTTPException(409, "Order is not for Compute")
+    require_no_approved_refund(db, order)
     if db.get(Provision, order.id) is not None:
         raise HTTPException(409, "Order already provisioned")
+    require_open_intake(db)
+    if body.instance_reference.casefold().startswith("aix-sandbox"):
+        raise HTTPException(422, "Sandbox instances are unavailable in the pilot")
     if body.opened_at is None:
         raise HTTPException(422, "Opening time, delivery owner and opening attachment are required")
-    if body.opened_at > utcnow() or body.opened_at >= body.ends_at:
-        raise HTTPException(422, "Opening time must have elapsed and precede the end of the reserved window")
+    if not order.created_at <= body.opened_at <= utcnow() or body.opened_at >= body.ends_at:
+        raise HTTPException(422, "Opening time must follow order creation, have elapsed, and precede the end of the window")
     require_order_attachment(db, order, f"attachment:{body.opening_attachment_id}", "DELIVERY")
+    require_verified_credit(db, order)
     reservation = None
     if order.snapshot.get("compute_schedule") is not None:
         reservation = db.get(Reservation, order.id)
-        if reservation is None or reservation.status != "CONFIRMED":
-            raise HTTPException(409, "A confirmed Compute reservation is required")
-        if (str(body.resource_id), body.starts_at, body.ends_at) != (
+        if reservation is not None and (str(body.resource_id), body.starts_at, body.ends_at) != (
             reservation.resource_id, reservation.starts_at, reservation.ends_at,
         ):
             raise HTTPException(422, "Provisioning must use the confirmed resource and exact scheduled window")
-        require_schedule_rights(db, order, reservation.ends_at)
+        try:
+            reservation, resource = require_reserved_compute_capacity(db, order, "CONFIRMED")
+        except ComputeCapacityUnavailable as error:
+            if error.reason == "AUTHORIZATION_UNAVAILABLE":
+                require_order_authorization(db, order)
+            flag_compute_capacity_review(db, user, order, error.reason)
+            db.commit()
+            raise HTTPException(409, f"Compute capacity is unavailable: {error.reason}") from None
     else:
-        get_published_product(db, order.snapshot["product_id"], lock=True)
-    resource = db.get(Resource, str(body.resource_id), with_for_update=True)
+        require_order_authorization(db, order)
+        resource = db.get(Resource, str(body.resource_id), with_for_update=True)
     if resource is None:
         raise HTTPException(404, "Compute resource not found")
     if (
@@ -494,8 +588,15 @@ def list_sla(order_id: UUID, db: DB, user: CurrentUser):
 
 def require_fulfillment_evidence(db: Session, order: Order) -> None:
     if order.market == "COMPUTE":
-        if db.get(Provision, order.id) is None:
-            raise HTTPException(409, "Verified Compute provisioning is required")
+        from .attachments import require_order_attachment
+
+        provision = db.get(Provision, order.id)
+        if (
+            provision is None or provision.opened_at is None or not provision.delivery_owner
+            or provision.opening_attachment_id is None or provision.instance_reference.casefold().startswith("aix-sandbox")
+        ):
+            raise HTTPException(409, "Verified Compute provisioning with opening proof is required")
+        require_order_attachment(db, order, f"attachment:{provision.opening_attachment_id}", "DELIVERY")
         return
 
     from .token import Usage

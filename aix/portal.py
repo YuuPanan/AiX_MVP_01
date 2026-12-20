@@ -8,6 +8,25 @@ from fastapi.responses import FileResponse
 DESIGN_DIR = Path(__file__).resolve().parent.parent / "AIX-UI-SVG-Sources"
 APP_ASSETS = dict.fromkeys(("main.js", "trade.js", "orders.js", "supplier.js", "monitor.js", "notifications.js"), "text/javascript")
 APP_ASSETS["source.css"] = "text/css"
+APP_ASSETS["mobile.css"] = "text/css"
+APP_ASSETS["mobile-trade.js"] = "text/javascript"
+MOBILE_ARTWORK = {
+    "list.jpg",
+    "product.jpg",
+    "quote.jpg",
+    "search.svg",
+    "clipboard.svg",
+    "home.svg",
+    "message.svg",
+    "user.svg",
+    "back.svg",
+    "pin.svg",
+    "cpu.svg",
+    "memory.svg",
+    "server.svg",
+    "minus.svg",
+    "plus.svg",
+}
 ARTWORK = {
     "aix_buyer_region_filtered_marketplace.svg",
     "aix_monitor_icon.svg",
@@ -53,6 +72,24 @@ def install_portal(app: FastAPI) -> None:
             raise HTTPException(503, "SVG workbench is unavailable")
         headers = {**PORTAL_HEADERS, "Cache-Control": "no-store"}
         return FileResponse(page, media_type="text/html", headers=headers)
+
+    @app.api_route("/mobile/", methods=["GET", "HEAD"], include_in_schema=False)
+    def mobile_index():
+        page = DESIGN_DIR / "app" / "mobile.html"
+        if not page.is_file():
+            raise HTTPException(503, "Mobile frontend is unavailable")
+        return FileResponse(page, media_type="text/html", headers={**PORTAL_HEADERS, "Cache-Control": "no-store"})
+
+    @app.api_route("/mobile/assets/{name}", methods=["GET", "HEAD"], include_in_schema=False)
+    def mobile_artwork(name: str):
+        if name not in MOBILE_ARTWORK:
+            raise HTTPException(404, "Artwork not found")
+        asset = DESIGN_DIR / "app" / "mobile-assets" / name
+        if not asset.is_file():
+            raise HTTPException(404, "Artwork not found")
+        if name.endswith(".svg"):
+            return FileResponse(asset, media_type="image/svg+xml", headers=SVG_HEADERS)
+        return FileResponse(asset, media_type="image/jpeg", headers=ASSET_HEADERS)
 
     @app.api_route("/source/app/{name}", methods=["GET", "HEAD"], include_in_schema=False)
     def app_asset(name: str):

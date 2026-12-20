@@ -11,16 +11,17 @@ function shorten(text, limit) {
 }
 
 async function monitorBoard(ctx, order) {
-  const { svg, panel, board } = await ctx.mount(artwork, {
-    title: "订单监控", top: order ? 278 : 127, remove: ["Bottom Navigation"],
+  const { svg, panel } = await ctx.mount(artwork, {
+    title: "订单监控", top: order ? 278 : 127, crop: 62, remove: ["Bottom Navigation"],
+    back: order ? "#monitor" : "#orders", backLabel: order ? "返回订单监控列表" : "返回订单",
   });
   const source = svg.getElementById("05 Order Monitor Content");
+  source.querySelector('text[x="22"][y="134"]')?.remove();
   const write = (y, value) => {
     const label = source.querySelector(`text[y="${y}"]`);
     label.textContent = value;
     return label;
   };
-  source.querySelector('text[y="84"]').remove();
   write(132, "订单监控");
   for (const element of [...source.children]) {
     if (Number(element.getAttribute("y")) >= (order ? 304 : 156) || (!order && element.localName === "circle")) element.remove();
@@ -28,20 +29,12 @@ async function monitorBoard(ctx, order) {
   if (order) {
     write(184, `订单 ${short(order.id)}`);
     const name = write(216, shorten(order.product_name, 19));
-    if (name.getComputedTextLength() > 206) {
-      name.setAttribute("textLength", "206");
-      name.setAttribute("lengthAdjust", "spacingAndGlyphs");
+    for (let limit = 18; limit > 0 && name.getComputedTextLength() > 206; limit--) {
+      name.textContent = shorten(order.product_name, limit);
     }
     write(244, `${shorten(order.buyer_name, 15)} · ${status(order.state)}`);
     source.querySelector('circle[cy="215"]').setAttribute("fill", stateColors[order.state] ?? "#FF641A");
   }
-  const back = document.createElement("a");
-  back.href = order ? "#monitor" : "#orders";
-  back.setAttribute("aria-label", order ? "返回订单监控列表" : "返回订单");
-  Object.assign(back.style, {
-    position: "absolute", left: "2.56%", top: "8.8%", width: "12.31%", height: "5.69%", borderRadius: "8px",
-  });
-  board.append(back);
   return panel;
 }
 
@@ -74,16 +67,18 @@ async function renderList(ctx, path) {
 
   async function load(newOffset = offset) {
     const current = ++sequence;
-    const params = new URLSearchParams({ limit: pageSize, offset: newOffset });
+    const paging = newOffset !== offset;
+    offset = newOffset;
+    const params = new URLSearchParams({ limit: pageSize + 1, offset });
     if (state.value) params.set("state", state.value);
     error.hidden = true;
     summary.textContent = "正在读取订单…";
     list.setAttribute("aria-busy", "true");
     refresh.disabled = previous.disabled = next.disabled = true;
     try {
-      const orders = await ctx.api(`${path}?${params}`);
+      const rows = await ctx.api(`${path}?${params}`);
       if (current !== sequence) return;
-      offset = newOffset;
+      const orders = rows.slice(0, pageSize);
       list.innerHTML = orders.map((order) => `<article class="record stack">
         <h2>${escape(order.product_name)}</h2>
         <p><strong>${escape(status(order.state))}</strong> · ${escape(order.buyer_name)}</p>
@@ -91,9 +86,10 @@ async function renderList(ctx, path) {
         <a class="secondary" href="#monitor/${encodeURIComponent(order.id)}">查看监控</a>
       </article>`).join("");
       summary.textContent = orders.length ? `第 ${offset / pageSize + 1} 页 · 本页 ${orders.length} 笔订单` : "本页暂无符合条件的供应订单。";
-      pager.hidden = !offset && orders.length < pageSize;
+      pager.hidden = !offset && rows.length <= pageSize;
       previous.disabled = !offset;
-      next.disabled = orders.length < pageSize;
+      next.disabled = rows.length <= pageSize;
+      if (paging) summary.scrollIntoView({ block: "start" });
     } catch (failure) {
       if (current !== sequence) return;
       list.replaceChildren();

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
+from .catalog import Product
 from .db import Base, DB, utcnow
 from .identity import CurrentUser, Membership, Organization, User
 from .procurement import BUYERS, SELLERS, RFQ, get_rfq
@@ -103,7 +104,10 @@ def send_message(rfq_id: str, payload: MessageInput, db: DB, user: CurrentUser, 
     if len(parties) != 1:
         raise HTTPException(409, "Account belongs to both parties and has no unambiguous sending organization")
     side, organization_id = parties[0]
-    name = db.get(Organization, organization_id).name if organization_id is not None else "运营"
+    organization = db.get(Organization, organization_id) if organization_id is not None else None
+    name = organization.name if organization is not None else "运营"
+    if side == "SUPPLIER" and organization.personal_owner_id is not None:
+        name = db.get(Product, rfq.product_id).supplier.name
     message = RFQMessage(
         rfq_id=rfq.id, sender_user_id=user.id, sender_side=side, sender_name=name, body=payload.body,
     )

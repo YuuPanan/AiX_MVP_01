@@ -23,8 +23,21 @@ const actionLabels = {
   COMPUTE_RESERVATION_HELD: "算力容量已预留",
   COMPUTE_RESERVATION_CONFIRMED: "算力预留已确认",
   COMPUTE_RESERVATION_RELEASED: "算力容量已释放",
+  TOKEN_CALL_REVIEW_REQUIRED: "模型用量待复核",
+  TOKEN_CALL_RECONCILED: "模型用量已复核",
+  COMPUTE_CAPACITY_REVIEW: "算力容量待复核",
+  COMPUTE_CAPACITY_REVIEW_RESOLVED: "算力容量已复核",
+  GPU_REFUND_REVIEW: "退款后 GPU 处置待复核",
+  GPU_REFUND_REVIEW_RESOLVED: "退款后 GPU 处置已复核",
 };
 const slaLabels = { OUTAGE: "算力服务中断", RECOVERY: "算力服务已恢复", SLA_BREACH: "算力 SLA 未达标" };
+const eventDetails = {
+  TIMEOUT: "响应超时", INVALID_RESPONSE: "响应异常", UPSTREAM_ERROR: "上游错误",
+  INTERRUPTED: "上游流中断", CLIENT_DISCONNECT: "客户端停止接收",
+  RECORDED: "用量已确认", NO_CHARGE: "核对无费用",
+  RESERVATION_MISSING: "缺少预留", RESERVATION_EXPIRED: "预留已过期",
+  RESOURCE_UNAVAILABLE: "资源不可用", CAPACITY_UNAVAILABLE: "容量不足",
+};
 const resolutionLabels = {
   FULFILLING: "恢复履约", DELIVERED: "待验收", ACCEPTED: "已验收", CANCELLED: "订单已取消",
 };
@@ -42,7 +55,7 @@ function displayTime(date) {
   return absoluteTime.format(date);
 }
 
-function eventRow(item, escape) {
+function eventRow(item, escape, showTrace = true) {
   const { action, category, target_type, target_id, product_name, created_at, event_kind, to_state } = item;
   const title = action === "COMPUTE_SLA_EVENT"
     ? slaLabels[event_kind] ?? "算力服务事件"
@@ -50,7 +63,7 @@ function eventRow(item, escape) {
   const quote = target_type === "rfq";
   const reference = `${quote ? "询价" : "订单"} ${target_id.slice(0, 8).toUpperCase()}`;
   const resolution = ["dispute.resolved", "refund.verified"].includes(action) && resolutionLabels[to_state];
-  const detail = [product_name, reference, resolution].filter(Boolean).join(" · ");
+  const detail = [product_name, reference, resolution, eventDetails[event_kind]].filter(Boolean).join(" · ");
   const mark = action === "payment.verified" ? "$" : categoryMarks[category];
   const date = new Date(created_at);
   return `<li><a class="notice-event" href="#${quote ? "rfqs" : "orders"}/${encodeURIComponent(target_id)}">
@@ -60,22 +73,38 @@ function eventRow(item, escape) {
       <time class="notice-time muted" datetime="${escape(created_at)}" title="${escape(absoluteTime.format(date))}">${escape(displayTime(date))}</time>
       <p class="muted">${escape(detail)}</p>
     </div>
-  </a></li>`;
+  </a>${showTrace ? `<a class="notice-trace-link muted" href="#notifications/${encodeURIComponent(item.id)}">追踪事件 #${escape(item.id)}</a>` : ""}</li>`;
 }
 
-export async function renderNotifications(ctx) {
-  const { board, panel, svg } = await ctx.mount(artwork, {
+export async function renderNotifications(ctx, id) {
+  const { panel, svg } = await ctx.mount(artwork, {
     title: "通知", top: 130, remove: ["Bottom Navigation", "Notice 01", "Notice 02", "Notice 03", "Notice 04"],
+    back: id ? "#notifications" : "#supply", backLabel: id ? "返回通知" : "返回供给工作台",
   });
+  svg.querySelector('text[x="22"][y="134"]')?.remove();
   const heading = Array.from(svg.querySelectorAll("text")).find((text) => text.textContent === "Notifications");
   if (heading) heading.textContent = "通知";
-  const back = document.createElement("a");
-  back.href = "#supply";
-  back.setAttribute("aria-label", "返回供给工作台");
-  Object.assign(back.style, { position: "absolute", inset: "9% auto auto 3%", width: "11%", height: "6%" });
-  board.append(back);
 
   panel.classList.add("supplier-notifications");
+  const path = `/organizations/${encodeURIComponent(ctx.organizationId)}/supplier-notifications`;
+  if (id) {
+    panel.insertAdjacentHTML("beforeend", '<section class="record stack" data-notice-trace><h2>事件追踪</h2></section>');
+    const trace = panel.querySelector("[data-notice-trace]");
+    try {
+      const item = await ctx.api(`${path}/${encodeURIComponent(id)}`);
+      const escape = ctx.escape;
+      const recordedAt = new Date(item.created_at).toLocaleString("zh-CN", { timeZone: "UTC", timeZoneName: "short" });
+      trace.insertAdjacentHTML("beforeend", `
+        <dl><div><dt>事件编号</dt><dd>#${escape(item.id)}</dd></div>
+          <div><dt>记录时间</dt><dd><time datetime="${escape(item.created_at)}">${escape(recordedAt)}</time></dd></div>
+          ${item.request_id ? `<div><dt>请求标识</dt><dd>${escape(item.request_id)}</dd></div>` : ""}
+        </dl><ul class="notice-feed" aria-label="关联记录">${eventRow(item, escape, false)}</ul>`);
+    } catch (failure) {
+      trace.insertAdjacentHTML("beforeend", `<p role="alert">${ctx.escape(failure.message)}</p>`);
+    }
+    return;
+  }
+
   panel.insertAdjacentHTML("beforeend", `
     <div class="notice-filters" role="group" aria-label="通知分类">
       ${Object.entries(categories).map(([value, label]) => `<button type="button" class="notice-filter"
@@ -114,8 +143,7 @@ export async function renderNotifications(ctx) {
       more.hidden = true;
     }
     try {
-      const path = `/organizations/${encodeURIComponent(ctx.organizationId)}/supplier-notifications?${query}`;
-      const { items, next_before_id: nextBeforeId } = await ctx.api(path);
+      const { items, next_before_id: nextBeforeId } = await ctx.api(`${path}?${query}`);
       if (request !== requestNumber) return;
       list.insertAdjacentHTML("beforeend", items.map((item) => eventRow(item, ctx.escape)).join(""));
       beforeId = nextBeforeId;
@@ -123,6 +151,12 @@ export async function renderNotifications(ctx) {
       status.textContent = list.children.length ? "" : "当前分类暂无通知。";
     } catch (failure) {
       if (request !== requestNumber) return;
+      if (failure.status === 403 || failure.status === 404) {
+        list.replaceChildren();
+        beforeId = null;
+        more.hidden = true;
+      }
+      (append ? more : list).before(error);
       error.textContent = failure.message;
       error.hidden = false;
       status.textContent = "";
