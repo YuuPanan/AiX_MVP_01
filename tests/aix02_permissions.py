@@ -39,6 +39,11 @@ def login(client, account):
     return {"Authorization": "Bearer " + session["access_token"]}
 
 
+def select_workspace(client, auth, org, mode, status=200):
+    return request(client, "POST", "/auth/workspace", auth, status=status,
+                   json={"organization_id": org, "mode": mode})
+
+
 def register(client, label, run_id):
     account = credentials(label, run_id)
     user = request(client, "POST", "/auth/register", status=201, json=account)
@@ -210,6 +215,8 @@ def verify_permissions(client, op, operator_id, run_id):
 
     shared = (path, path + "/timeline", path + f"/attachments/{contract['id']}", path + "/statement.csv")
     private_path = path + f"/attachments/{proof['id']}"
+    request(client, "GET", private_path + buyer_scope, dual_role, status=404)
+    select_workspace(client, dual_role, org_a, "buyer")
     for auth in (buyer_a, dual_role, finance_auth, op):
         for url in (*shared, private_path):
             request(client, "GET", url + buyer_scope, auth)
@@ -217,6 +224,8 @@ def verify_permissions(client, op, operator_id, run_id):
         request(client, "GET", url + seller_scope, seller)
     expected_ids = {first["id"], second["id"], first["rfq_id"], second["rfq_id"]}
     assert {item["target_id"] for item in request(client, "GET", feed, seller)["items"]} == expected_ids
+    request(client, "GET", feed, dual_role, status=404)
+    select_workspace(client, dual_role, seller_org, "supplier")
     assert {item["target_id"] for item in request(client, "GET", feed, dual_role)["items"]} == expected_ids
     report = request(client, "GET", path + "/statement.csv" + buyer_scope, finance_auth)
     row, = list(DictReader(StringIO(report.text)))
@@ -246,7 +255,10 @@ def verify_permissions(client, op, operator_id, run_id):
     print("PASS payment and refund details and attachments restricted to authorized buyer and operations")
 
     member_url = f"/organizations/{org_a}/members/{member['id']}"
+    select_workspace(client, dual_role, org_a, "buyer")
     request(client, "PATCH", member_url, buyer_a, json={"role": "FINANCE"})
+    request(client, "GET", path + "/statement.csv" + buyer_scope, dual_role, status=404)
+    select_workspace(client, dual_role, org_a, "finance")
     request(client, "POST", "/rfqs", dual_role, status=403, json=rfq_payload(org_a, product_id))
     request(client, "GET", path + "/statement.csv" + buyer_scope, dual_role)
     print("PASS old session honors downgrade to finance: new RFQ HTTP 403, scoped CSV HTTP 200")
@@ -254,6 +266,7 @@ def verify_permissions(client, op, operator_id, run_id):
     request(client, "DELETE", member_url, buyer_a, status=204)
     for url in (*shared, private_path, path + "/payment-receipts", "/billing/statements"):
         request(client, "GET", url + buyer_scope, dual_role, status=404)
+    select_workspace(client, dual_role, seller_org, "supplier")
     request(client, "GET", path + seller_scope, dual_role)
     request(client, "DELETE", f"/organizations/{seller_org}/members/{member['id']}", seller, status=204)
     for url in (*shared, private_path, feed):

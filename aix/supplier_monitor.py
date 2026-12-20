@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
@@ -7,9 +8,11 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict
 from sqlalchemy import case, func, literal, select, union_all
 
 from .audit import AuditLog
-from .catalog import Product
+from .catalog import Product, Supplier, published_products
 from .db import DB, utcnow
-from .fulfillment import Provision, ProvisionView, Reservation, ReservationView, SLAEvent, reservation_status
+from .fulfillment import (
+    Provision, ProvisionView, Reservation, ReservationView, Resource, SLAEvent, blocking_reservations, reservation_status,
+)
 from .identity import CurrentUser, require_role
 from .procurement import Order, Payment, RFQ, SELLERS, ShortText, StatementView, order_refunds, statement
 
@@ -27,6 +30,98 @@ SYSTEM_ACTIONS = (
     "TOKEN_CALL_REVIEW_REQUIRED", "TOKEN_CALL_RECONCILED",
 )
 PageLimit = Annotated[int, Query(ge=1, le=100)]
+
+
+class RentalPeriod(BaseModel):
+    order_id: str
+    starts_at: AwareDatetime
+    ends_at: AwareDatetime
+    gpu_count: int
+    status: Literal["HELD", "CONFIRMED", "PROVISIONED"]
+
+
+class ResourceUsage(BaseModel):
+    id: str
+    product_name: str
+    gpu_model: str
+    vram_gb: int
+    physical_region: str
+    gpu_count: int
+    status: Literal["READY", "UNVERIFIED", "EXPIRED", "OFFLINE"]
+    rented: int = 0
+    reserved: int = 0
+    idle: int = 0
+    unavailable: int = 0
+    periods: list[RentalPeriod] = []
+
+
+class SupplierOverview(BaseModel):
+    as_of: AwareDatetime
+    active_orders: int
+    completed_orders: int
+    pending_quotes: int
+    published_products: int
+    resources: list[ResourceUsage]
+
+
+@router.get("/supplier-overview")
+def supplier_overview(organization_id: str, db: DB, user: CurrentUser) -> SupplierOverview:
+    require_role(db, user, organization_id, *SELLERS)
+    now = utcnow()
+    active, completed = db.execute(select(
+        func.count().filter(Order.state.not_in(("COMPLETED", "CANCELLED"))),
+        func.count().filter(Order.state == "COMPLETED"),
+    ).where(Order.supplier_organization_id == organization_id)).one()
+    pending = db.scalar(select(func.count()).select_from(RFQ).where(
+        RFQ.supplier_organization_id == organization_id, RFQ.state == "SUBMITTED",
+    ))
+    published = set(db.scalars(published_products(now).where(
+        Supplier.organization_id == organization_id,
+    ).with_only_columns(Product.id)))
+    resources = {}
+    inventory = select(Resource, Product.name).join(Product).join(Supplier).where(
+        Supplier.organization_id == organization_id, Product.market == "COMPUTE",
+    ).order_by(Resource.gpu_count.desc(), Product.name, Resource.id)
+    for resource, name in db.execute(inventory):
+        status = "READY"
+        if resource.verified_at is None:
+            status = "UNVERIFIED"
+        elif resource.rights_valid_until <= now:
+            status = "EXPIRED"
+        elif resource.product_id not in published:
+            status = "OFFLINE"
+        resources[resource.id] = ResourceUsage(
+            id=resource.id, product_name=name, gpu_model=resource.gpu_model, vram_gb=resource.vram_gb,
+            physical_region=resource.physical_region, gpu_count=resource.gpu_count, status=status,
+        )
+
+    if resources:
+        # Use the same half-open windows and hold rules as the capacity check.
+        def periods(model, status):
+            return select(model.resource_id, model.order_id, model.starts_at, model.ends_at, model.gpu_count,
+                          status.label("status")).join(Order).where(
+                Order.supplier_organization_id == organization_id, model.resource_id.in_(resources.keys()),
+                model.ends_at > now, model.starts_at < now + timedelta(days=7),
+            )
+
+        windows = union_all(periods(Provision, literal("PROVISIONED")),
+                            periods(Reservation, Reservation.status).where(blocking_reservations(now)))
+        for row in db.execute(windows.order_by("starts_at", "order_id")).mappings():
+            entry = resources[row["resource_id"]]
+            entry.periods.append(RentalPeriod.model_validate(row))
+            if row["starts_at"] <= now:
+                if row["status"] == "PROVISIONED":
+                    entry.rented += row["gpu_count"]
+                else:
+                    entry.reserved += row["gpu_count"]
+        for entry in resources.values():
+            free = entry.gpu_count - entry.rented - entry.reserved
+            if entry.status == "READY":
+                entry.idle = free
+            else:
+                entry.unavailable = free
+    return SupplierOverview(as_of=now, active_orders=active, completed_orders=completed, pending_quotes=pending,
+                            published_products=len(published), resources=list(resources.values()))
 
 
 class SupplierOrder(BaseModel):

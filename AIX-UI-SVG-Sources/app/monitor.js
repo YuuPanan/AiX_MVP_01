@@ -12,8 +12,8 @@ function shorten(text, limit) {
 
 async function monitorBoard(ctx, order) {
   const { svg, panel } = await ctx.mount(artwork, {
-    title: "订单监控", top: order ? 278 : 127, crop: 62, remove: ["Bottom Navigation"],
-    back: order ? "#monitor" : "#orders", backLabel: order ? "返回订单监控列表" : "返回订单",
+    title: "履约监控", top: order ? 278 : 127, crop: 62, remove: ["Bottom Navigation"],
+    back: order ? "#monitor" : "#supply", backLabel: order ? "返回履约监控列表" : "返回供应工作台",
   });
   const source = svg.getElementById("05 Order Monitor Content");
   source.querySelector('text[x="22"][y="134"]')?.remove();
@@ -22,7 +22,7 @@ async function monitorBoard(ctx, order) {
     label.textContent = value;
     return label;
   };
-  write(132, "订单监控");
+  write(132, "履约监控");
   for (const element of [...source.children]) {
     if (Number(element.getAttribute("y")) >= (order ? 304 : 156) || (!order && element.localName === "circle")) element.remove();
   }
@@ -83,7 +83,8 @@ async function renderList(ctx, path) {
         <h2>${escape(order.product_name)}</h2>
         <p><strong>${escape(status(order.state))}</strong> · ${escape(order.buyer_name)}</p>
         <p class="muted">订单 ${escape(short(order.id))} · ${escape(date(order.created_at))}</p>
-        <a class="secondary" href="#monitor/${encodeURIComponent(order.id)}">查看监控</a>
+        <a class="secondary" href="#monitor/${encodeURIComponent(order.id)}">查看履约进度</a>
+        ${order.state === "FULFILLING" ? `<a class="primary" href="#orders/${encodeURIComponent(order.id)}">处理履约</a>` : ""}
       </article>`).join("");
       summary.textContent = orders.length ? `第 ${offset / pageSize + 1} 页 · 本页 ${orders.length} 笔订单` : "本页暂无符合条件的供应订单。";
       pager.hidden = !offset && rows.length <= pageSize;
@@ -142,7 +143,7 @@ async function renderDetail(ctx, path, id) {
       ${sla.length ? `<ul>${sla.map((event) => `<li>${escape(slaLabels[event.kind] ?? event.kind)} · ${escape(date(event.occurred_at))}</li>`).join("")}</ul>`
         : '<p class="muted">暂无 SLA 事件。</p>'}
     </section>` : ""}
-    <section class="panel"><h2>交易账单</h2>
+    <section class="panel"><h2>供应账单</h2>
       <dl>
         ${field("订单金额", amount(statement.amount, statement.currency))}
         ${field("付款状态", status(statement.payment_status))}

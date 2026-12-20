@@ -21,8 +21,8 @@ from starlette.concurrency import run_in_threadpool
 from .audit import audit
 from .catalog import Supplier, check_supplier_access, get_supplier
 from .db import Base, DB, utcnow
-from .identity import CurrentUser, Membership, User, require_role
-from .procurement import BUYERS, SELLERS, Order, get_order
+from .identity import ActiveSession, CurrentUser, User, recheck_workspace, require_role
+from .procurement import BUYERS, SELLERS, Order, get_order, may_read_private_order_docs
 
 router = APIRouter(tags=["Attachments"])
 OrderKind = Literal["CONTRACT", "PAYMENT", "BANK_CREDIT", "DELIVERY", "DISPUTE", "REFUND"]
@@ -223,17 +223,6 @@ async def read_file(request: Request) -> tuple[str, str, bytes]:
     return filename, content_type, bytes(content)
 
 
-def may_read_private_order_docs(
-    db: Session, order: Order, user: User, organization_id: str | None = None,
-) -> bool:
-    if user.is_operator:
-        return True
-    if organization_id is not None and order.buyer_organization_id != organization_id:
-        return False
-    member = db.get(Membership, (order.buyer_organization_id, user.id))
-    return member is not None and member.role in (*BUYERS, "FINANCE")
-
-
 def authorize_upload(
     db: Session, user: User, kind: Kind, order_id: str | None, supplier_id: str | None, *, lock: bool = False,
 ) -> None:
@@ -246,27 +235,29 @@ def authorize_upload(
         return
     if kind in ("CONTRACT", "REFUND", "BANK_CREDIT"):
         raise HTTPException(403, "Operator access required")
-    if kind == "PAYMENT" and not may_read_private_order_docs(db, order, user):
-        raise HTTPException(403, "Only the buying team can upload payment evidence")
-    if kind == "DELIVERY":
+    if kind == "PAYMENT":
+        if not may_read_private_order_docs(order, user):
+            raise HTTPException(403, "Only the buying team can upload payment evidence")
+        require_role(db, user, order.buyer_organization_id, *BUYERS, "FINANCE")
+    elif kind == "DELIVERY":
         require_role(db, user, order.supplier_organization_id, *SELLERS)
+    else:
+        require_role(db, user, user.organization_id)
 
 
 async def receive_attachment(
-    db: Session, user: User, request: Request, scanner: Scanner, kind: Kind,
+    db: Session, user: User, token_hash: str, request: Request, scanner: Scanner, kind: Kind,
     *, order_id: str | None = None, supplier_id: str | None = None,
 ) -> AttachmentView:
     await run_in_threadpool(authorize_upload, db, user, kind, order_id, supplier_id)
-    uploader = user.id
+    organization_id, mode = user.organization_id, user.workspace
     await run_in_threadpool(db.rollback)
     filename, content_type, content = await read_file(request)
     await run_in_threadpool(scanner, content)
     digest = sha256(content).hexdigest()
 
     def persist() -> AttachmentView:
-        actor = db.get(User, uploader)
-        if actor is None:
-            raise HTTPException(401, "Uploader is no longer available")
+        actor = recheck_workspace(db, token_hash, organization_id, mode)
         authorize_upload(db, actor, kind, order_id, supplier_id, lock=True)
         attachment = Attachment(
             id=str(uuid4()), order_id=order_id, supplier_id=supplier_id, kind=kind,
@@ -286,13 +277,16 @@ async def receive_attachment(
 
 
 @router.post("/orders/{order_id}/attachments", response_model=AttachmentView, status_code=201)
-async def upload_order_attachment(order_id: UUID, kind: OrderKind, request: Request, db: DB, user: CurrentUser, scanner: Scanner):
-    return await receive_attachment(db, user, request, scanner, kind, order_id=str(order_id))
+async def upload_order_attachment(order_id: UUID, kind: OrderKind, request: Request, db: DB, user: CurrentUser,
+                                  session: ActiveSession, scanner: Scanner):
+    return await receive_attachment(db, user, session.token_hash, request, scanner, kind, order_id=str(order_id))
 
 
 @router.post("/suppliers/{supplier_id}/attachments", response_model=AttachmentView, status_code=201)
-async def upload_supplier_attachment(supplier_id: UUID, request: Request, db: DB, user: CurrentUser, scanner: Scanner):
-    return await receive_attachment(db, user, request, scanner, "SUPPLIER_EVIDENCE", supplier_id=str(supplier_id))
+async def upload_supplier_attachment(supplier_id: UUID, request: Request, db: DB, user: CurrentUser,
+                                     session: ActiveSession, scanner: Scanner):
+    return await receive_attachment(db, user, session.token_hash, request, scanner, "SUPPLIER_EVIDENCE",
+                                    supplier_id=str(supplier_id))
 
 
 @router.get("/orders/{order_id}/attachments", response_model=list[AttachmentView])
@@ -303,7 +297,7 @@ def list_order_attachments(
     query = select(Attachment).where(Attachment.order_id == order.id)
     if not user.is_operator:
         query = query.where(Attachment.kind != "BANK_CREDIT")
-    if not may_read_private_order_docs(db, order, user, organization_id):
+    if not may_read_private_order_docs(order, user):
         query = query.where(Attachment.kind.not_in(PRIVATE_ORDER_KINDS))
     return db.scalars(query.order_by(Attachment.created_at.desc(), Attachment.id.desc()).limit(limit).offset(offset)).all()
 
@@ -339,7 +333,7 @@ def get_order_attachment(order_id: UUID, file_id: UUID, db: DB, user: CurrentUse
     if (
         attachment is None or attachment.order_id != order.id
         or (attachment.kind == "BANK_CREDIT" and not user.is_operator)
-        or (attachment.kind in PRIVATE_ORDER_KINDS and not may_read_private_order_docs(db, order, user, organization_id))
+        or (attachment.kind in PRIVATE_ORDER_KINDS and not may_read_private_order_docs(order, user))
     ):
         raise HTTPException(404, "Attachment not found")
     return download(db, user, attachment)

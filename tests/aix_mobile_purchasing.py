@@ -54,14 +54,13 @@ def seed(client, operator, owner_account, reader_account):
 
 
 def switch_company(page, company, name):
-    nav = page.get_by_role("navigation", name="主导航")
-    nav.get_by_role("link", name="个人", exact=True).click()
+    page.locator('.workspace a[href="#profile"]').click()
     expect(page).to_have_url(re.compile(r"/mobile/#profile$"))
-    page.get_by_label("当前身份").select_option(company)
-    expect(page.get_by_label("当前身份")).to_have_value(company)
-    expect(page.locator(".profile-page .profile-section strong")).to_have_text(name)
-    nav.get_by_role("link", name="市场", exact=True).click()
+    selector = page.locator("select[data-workspace]")
+    expect(selector.locator(f'option[value="{company}:buyer"]')).to_contain_text(name)
+    selector.select_option(company + ":buyer")
     expect(page).to_have_url(re.compile(r"/mobile/#market$"))
+    expect(page.locator("[data-search]")).to_be_visible()
 
 
 def verify_rejected_renewal(page, message):
@@ -212,7 +211,8 @@ def verify_procurement(page, browser, base, client, company, alternate, owner, r
     with page.expect_response(lambda r: f"/api/v1/orders/{gpu}?" in r.url) as blocked:
         view(page, f"orders/{gpu}")
     assert blocked.value.status == 404
-    expect(page.get_by_text("无法访问该订单，请核对当前企业和成员权限。")).to_be_visible()
+    expect(page).to_have_url(base + "/mobile/#market")
+    expect(page.locator("[data-search]")).to_be_visible()
     request(client, "POST", f"/orders/{gpu}/reorder", owner, status=404,
             json={"organization_id": alternate, "starts_at": (datetime.now(UTC) + timedelta(hours=8)).isoformat()})
     print(f"PASS Mobile enterprise switch: alternate organization has no prior report rows and old order/renewal {gpu} return 404")

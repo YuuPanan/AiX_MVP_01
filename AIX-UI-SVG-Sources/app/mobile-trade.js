@@ -68,6 +68,7 @@ const navigationGlyphs = {
   supply: '<rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M7 7h.01M7 17h.01M11 7h6m-6 10h6"/>',
   market: '<path d="M4 10v11h16V10M3 10l2-6h14l2 6M3 10a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0M9 21v-5h6v5"/>',
   rfqs: '<rect x="8" y="3" width="8" height="4" rx="1"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8 12h8m-8 4h5"/>',
+  quotes: '<path d="M3 3h9l10 10-9 9L3 12Z"/><circle cx="8" cy="8" r="1.5"/>',
   orders: '<path d="M6 3h8l5 5v13H6zM14 3v5h5M9 12h7m-7 4h7"/>',
   monitor: '<rect x="2" y="3" width="20" height="15" rx="3"/><path d="m5 12 4-4 3 3 5-5 2 2M9 22h6m-3-4v4"/>',
   messages: '<path d="M20.5 11.5a8.5 8.5 0 0 1-12.3 7.6L4 20l.9-4.2a8.5 8.5 0 1 1 15.6-4.3ZM8 11.5h8m-8 3h5"/>',
@@ -79,22 +80,16 @@ const navigationGlyphs = {
 
 export function navigationIcon(tab) {
   return '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
-    navigationGlyphs[tab] + '</svg>';
+    navigationGlyphs[tab === 'supply/products' ? 'supply' : tab] + '</svg>';
 }
 
-export function mountMobile(root, {title, back, backLabel = '返回', role = 'buyer', active = 'market', hideNav = false}) {
-  const nav = role === 'supplier' ? [['supply','工作台'],['rfqs','询价'],['orders','订单'],['messages','消息'],['wallet','账单'],['market','市场']]
-    : role === 'finance' ? [['orders','订单'],['wallet','账单'],['messages','消息'],['market','市场']]
-    : role === 'member' ? [['market','市场']]
-    : [['market','市场'],['rfqs','询价'],['orders','订单'],['messages','消息'],['wallet','账单']];
-  nav.push(['profile','个人']);
-  const selected = role === 'supplier' && ['monitor', 'notifications'].includes(active) ? 'supply' : active;
+export function mountMobile(root, {title, back, backLabel = '返回', nav, active = 'market', hideNav = false}) {
   root.innerHTML = '<section class="figma-screen">' +
     '<header class="figma-header">' +
     (back ? '<a class="figma-icon-link" aria-label="返回" href="' + back + '">' + icon('back') + '</a>' : '') +
     '<h1></h1></header><div class="figma-body" data-figma-content></div>' +
     (hideNav ? '' : '<nav class="figma-nav" aria-label="主导航">' + nav.map(([key, label]) =>
-      '<a href="#' + key + '"' + (key === selected ? ' aria-current="page"' : '') + '>' + navigationIcon(key) + label + '</a>'
+      '<a href="#' + key + '"' + (key === active ? ' aria-current="page"' : '') + '>' + navigationIcon(key) + label + '</a>'
     ).join('') + '</nav>') + '</section>';
   root.querySelector('.figma-header h1').textContent = title;
   if (back) root.querySelector('.figma-icon-link').setAttribute('aria-label', backLabel);

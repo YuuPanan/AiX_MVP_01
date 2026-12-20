@@ -4,12 +4,12 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, select
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column
 
 from .catalog import Product
 from .db import Base, DB, utcnow
-from .identity import CurrentUser, Membership, Organization, User
-from .procurement import BUYERS, SELLERS, RFQ, get_rfq
+from .identity import CurrentUser, Organization, require_role
+from .procurement import BUYERS, SELLERS, get_rfq
 
 router = APIRouter(tags=["RFQ messages"])
 SenderSide = Literal["BUYER", "SUPPLIER", "OPERATOR"]
@@ -56,24 +56,6 @@ class MessagePage(BaseModel):
     can_send: bool
 
 
-def write_parties(
-    db: Session, user: User, rfq: RFQ, organization_id: str | None,
-) -> list[tuple[SenderSide, str | None]]:
-    if user.is_operator:
-        return [("OPERATOR", None)]
-    parties = []
-    for side, party_id, roles in (
-        ("BUYER", rfq.buyer_organization_id, BUYERS),
-        ("SUPPLIER", rfq.supplier_organization_id, SELLERS),
-    ):
-        if organization_id is not None and organization_id != party_id:
-            continue
-        member = db.get(Membership, (party_id, user.id))
-        if member is not None and member.role in roles:
-            parties.append((side, party_id))
-    return parties
-
-
 @router.get("/rfqs/{rfq_id}/messages", response_model=MessagePage)
 def list_messages(
     rfq_id: str, db: DB, user: CurrentUser,
@@ -90,7 +72,7 @@ def list_messages(
     return MessagePage(
         messages=[MessageView.model_validate(row) for row in reversed(page)],
         next_before_id=page[-1].id if len(rows) > limit else None,
-        can_send=len(write_parties(db, user, rfq, organization_id)) == 1,
+        can_send=user.is_operator or user.workspace in ("buyer", "supplier"),
     )
 
 
@@ -98,12 +80,16 @@ def list_messages(
 def send_message(rfq_id: str, payload: MessageInput, db: DB, user: CurrentUser, organization_id: str | None = None):
     # Serialize inserts within a thread so a newer cursor cannot commit before an older one.
     rfq = get_rfq(db, user, rfq_id, lock=True, organization_id=organization_id)
-    parties = write_parties(db, user, rfq, organization_id)
-    if not parties:
+    if user.is_operator:
+        side, organization_id = "OPERATOR", None
+    elif user.workspace == "buyer":
+        side, organization_id = "BUYER", rfq.buyer_organization_id
+        require_role(db, user, organization_id, *BUYERS)
+    elif user.workspace == "supplier":
+        side, organization_id = "SUPPLIER", rfq.supplier_organization_id
+        require_role(db, user, organization_id, *SELLERS)
+    else:
         raise HTTPException(403, "Only the buying team, supplying team or operator may send messages")
-    if len(parties) != 1:
-        raise HTTPException(409, "Account belongs to both parties and has no unambiguous sending organization")
-    side, organization_id = parties[0]
     organization = db.get(Organization, organization_id) if organization_id is not None else None
     name = organization.name if organization is not None else "运营"
     if side == "SUPPLIER" and organization.personal_owner_id is not None:

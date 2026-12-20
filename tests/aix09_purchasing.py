@@ -18,7 +18,7 @@ from aix.procurement import Order
 from tests.aix02_authorization import (
     create_company, credentials, funded_order, issue_quote, login, request, rfq_body,
 )
-from tests.aix02_permissions import invite, register
+from tests.aix02_permissions import invite, register, select_workspace
 from tests.aix03_trade import product, upload
 from tests.aix06_after_sales import confirmation, paid_compute, refund_confirmation, refund_request, review
 from tests.scratch import verify_scratch
@@ -40,7 +40,10 @@ def check_access(client, company, buyer, other_company, outsider, seller_company
         request(client, "GET", outside + ".csv", token, status=404)
         request(client, "PATCH", outside + "/budgets", token, status=404,
                 json={"month": month, "currency": "USD", "amount": "9"})
+    request(client, "GET", report_path(seller_company), seller, status=403)
+    select_workspace(client, seller, seller_company, "buyer")
     assert request(client, "GET", report_path(seller_company), seller).json()["history"] == []
+    select_workspace(client, seller, seller_company, "supplier")
     unique = uuid4().hex
     finance_user, finance = register(client, "finance-aix09", unique)
     purchaser, read_only = register(client, "buyer-aix09", unique)

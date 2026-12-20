@@ -85,9 +85,9 @@ def browser_checks(client, page, buyer_account, purchaser, other_company, operat
 
     def switch_company(company_id):
         view(page, "profile")
-        organization = page.get_by_label("当前身份")
-        organization.select_option(company_id)
-        expect(organization).to_have_value(company_id)
+        page.locator("select[data-workspace]").select_option(company_id + ":buyer")
+        expect(page).to_have_url(base + "/mobile/#market")
+        expect(page.locator("[data-search]")).to_be_visible()
 
     switch_company(company)
     view(page, f"orders/{alpha['id']}")
@@ -160,21 +160,28 @@ def browser_checks(client, page, buyer_account, purchaser, other_company, operat
             expect(reply).to_have_text("")
         else:
             switch_company(other_company)
-            view(page, f"orders/{beta['id']}")
-            expect(page.get_by_role("alert")).to_contain_text("无法访问该订单")
+            with page.expect_response(f"**/api/v1/orders/{beta['id']}?*") as denied:
+                view(page, f"orders/{beta['id']}")
+            assert denied.value.status == 404
+            expect(page).to_have_url(base + "/mobile/#market")
             expect(reply).to_have_count(0)
             switch_company(company)
         check_disconnect(client, beta, buyer, previous[1], streams[prompt], BETA.completion_tokens)
         view(page, f"orders/{beta['id']}")
         expect(reply).to_have_text("")
-        expect(page.get_by_label("提示词")).to_have_value(prompt)
-        expect(selector).to_be_checked()
         assert reconcile(client, operator, previous[1], outcome="NO_CHARGE")["status"] == "NO_CHARGE"
-        assert send_from_browser(page, beta, prompt, status=409) == previous
-        expect(status).to_contain_text("未收费")
+        if action == "order":
+            expect(page.get_by_label("提示词")).to_have_value(prompt)
+            expect(selector).to_be_checked()
+            assert send_from_browser(page, beta, prompt, status=409) == previous
+            expect(status).to_contain_text("未收费")
+        else:
+            expect(page.get_by_label("提示词")).to_have_value("")
+            expect(selector).not_to_be_checked()
+            expect_repeat(client, beta, buyer, prompt, *previous)
         assert calls[prompt] == 1 and ledger(client, beta, buyer)["billable_units"] == BETA.completion_tokens
         print(f"PASS {action} switch aborted {previous[1]}, neither view leaked text, and same-key recovery did not bill")
-    status.scroll_into_view_if_needed()
+    page.get_by_label("提示词").scroll_into_view_if_needed()
     page.screenshot(path=output_dir / "mobile-stream-recovered.png")
 
 

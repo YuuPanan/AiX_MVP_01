@@ -15,6 +15,7 @@ from aix.db import engine
 from aix.identity import create_operator
 from aix.main import app
 from tests.aix02_authorization import credentials, login, request, upload_supplier_proof
+from tests.aix02_permissions import select_workspace
 from tests.aix03_trade import upload
 from tests.scratch import verify_scratch
 
@@ -145,8 +146,10 @@ def inaccessible(client, rfq, order, excluded_user, excluded_scope):
         rfq_path = f"/rfqs/{rfq['id']}"
         for path in (rfq_path, rfq_path + "/messages", rfq_path + "/quotes", f"/orders/{order['id']}"):
             request(client, "GET", path, excluded_user, status=404, params=scope)
-        assert not any(item["id"] == rfq["id"] for item in request(client, "GET", "/rfqs", excluded_user, params=scope).json())
-        assert not any(item["id"] == order["id"] for item in request(client, "GET", "/orders", excluded_user, params=scope).json())
+        for path, resource in (("/rfqs", rfq), ("/orders", order)):
+            response = request(client, "GET", path, excluded_user, params=scope, status=404 if scope else 200)
+            if not scope:
+                assert not any(item["id"] == resource["id"] for item in response.json())
 
 
 def continue_existing_order(client, operator, order, buyer, seller, buyer_subject, seller_subject):
@@ -166,7 +169,7 @@ def run(legacy, fixture):
     verify_scratch("DATABASE_URL", "aix", "aix_regression")
     assert environ["AIX_ENV"] == "pilot" and environ["AIX_TOKEN_PROVIDER_URL"].startswith("https://aix-regression.invalid/")
     with engine().connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM public.alembic_version")) == "0016"
+        assert connection.scalar(text("SELECT version_num FROM public.alembic_version")) == "0018"
     operator_account = credentials()
     with Session(engine()) as session:
         create_operator(session, operator_account["email"], operator_account["password"])
@@ -210,6 +213,8 @@ def run(legacy, fixture):
         join(client, company_id, owner, buyer_account, buyer, "BUYER")
         join(client, company_id, owner, member_account, member, "FINANCE")
         join(client, outsider_company, outsider, seller_account, seller, "SUPPLIER")
+        request(client, "POST", "/products", seller, status=404, json=product_input)
+        select_workspace(client, seller, seller_subject, "supplier")
         request(client, "POST", "/products", seller, status=403, json=product_input)
         request(client, "POST", f"/products/{supplier_draft}/publish", operator, status=403,
                 json={"evidence_id": rights_id})
@@ -219,7 +224,11 @@ def run(legacy, fixture):
         print("PASS affiliated personal seller cannot create, publish or gain new approval; prior product remains listed")
         assert [org["id"] for org in request(client, "GET", "/organizations", buyer).json()] == [company_id]
         assert request(client, "GET", "/users/me", buyer).json()["personal_organization_id"] == buyer_subject
-        for actor, scope in ((buyer, buyer_subject), (member, member_subject), (member, company_id)):
+        request(client, "GET", f"/orders/{personal_order['id']}", buyer, status=404)
+        select_workspace(client, buyer, buyer_subject, "buyer")
+        select_workspace(client, member, member_subject, "buyer", 403)
+        request(client, "POST", "/rfqs", member, status=404, json=rfq_input(member_subject, product))
+        for actor, scope in ((buyer, buyer_subject), (member, company_id)):
             request(client, "POST", "/rfqs", actor, status=403, json=rfq_input(scope, product))
         request(client, "POST", "/rfqs", buyer, status=404, json=rfq_input(outsider_company, product))
         request(client, "POST", outstanding, buyer, status=403)
@@ -232,6 +241,7 @@ def run(legacy, fixture):
         continue_existing_order(client, operator, personal_order, buyer, seller, buyer_subject, seller_subject)
         print("PASS affiliation blocks new personal RFQs/reorders/quote acceptance and leaves existing orders actionable")
 
+        select_workspace(client, buyer, company_id, "buyer")
         business_rfq, business_quote = quote(client, product, buyer, company_id, seller, seller_subject)
         business_order = accepted(client, business_quote, buyer, company_id, company["name"], "COMPANY")
         company_scope = {"organization_id": company_id}
@@ -239,6 +249,8 @@ def run(legacy, fixture):
         assert [item["id"] for item in visible] == [business_order["id"]]
         assert request(client, "GET", f"/orders/{business_order['id']}", owner,
                        params=company_scope).json()["statement"]["buyer_title"] == company["name"]
+        request(client, "GET", "/orders", buyer, params={"organization_id": buyer_subject}, status=404)
+        select_workspace(client, buyer, buyer_subject, "buyer")
         scoped_personal = request(client, "GET", "/orders", buyer, params={"organization_id": buyer_subject}).json()
         assert [item["id"] for item in scoped_personal] == [personal_order["id"]]
         inaccessible(client, business_rfq, business_order, outsider, company_id)

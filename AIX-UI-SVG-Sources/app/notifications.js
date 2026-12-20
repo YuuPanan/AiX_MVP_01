@@ -79,7 +79,7 @@ function eventRow(item, escape, showTrace = true) {
 export async function renderNotifications(ctx, id) {
   const { panel, svg } = await ctx.mount(artwork, {
     title: "通知", top: 130, remove: ["Bottom Navigation", "Notice 01", "Notice 02", "Notice 03", "Notice 04"],
-    back: id ? "#notifications" : "#supply", backLabel: id ? "返回通知" : "返回供给工作台",
+    back: id ? "#notifications" : "#supply", backLabel: id ? "返回通知" : "返回供应工作台",
   });
   svg.querySelector('text[x="22"][y="134"]')?.remove();
   const heading = Array.from(svg.querySelectorAll("text")).find((text) => text.textContent === "Notifications");
@@ -100,6 +100,7 @@ export async function renderNotifications(ctx, id) {
           ${item.request_id ? `<div><dt>请求标识</dt><dd>${escape(item.request_id)}</dd></div>` : ""}
         </dl><ul class="notice-feed" aria-label="关联记录">${eventRow(item, escape, false)}</ul>`);
     } catch (failure) {
+      if ([403, 404].includes(failure.status)) throw failure;
       trace.insertAdjacentHTML("beforeend", `<p role="alert">${ctx.escape(failure.message)}</p>`);
     }
     return;

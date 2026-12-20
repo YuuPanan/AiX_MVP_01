@@ -108,7 +108,7 @@ def membership_race(client, workers: int) -> dict:
     revoke_id, overlap = revoke_before_role_check(client, owner, company, member_id, prior_session, offers[:2])
     retries, after = accept_competing_quotes(client, prior_session, offers)
     after["name"] = "quote_accept_old_session_after_membership_revoke"
-    assert all(response.status_code == 404 and response.json()["detail"] == "RFQ not found" for response in retries), [
+    assert all(response.status_code == 404 and response.json()["detail"] == "Workspace no longer available" for response in retries), [
         (response.status_code, response.text) for response in retries
     ]
 

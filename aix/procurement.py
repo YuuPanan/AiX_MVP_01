@@ -416,16 +416,20 @@ class TimelineEvent(BaseModel):
 
 
 def tenant_scope(model: type[Order] | type[RFQ], user: User, organization_id: str | None = None):
-    buyer_orgs = select(Membership.organization_id).where(
-        Membership.user_id == user.id, Membership.role.in_((*BUYERS, "FINANCE"))
+    if not user.organization_id or organization_id not in (None, user.organization_id):
+        raise HTTPException(404, "Organization not found")
+    # Recheck membership in the same statement that selects the resource.
+    active = select(Membership.organization_id).where(
+        Membership.user_id == user.id, Membership.organization_id == user.organization_id,
     )
-    supplier_orgs = select(Membership.organization_id).where(
-        Membership.user_id == user.id, Membership.role.in_((*SELLERS, "FINANCE"))
-    )
-    if organization_id is not None:
-        buyer_orgs = buyer_orgs.where(Membership.organization_id == organization_id)
-        supplier_orgs = supplier_orgs.where(Membership.organization_id == organization_id)
-    return or_(model.buyer_organization_id.in_(buyer_orgs), model.supplier_organization_id.in_(supplier_orgs))
+    if user.workspace == "buyer":
+        return model.buyer_organization_id.in_(active.where(Membership.role.in_(BUYERS)))
+    if user.workspace == "supplier":
+        return model.supplier_organization_id.in_(active.where(Membership.role.in_(SELLERS)))
+    if user.workspace == "finance":
+        finance = active.where(Membership.role == "FINANCE")
+        return or_(model.buyer_organization_id.in_(finance), model.supplier_organization_id.in_(finance))
+    raise HTTPException(403, "Organization role is not permitted")
 
 
 def visible_to(query, model: type[Order] | type[RFQ], user: User, organization_id: str | None = None):
@@ -491,6 +495,12 @@ def get_order(
     if order is None:
         raise HTTPException(404, "Order not found")
     return order
+
+
+def may_read_private_order_docs(order: Order, user: User) -> bool:
+    return user.is_operator or (
+        user.workspace in ("buyer", "finance") and user.organization_id == order.buyer_organization_id
+    )
 
 
 def require_order_state(order: Order, *states: str) -> None:
@@ -574,6 +584,8 @@ def transaction_snapshot(product: Product, supplier: Supplier, buyer: Organizati
 
 
 def buyer_subject(db: Session, user: User, organization_id: str) -> Organization:
+    if organization_id != user.organization_id:
+        raise HTTPException(404, "Organization not found")
     subject = db.get(Organization, organization_id)
     if subject is None:
         raise HTTPException(404, "Organization not found")
@@ -894,8 +906,6 @@ def visible_contract(
 
 @router.get("/orders/{order_id}", response_model=OrderDetail)
 def read_order(order_id: str, db: DB, user: CurrentUser, organization_id: str | None = None):
-    from .attachments import may_read_private_order_docs
-
     # Read the order, receipt and balances before any concurrent payment transition can change them.
     order = get_order(db, user, order_id, lock=True, organization_id=organization_id)
     contract = db.get(Contract, order.id)
@@ -904,7 +914,7 @@ def read_order(order_id: str, db: DB, user: CurrentUser, organization_id: str | 
     refunds = order_refunds(db, order.id)
     disputes = db.scalars(select(Dispute).where(Dispute.order_id == order.id)
                           .order_by(Dispute.created_at, Dispute.id)).all()
-    may_read_payment = may_read_private_order_docs(db, order, user, organization_id)
+    may_read_payment = may_read_private_order_docs(order, user)
     visible_payment = payment
     visible_refunds = refunds
     if not may_read_payment:
@@ -933,9 +943,16 @@ def read_order(order_id: str, db: DB, user: CurrentUser, organization_id: str | 
 def order_timeline(order_id: str, db: DB, user: CurrentUser,
                    limit: Annotated[int, Query(ge=1, le=100)] = 50,
                    after_id: Annotated[int, Query(ge=0)] = 0, organization_id: str | None = None):
-    get_order(db, user, order_id, organization_id=organization_id)
-    return db.scalars(select(AuditLog).where(AuditLog.entity_type == "order", AuditLog.entity_id == order_id,
-                                            AuditLog.id > after_id).order_by(AuditLog.id).limit(limit)).all()
+    order = get_order(db, user, order_id, organization_id=organization_id)
+    events = db.scalars(select(AuditLog).where(AuditLog.entity_type == "order", AuditLog.entity_id == order_id,
+                                              AuditLog.id > after_id).order_by(AuditLog.id).limit(limit)).all()
+    if may_read_private_order_docs(order, user):
+        return events
+    return [
+        TimelineEvent.model_validate(event).model_copy(update={"details": None})
+        if event.action.startswith(("payment.", "refund.")) else event
+        for event in events
+    ]
 
 
 def csv_cell(value):
@@ -998,9 +1015,7 @@ def archive_contract(order_id: str, payload: ContractInput, db: DB, user: Operat
 
 @router.post("/orders/{order_id}/contract/confirm", response_model=ContractView)
 def confirm_contract(order_id: str, payload: ContractConfirmation, db: DB, user: CurrentUser):
-    from .attachments import may_read_private_order_docs
-
-    order = get_order(db, user, order_id, lock=True)
+    order = get_order(db, user, order_id, lock=True, organization_id=payload.organization_id)
     if payload.organization_id == order.buyer_organization_id:
         require_role(db, user, payload.organization_id, *BUYERS)
         field = "buyer_confirmed_at"
@@ -1020,7 +1035,7 @@ def confirm_contract(order_id: str, payload: ContractConfirmation, db: DB, user:
         if contract.buyer_confirmed_at and contract.supplier_confirmed_at:
             transition(db, user, order, "PAYMENT_PENDING", "payment.awaiting_verification")
         db.commit()
-    may_read_payment = may_read_private_order_docs(db, order, user, payload.organization_id)
+    may_read_payment = may_read_private_order_docs(order, user)
     return visible_contract(db, order, contract, compute_reservation_summary(db, order),
                             may_read_payment=may_read_payment)
 
@@ -1132,10 +1147,8 @@ def list_payment_receipts(
     order_id: UUID, db: DB, user: CurrentUser, organization_id: str | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0)] = 0,
 ):
-    from .attachments import may_read_private_order_docs
-
     order = get_order(db, user, str(order_id), organization_id=organization_id)
-    if not may_read_private_order_docs(db, order, user, organization_id):
+    if not may_read_private_order_docs(order, user):
         raise HTTPException(404, "Payment receipts not found")
     rows = select(PaymentReceipt).where(PaymentReceipt.order_id == order.id)
     return db.scalars(rows.order_by(PaymentReceipt.submitted_at.desc(), PaymentReceipt.id).limit(limit).offset(offset)).all()
@@ -1324,6 +1337,8 @@ def add_dispute_evidence(order_id: str, dispute_id: str, payload: EvidenceInput,
     from .attachments import require_order_attachment
 
     order = get_order(db, user, order_id, lock=True)
+    if not user.is_operator:
+        require_role(db, user, user.organization_id)
     get_dispute(db, order, dispute_id)
     if require_order_attachment(db, order, payload.evidence_ref, "DISPUTE") is None:
         raise HTTPException(422, "Upload a dispute attachment before submitting evidence")
@@ -1489,19 +1504,6 @@ def resolve_refund_capacity_review(order_id: str, refund_id: str, payload: Refun
     })
     db.commit()
     return refund
-
-
-@router.get("/organizations/{organization_id}/supplier-overview")
-def supplier_overview(organization_id: str, db: DB, user: CurrentUser) -> dict[str, int]:
-    require_role(db, user, organization_id, *SELLERS)
-    orders = select(func.count(Order.id)).where(
-        Order.supplier_organization_id == organization_id, Order.state.not_in(("COMPLETED", "CANCELLED")),
-    ).scalar_subquery()
-    quotes = select(func.count(RFQ.id)).where(
-        RFQ.supplier_organization_id == organization_id, RFQ.state == "SUBMITTED",
-    ).scalar_subquery()
-    active_orders, pending_quotes = db.execute(select(orders, quotes)).one()
-    return {"active_orders": active_orders, "pending_quotes": pending_quotes}
 
 
 @router.get("/billing/statements", response_model=list[BillingStatement])

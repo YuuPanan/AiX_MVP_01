@@ -20,7 +20,8 @@ from .catalog import require_open_intake
 from .db import Base, DB, utcnow
 from .identity import CurrentUser, Operator, User, require_role
 from .procurement import (
-    Order, get_order, require_no_approved_refund, require_order_authorization, require_order_state, require_verified_credit,
+    Order, get_order, may_read_private_order_docs, require_no_approved_refund, require_order_authorization,
+    require_order_state, require_verified_credit,
 )
 from .settings import secret
 
@@ -132,7 +133,7 @@ class GatewayProfile(BaseModel):
 class UsageView(BaseModel):
     id: str
     order_id: str
-    idempotency_key: str
+    idempotency_key: str | None
     status: str
     requested_model: str
     provider_model: str | None
@@ -567,9 +568,13 @@ def usage_records(
     query = select(Usage).where(Usage.order_id == order.id)
     if usage_id is not None:
         query = query.where(Usage.id == str(usage_id))
-    return db.scalars(
+    records = db.scalars(
         query.order_by(Usage.created_at, Usage.id).offset(offset).limit(limit)
     ).all()
+    if may_read_private_order_docs(order, user):
+        return records
+    private = {"idempotency_key": None, "provider_request_id": None, "reconciliation_reference": None}
+    return [UsageView.model_validate(row, from_attributes=True).model_copy(update=private) for row in records]
 
 
 @router.get("/admin/token/usage", response_model=list[OperatorUsageView])

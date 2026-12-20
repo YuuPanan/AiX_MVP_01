@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, EmailStr, StringConstraints, field_validator
 from sqlalchemy import DateTime, ForeignKey, String, UniqueConstraint, delete, select, update
@@ -31,6 +31,8 @@ class LoginSession(Base):
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    organization_id: Mapped[str | None] = mapped_column(String(36))
+    workspace: Mapped[str | None] = mapped_column(String(20))
 
 
 class Organization(Base):
@@ -43,6 +45,7 @@ class Organization(Base):
     personal_owner_id: Mapped[str | None] = mapped_column(
         ForeignKey("users.id", name="fk_organizations_personal_owner_id"),
     )
+    personal_access: Mapped[str | None] = mapped_column(String(8))
 
 
 class Membership(Base):
@@ -105,6 +108,27 @@ class SessionView(BaseModel):
     expires_at: datetime
 
 
+class WorkspaceSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    organization_id: str | None
+    mode: Literal["buyer", "supplier", "finance", "operator"]
+
+
+class Workspace(WorkspaceSelection):
+    name: str
+    role: Literal["OWNER", "BUYER", "SUPPLIER", "FINANCE", "OPERATOR"]
+    personal: bool = False
+    needs_supplier_profile: bool = False
+    registration_country: str | None = None
+
+
+class WorkspaceState(BaseModel):
+    user: UserView
+    options: list[Workspace]
+    current: Workspace | None
+
+
 class PasswordChange(BaseModel):
     current_password: Password
     new_password: Password
@@ -159,8 +183,19 @@ class InvitationSummary(InvitationInput):
     expires_at: datetime
 
 
+InvitationCode = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
+
+
 class InvitationAcceptance(BaseModel):
-    invitation_code: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
+    invitation_code: InvitationCode
+
+
+class Registration(Credentials):
+    model_config = ConfigDict(extra="forbid")
+
+    # Older clients registered individual purchasers without a choice.
+    intent: Literal["buyer", "supplier", "join"] = "buyer"
+    invitation_code: InvitationCode | None = None
 
 
 class MemberView(BaseModel):
@@ -204,11 +239,6 @@ def add_user(db: Session, credentials: Credentials, *, is_operator: bool = False
         if getattr(getattr(error.orig, "diag", None), "constraint_name", None) == "uq_users_email":
             raise HTTPException(409, "Account already exists") from None
         raise
-    if not is_operator:
-        personal = Organization(id=str(uuid4()), name="个人采购", personal_owner_id=user.id)
-        db.add(personal)
-        db.flush()
-        db.add(Membership(organization_id=personal.id, user_id=user.id, role="OWNER"))
     return user
 
 
@@ -225,26 +255,108 @@ def token_digest(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
-def active_session(
-    db: DB, auth: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-) -> LoginSession:
+def session_key(auth: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> str:
     if auth and len(auth.credentials) == 43 and auth.credentials.isascii():
-        login_session = db.scalar(select(LoginSession).where(
-            LoginSession.token_hash == token_digest(auth.credentials), LoginSession.expires_at > utcnow(),
-        ))
-        if login_session is not None:
-            return login_session
+        return token_digest(auth.credentials)
     raise HTTPException(401, "Valid bearer token required", headers={"WWW-Authenticate": "Bearer"})
 
 
+def load_session(db: Session, key: str, *, edit: bool = False) -> LoginSession:
+    session = db.get(LoginSession, key, with_for_update={"read": not edit}, populate_existing=True)
+    if session is None or session.expires_at <= utcnow():
+        raise HTTPException(401, "Valid bearer token required", headers={"WWW-Authenticate": "Bearer"})
+    return session
+
+
+def active_session(db: DB, key: Annotated[str, Depends(session_key)]) -> LoginSession:
+    return load_session(db, key)
+
+
+def editing_session(db: DB, key: Annotated[str, Depends(session_key)]) -> LoginSession:
+    return load_session(db, key, edit=True)
+
+
 ActiveSession = Annotated[LoginSession, Depends(active_session)]
+EditingSession = Annotated[LoginSession, Depends(editing_session)]
 
 
-def current_user(db: DB, session: ActiveSession) -> User:
+def account_user(db: DB, session: ActiveSession) -> User:
     user = db.get(User, session.user_id)
     if user is None or user.email.casefold().endswith(SANDBOX_EMAIL_SUFFIX):
         raise HTTPException(401, "Valid bearer token required", headers={"WWW-Authenticate": "Bearer"})
     return user
+
+
+AccountUser = Annotated[User, Depends(account_user)]
+
+
+def workspace_options(db: Session, user: User) -> list[Workspace]:
+    from .catalog import Supplier
+    from .procurement import RFQ
+
+    if user.is_operator:
+        return [Workspace(organization_id=None, mode="operator", name="平台运营", role="OPERATOR")]
+    # An automatic personal membership alone is not a second business identity.
+    supplier = select(Supplier.id).where(Supplier.organization_id == Organization.id).exists()
+    purchases = select(RFQ.id).where(RFQ.buyer_organization_id == Organization.id).exists()
+    rows = db.execute(select(Organization, Membership.role, supplier, purchases).join(Membership).where(
+        Membership.user_id == user.id,
+    ).order_by(Organization.personal_owner_id.is_not(None), Organization.name, Organization.id)).all()
+    affiliated = any(org.personal_owner_id is None for org, *_ in rows)
+    options = []
+    for org, role, has_supplier, has_purchases in rows:
+        personal = org.personal_owner_id is not None
+        fields = dict(organization_id=org.id, role=role, personal=personal,
+                      registration_country=org.registration_country)
+        if personal:
+            if org.personal_owner_id != user.id or role != "OWNER":
+                continue
+            buyer = org.personal_access in ("buyer", "both") and (not affiliated or has_purchases)
+            seller = org.personal_access in ("supplier", "both") and (not affiliated or has_supplier)
+        else:
+            buyer = role in ("OWNER", "BUYER")
+            seller = role == "SUPPLIER" or (role == "OWNER" and has_supplier)
+        if buyer:
+            options.append(Workspace(mode="buyer", name=org.name, **fields))
+        if seller:
+            options.append(Workspace(mode="supplier", name="个人供应" if personal else org.name,
+                                     needs_supplier_profile=not has_supplier, **fields))
+        if role == "FINANCE":
+            options.append(Workspace(mode="finance", name=org.name, **fields))
+    return options
+
+
+def find_workspace(options: list[Workspace], organization_id: str | None, mode: str | None) -> Workspace | None:
+    return next((item for item in options if item.organization_id == organization_id and item.mode == mode), None)
+
+
+def scoped_user(db: Session, session: LoginSession, request: Request | None = None) -> User:
+    user = account_user(db, session)
+    current = find_workspace(workspace_options(db, user), session.organization_id, session.workspace)
+    if current is None:
+        raise HTTPException(404, "Workspace no longer available")
+    if request is not None:
+        expected = request.headers.get("X-AIX-Workspace")
+        if expected is not None and expected != f"{current.organization_id or ''}:{current.mode}":
+            raise HTTPException(403, "Workspace changed")
+        if not user.is_operator and any(value != current.organization_id
+                                        for value in request.query_params.getlist("organization_id")):
+            raise HTTPException(404, "Organization not found")
+    # These two attributes live only on this request's ORM instance.
+    user.organization_id = current.organization_id
+    user.workspace = current.mode
+    return user
+
+
+def recheck_workspace(db: Session, token_hash: str, organization_id: str | None, mode: str) -> User:
+    session = load_session(db, token_hash)
+    if (session.organization_id, session.workspace) != (organization_id, mode):
+        raise HTTPException(403, "Workspace changed")
+    return scoped_user(db, session)
+
+
+def current_user(db: DB, session: ActiveSession, request: Request) -> User:
+    return scoped_user(db, session, request)
 
 
 CurrentUser = Annotated[User, Depends(current_user)]
@@ -262,12 +374,20 @@ Operator = Annotated[User, Depends(operator)]
 def require_role(
     db: Session, user: User, organization_id: str, *roles: str, enterprise_only: bool = False,
 ) -> Membership:
-    membership = db.get(Membership, (organization_id, user.id))
+    if organization_id != user.organization_id:
+        raise HTTPException(404, "Organization not found")
+    membership = db.get(Membership, (organization_id, user.id), with_for_update={"read": True},
+                        populate_existing=True)
     if membership is None or (
         enterprise_only and db.get(Organization, organization_id).personal_owner_id is not None
     ):
         raise HTTPException(404, "Organization not found")
+    if membership.role != "OWNER" and membership.role.lower() != user.workspace:
+        raise HTTPException(404, "Workspace no longer available")
     if roles and membership.role not in roles:
+        raise HTTPException(403, "Organization role is not permitted")
+    # OWNER-only organization administration is shared. Business actions are side-specific.
+    if roles and roles != ("OWNER",) and (user.workspace == "supplier") != ("SUPPLIER" in roles):
         raise HTTPException(403, "Organization role is not permitted")
     return membership
 
@@ -289,11 +409,36 @@ router = APIRouter(tags=["Identity"])
 
 
 @router.post("/auth/register", response_model=UserView, status_code=201)
-def register(body: Credentials, db: DB) -> User:
+def register(body: Registration, db: DB) -> User:
+    if (body.intent == "join") != bool(body.invitation_code):
+        raise HTTPException(422, "Only company registration requires an invitation code")
     user = add_user(db, body)
-    audit(db, user, "user", user.id, "user.registered")
+    audit(db, user, "user", user.id, "user.registered", {"intent": body.intent})
+    if body.invitation_code:
+        join_by_invitation(db, user, body.invitation_code)
+    else:
+        personal = Organization(id=str(uuid4()), name="个人采购", personal_owner_id=user.id,
+                                personal_access=body.intent)
+        db.add(personal)
+        db.flush()
+        db.add(Membership(organization_id=personal.id, user_id=user.id, role="OWNER"))
     db.commit()
     return user
+
+
+@router.post("/auth/personal/purchasing", status_code=204)
+def enable_personal_purchasing(db: DB, session: EditingSession, request: Request) -> None:
+    user = scoped_user(db, session, request)
+    if user.workspace != "supplier":
+        raise HTTPException(403, "Personal supplier access required")
+    org = db.get(Organization, user.organization_id, with_for_update=True, populate_existing=True)
+    if org.personal_owner_id != user.id or org.personal_access != "supplier":
+        raise HTTPException(403, "Personal supplier access required")
+    require_independent_personal(db, org)
+    org.personal_access = "both"
+    session.workspace = "buyer"
+    audit(db, user, "organization", org.id, "personal.purchasing_enabled")
+    db.commit()
 
 
 @router.post("/auth/login")
@@ -311,9 +456,12 @@ def login(body: Credentials, db: DB, response: Response) -> SessionView:
         raise HTTPException(401, "Invalid login credentials")
     access_token = secrets.token_urlsafe(32)
     expires_at = utcnow() + timedelta(hours=8)
+    options = workspace_options(db, user)
     db.add(LoginSession(
         token_hash=token_digest(access_token),
         user_id=user.id, expires_at=expires_at,
+        organization_id=options[0].organization_id if options else None,
+        workspace=options[0].mode if options else None,
     ))
     audit(db, user, "user", user.id, "auth.login")
     db.commit()
@@ -321,8 +469,28 @@ def login(body: Credentials, db: DB, response: Response) -> SessionView:
     return SessionView(access_token=access_token, expires_at=expires_at)
 
 
+@router.get("/auth/workspaces")
+def list_workspaces(db: DB, session: ActiveSession, user: AccountUser) -> WorkspaceState:
+    options = workspace_options(db, user)
+    return WorkspaceState(user=UserView.model_validate(user), options=options,
+                          current=find_workspace(options, session.organization_id, session.workspace))
+
+
+@router.post("/auth/workspace")
+def select_workspace(body: WorkspaceSelection, db: DB, session: EditingSession) -> Workspace:
+    user = account_user(db, session)
+    selected = find_workspace(workspace_options(db, user), body.organization_id, body.mode)
+    if selected is None:
+        raise HTTPException(403, "Workspace not permitted")
+    session.organization_id = selected.organization_id
+    session.workspace = selected.mode
+    db.commit()
+    return selected
+
+
 @router.post("/auth/logout", status_code=204)
-def logout(db: DB, session: ActiveSession, user: CurrentUser) -> None:
+def logout(db: DB, session: EditingSession) -> None:
+    user = account_user(db, session)
     removed = db.execute(delete(LoginSession).where(LoginSession.token_hash == session.token_hash))
     if removed.rowcount:
         audit(db, user, "user", user.id, "auth.logout")
@@ -330,7 +498,12 @@ def logout(db: DB, session: ActiveSession, user: CurrentUser) -> None:
 
 
 @router.post("/auth/password/change", status_code=204)
-def change_password(body: PasswordChange, db: DB, user: CurrentUser) -> None:
+def change_password(body: PasswordChange, db: DB, key: Annotated[str, Depends(session_key)]) -> None:
+    # Lock all this account's sessions in one order before invalidating them.
+    owner = select(LoginSession.user_id).where(LoginSession.token_hash == key).scalar_subquery()
+    db.scalars(select(LoginSession.token_hash).where(LoginSession.user_id == owner)
+               .order_by(LoginSession.token_hash).with_for_update()).all()
+    user = account_user(db, load_session(db, key))
     db.refresh(user, with_for_update=True)
     if not verify_password(body.current_password, user.password_hash):
         raise HTTPException(400, "Invalid current password")
@@ -343,7 +516,7 @@ def change_password(body: PasswordChange, db: DB, user: CurrentUser) -> None:
 
 
 @router.get("/users/me")
-def me(db: DB, user: CurrentUser) -> ProfileView:
+def me(db: DB, user: AccountUser) -> ProfileView:
     personal_id = None if user.is_operator else db.scalar(
         select(Organization.id).where(Organization.personal_owner_id == user.id),
     )
@@ -359,10 +532,13 @@ def organization_view(organization: Organization, member: Membership) -> Organiz
 
 @router.post("/organizations", status_code=201)
 def create_organization(body: OrganizationCreate, db: DB, user: Operator) -> OrganizationView:
+    from .procurement import RFQ
+
     owner_email = body.owner_email.lower()
     if owner_email.endswith(SANDBOX_EMAIL_SUFFIX):
         raise HTTPException(404, "Owner account not found")
-    owner_id = db.scalar(select(User.id).where(User.email == owner_email).with_for_update(key_share=True))
+    owner_id = db.scalar(select(User.id).where(User.email == owner_email, User.is_operator.is_(False))
+                         .with_for_update(key_share=True))
     if owner_id is None:
         raise HTTPException(404, "Owner account not found")
     organization = Organization(
@@ -370,6 +546,16 @@ def create_organization(body: OrganizationCreate, db: DB, user: Operator) -> Org
     )
     db.add(organization)
     db.flush()
+    # A first enterprise replaces the empty personal context of a newly registered owner.
+    personal = select(Organization.id).where(
+        Organization.personal_owner_id == owner_id,
+        ~select(RFQ.id).where(RFQ.buyer_organization_id == Organization.id).exists(),
+    )
+    idle = select(LoginSession.token_hash).where(
+        LoginSession.user_id == owner_id, LoginSession.organization_id.in_(personal),
+        LoginSession.workspace == "buyer", LoginSession.expires_at > utcnow(),
+    ).with_for_update(skip_locked=True)
+    db.execute(update(LoginSession).where(LoginSession.token_hash.in_(idle)).values(organization_id=organization.id))
     membership = Membership(organization_id=organization.id, user_id=owner_id, role="OWNER")
     db.add(membership)
     audit(db, user, "organization", organization.id, "organization.created", {"owner_user_id": owner_id})
@@ -378,7 +564,7 @@ def create_organization(body: OrganizationCreate, db: DB, user: Operator) -> Org
 
 
 @router.get("/organizations")
-def list_organizations(db: DB, user: CurrentUser) -> list[OrganizationView]:
+def list_organizations(db: DB, user: AccountUser) -> list[OrganizationView]:
     rows = db.execute(select(Organization, Membership).join(Membership).where(
         Membership.user_id == user.id, Organization.personal_owner_id.is_(None),
     ).order_by(Organization.name, Organization.id))
@@ -478,9 +664,10 @@ def revoke_invitation(organization_id: str, email: EmailStr, db: DB, user: Curre
     db.commit()
 
 
-@router.post("/organization-invitations/accept", status_code=201)
-def accept_invitation(body: InvitationAcceptance, db: DB, user: CurrentUser) -> AcceptedInvitationView:
-    digest = token_digest(body.invitation_code)
+def join_by_invitation(db: Session, user: User, code: str) -> AcceptedInvitationView:
+    if user.is_operator:
+        raise HTTPException(403, "Operator cannot join a business workspace")
+    digest = token_digest(code)
     organization_id = db.scalar(select(OrganizationInvitation.organization_id).where(
         OrganizationInvitation.token_hash == digest, OrganizationInvitation.email == user.email,
     ))
@@ -502,9 +689,16 @@ def accept_invitation(body: InvitationAcceptance, db: DB, user: CurrentUser) -> 
     revoke_pending_invitations(db, organization_id, user.email, now)
     db.add(Membership(organization_id=organization_id, user_id=user.id, role=invitation.role))
     audit(db, user, "organization", organization_id, "membership.accepted", {"role": invitation.role})
-    view = AcceptedInvitationView(
+    return AcceptedInvitationView(
         user_id=user.id, email=user.email, role=invitation.role, organization_id=organization_id,
     )
+
+
+@router.post("/organization-invitations/accept", status_code=201)
+def accept_invitation(body: InvitationAcceptance, db: DB, session: EditingSession) -> AcceptedInvitationView:
+    view = join_by_invitation(db, account_user(db, session), body.invitation_code)
+    session.organization_id = view.organization_id
+    session.workspace = view.role.lower()
     db.commit()
     return view
 

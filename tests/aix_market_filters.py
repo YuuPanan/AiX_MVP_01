@@ -24,8 +24,8 @@ model = dict(gpu, id="api", market="TOKEN_API", name="QA Model", unit="IMAGE",
              specification=dict(model="qa-image", model_version="v1", api_type="IMAGE"))
 fixtures = {
     "auth/login": {"access_token": "fixture"},
-    "users/me": {"email": "buyer@example.test", "personal_organization_id": "buyer"},
-    "organizations": [],
+    "admin/orders/exception-list": {"items": [], "total": 0},
+    "admin/intake": {"paused": False},
     "products/gpu": dict(gpu, has_cover=True),
     "suppliers/vendor/public-profile": {"name": gpu["supplier_name"], "verified": True},
     "suppliers/vendor": dict(id="vendor", name="QA Compute", market="COMPUTE", status="APPROVED"),
@@ -38,6 +38,11 @@ fixtures = {
 
 def check(page, entry, client, *, operator=False):
     queries, errors, submissions = [], [], []
+    mode = "operator" if operator else "buyer"
+    user = dict(id=mode, email=f"{mode}@example.test", is_operator=operator)
+    identity = dict(mode=mode, organization_id=None if operator else "buyer", personal=not operator,
+                    name="平台运营" if operator else "个人采购", role="OPERATOR" if operator else "OWNER",
+                    registration_country=None)
     cover = BytesIO()
     Image.new("RGB", (120, 360), "teal").save(cover, "JPEG")
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -54,8 +59,10 @@ def check(page, entry, client, *, operator=False):
             submissions.append(path)
         if path == "products/gpu/cover":
             return route.fulfill(body=cover.getvalue(), content_type="image/jpeg")
-        if operator and path == "users/me":
-            return route.fulfill(json={"email": "operator@example.test", "is_operator": True})
+        if path == "auth/workspaces":
+            return route.fulfill(json=dict(user=user, current=identity, options=[identity]))
+        if path == "products/api":
+            return route.fulfill(status=503, json={"detail": "QA temporarily unavailable"})
         if path != "products":
             return route.fulfill(json=fixtures.get(path, {}), status=200 if path in fixtures else 404)
         query = dict(parse_qsl(url.query))
@@ -100,28 +107,21 @@ def check(page, entry, client, *, operator=False):
         expect(invitation).to_be_hidden()
         page.locator('a[href="#login"]').tap()
         expect(page.locator("[data-auth=login]")).to_be_visible()
-    page.locator("[name=email]").fill("buyer@example.test")
+    page.locator("[name=email]").fill(user["email"])
     page.locator("[name=password]").fill("fixture-password")
     page.locator(".auth-reveal").click()
     expect(page.locator("[name=password]")).to_have_attribute("type", "text")
     page.locator(".auth-reveal").click()
     expect(page.locator("[name=password]")).to_have_attribute("type", "password")
     page.locator("[data-auth=login] button[type=submit]").click()
-    form = page.locator("[data-search]")
-    results = page.locator("[data-products]")
-    field = lambda name: form.locator(f"[name={name}]")
-    submit = form.get_by_role("button", name="应用筛选")
-    expect(results.locator('a[href="#product/gpu"]')).to_be_visible()
+    nav = page.get_by_role("navigation", name="主导航")
+    expect(nav).to_be_visible()
     assert submissions == ["auth/login"]
-    form.locator("summary").click()
     if operator:
-        for width in (768, 1440):
-            page.set_viewport_size({"width": width, "height": 900})
-            for name in ("currency", "unit", "service_region"):
-                assert field(name).bounding_box()["width"] >= 130, (width, name)
-        results.locator('a[href="#product/gpu"]').click()
-        expect(page.locator(".product-hero .cover-image")).to_be_visible()
-        assert page.locator(".product-hero").bounding_box()["width"] >= 300
+        expect(page).to_have_url("http://127.0.0.1" + entry + "#ops")
+        expect(page.locator("[data-results]")).to_contain_text("当前没有待办")
+        expect(nav.locator('a[href="#market"]')).to_have_count(0)
+        assert not queries
         # Loading a previous card must not move the next button under the pointer.
         pending = []
         page.route("**/api/v1/compute/resources?*", lambda route: pending.append(route), times=1)
@@ -143,10 +143,26 @@ def check(page, entry, client, *, operator=False):
         page.mouse.click(rect["x"] + rect["width"] / 2, rect["y"] + rect["height"] / 2)
         expect(second).to_contain_text("暂无已登记")
         assert not errors, errors
-        print(entry, "operator filters, product detail and delayed resource expansion passed")
+        print(entry, "operator home and delayed resource expansion passed")
         return
+    expect(page).to_have_url("http://127.0.0.1" + entry + "#market")
+    assert nav.locator("a").evaluate_all("links => links.map(link => link.hash)") == [
+        "#market", "#rfqs", "#orders", "#wallet",
+    ]
+    form = page.locator("[data-search]")
+    results = page.locator("[data-products]")
+    field = lambda name: form.locator(f"[name={name}]")
+    submit = form.get_by_role("button", name="应用筛选")
+    expect(results.locator('a[href="#product/gpu"]')).to_be_visible()
+    form.locator("summary").click()
     expect(results.locator(".cover-image")).to_have_css("object-fit", "contain")
     if entry == "/":
+        original = page.viewport_size
+        for width in (768, 1440):
+            page.set_viewport_size({"width": width, "height": 900})
+            for name in ("currency", "unit", "service_region"):
+                assert field(name).bounding_box()["width"] >= 130, (width, name)
+        page.set_viewport_size(original)
         thumbnail = results.get_by_role("button", name="查看商品大图：H100")
         thumbnail.tap()
         page.get_by_role("dialog", name="商品大图").get_by_role("button", name="关闭").tap()
@@ -191,6 +207,11 @@ def check(page, entry, client, *, operator=False):
     preview = page.get_by_role("button", name="查看商品大图")
     expect(preview).to_be_visible()
     assert abs(inquiry.bounding_box()["y"] - top) <= 1
+    if entry == "/":
+        page.set_viewport_size({"width": 1440, "height": 900})
+        expect(page.locator(".product-hero .cover-image")).to_be_visible()
+        assert page.locator(".product-hero").bounding_box()["width"] >= 300
+        page.set_viewport_size(original)
     dialog = page.get_by_role("dialog", name="商品大图")
     preview.tap()
     expect(dialog).to_be_visible()
@@ -250,7 +271,7 @@ def check(page, entry, client, *, operator=False):
     page.set_viewport_size({"width": 568, "height": 320})
     results.locator('a[href="#product/api"]').click()
     expect(page.get_by_role("button", name="重试")).to_be_visible()
-    page.get_by_role("link", name="返回市场").tap()
+    page.locator('#content a[href="#market"]').tap()
     expect(results.locator('a[href="#product/api"]')).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors, errors

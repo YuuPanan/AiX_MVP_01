@@ -21,7 +21,23 @@ product=dict(id="qa-compute",supplier_id="qa-vendor",supplier_name="QA Compute",
 token=dict(product,id="qa-token",name="QA Model",market="TOKEN_API",unit="REQUEST",specification=dict(model="qa-text",model_version="v1"))
 products=[product]+[dict(product,id=f"qa-compute-{i}",name=f"QA A100 {i}",service_region=f"region-{i}") for i in range(1,4)]
 qa_id="qa-buyer"
-profiles = {"buyer": "OWNER", "finance": "FINANCE", "independent": None, "operator": None}
+
+
+def workspace(org, name, mode, role, personal=False):
+    return dict(organization_id=org, name=name, mode=mode, role=role, personal=personal, registration_country=None)
+
+
+def personal(account):
+    return workspace(f"qa-personal-{account}", "个人采购", "buyer", "OWNER", True)
+
+
+profiles = {
+    "buyer": [workspace(qa_id, "QA Buyer", mode, "OWNER") for mode in ("buyer", "supplier")] + [personal("buyer")],
+    "finance": [workspace(qa_id, "QA Buyer", "finance", "FINANCE"), personal("finance")],
+    "independent": [personal("independent")],
+    "operator": [workspace(None, "平台运营", "operator", "OPERATOR")],
+}
+current = {}
 rfq_id="a0000000-0000-4000-8000-000000000025"
 rfq=dict(id=rfq_id,buyer_organization_id=qa_id,supplier_organization_id="qa-vendor-org",
          product_id=product["id"],state="SUBMITTED",quantity="48",requirements="QA only",
@@ -49,7 +65,7 @@ def check_phone_layout(tab, *, source, navigation=True):
             const nav = document.querySelector('nav[aria-label="主导航"]');
             if (navigation && (!nav || nav.getBoundingClientRect().bottom > innerHeight + 1 ||
                 scroll.getBoundingClientRect().bottom > nav.getBoundingClientRect().top + 1)) return false;
-            return [...document.querySelectorAll('nav a,.board-header a,.board-header button,.figma-header a,.figma-header button')]
+            return [...document.querySelectorAll('nav a,.workspace a,.board-header a,.board-header button,.figma-header a,.figma-header button')]
                 .every(el => {
                     const b = el.getBoundingClientRect();
                     return b.height >= 44 && el.contains(document.elementFromPoint(b.x+b.width/2, b.y+b.height/2));
@@ -71,44 +87,65 @@ with TestClient(app) as c:
 @app.api_route("/api/v1/{part:path}",methods=["GET","POST"])
 async def fixture(part:str, request:Request):
     if part=="auth/register" and request.method=="POST":
-        name, domain = (await request.json())["email"].split("@")
+        registration = await request.json()
+        name, domain = registration["email"].split("@")
         assert domain == "example.test" and name not in profiles
-        profiles[name] = None
+        if registration["intent"] == "join":
+            assert registration["invitation_code"] == "qa-profile-invitation"
+            profiles[name] = [workspace(qa_id, "Z 企业", "buyer", "BUYER")]
+        else:
+            assert registration["intent"] == "buyer" and "invitation_code" not in registration
+            profiles[name] = [personal(name)]
         return JSONResponse({"id":name},201)
     if part=="auth/login":
         email = (await request.json())["email"]
         for name in profiles:
             if email == f"{name}@example.test":
+                current[name] = profiles[name][0]
                 return {"access_token":f"qa-{name}-local-only"}
     authorization = request.headers.get("authorization")
     account = next((name for name in profiles if authorization == f"Bearer qa-{name}-local-only"), None)
     if account is None:
         return JSONResponse({"detail":"test authorization required"},401)
     operator = account == "operator"
+    options = profiles[account]
+    if part == "auth/workspaces":
+        return {"user":dict(id=account,email=f"{account}@example.test",is_operator=operator),
+                "options":options, "current":current[account] if current[account] in options else None}
+    if part == "auth/workspace" and request.method == "POST":
+        body = await request.json()
+        for option in options:
+            if body == {key:option[key] for key in ("organization_id", "mode")}:
+                current[account] = option
+                return option
+        return JSONResponse({"detail":"Workspace not permitted"},403)
     if part=="organization-invitations/accept" and request.method=="POST":
         assert (await request.json()) == {"invitation_code":"qa-profile-invitation"}
-        profiles[account] = "BUYER"
+        current[account] = workspace(qa_id, "Z 企业", "buyer", "BUYER")
+        options[:] = [item for item in options if not item["personal"]] + [current[account]]
         return JSONResponse({"role":"BUYER","organization_id":qa_id},201)
-    if part=="users/me":
-        return {"email":f"{account}@example.test","is_operator":operator,
-                "personal_organization_id":None if operator else f"qa-personal-{account}"}
     if part in ("auth/logout", "auth/password/change") and request.method=="POST": return Response(status_code=204)
-    if part==f"organizations/{qa_id}/supplier-overview":
-        return {"active_orders":0,"pending_quotes":0}
+    if part==f"organizations/{current[account]['organization_id']}/supplier-overview":
+        return {"active_orders":0,"pending_quotes":0,"completed_orders":0,"published_products":0,
+                "as_of":"2026-12-20T12:00:00Z","resources":[]}
     if part in ("orders", f"organizations/{qa_id}/supplier-orders"): return []
     if part==f"organizations/{qa_id}/supplier-notifications":
         return {"items":[],"next_before_id":None}
     if part=="admin/orders/exception-list": return {"items":[],"total":0}
     if part=="admin/intake": return {"paused":False}
-    if part=="organizations":
-        if request.method == "POST":
-            if not operator: return JSONResponse({"detail":"Operator required"},403)
-            body = await request.json()
-            assert body == {"name":"QA Enterprise", "registration_country":"CN", "owner_email":"owner@example.test"}
-            return JSONResponse({"id":"qa-new-enterprise"},201)
-        return [{"id":qa_id,"name":"QA Buyer","role":profiles[account]}] if profiles[account] else []
+    if part=="organizations" and request.method=="POST":
+        if not operator: return JSONResponse({"detail":"Operator required"},403)
+        body = await request.json()
+        assert body == {"name":"QA Enterprise", "registration_country":"CN", "owner_email":"owner@example.test"}
+        return JSONResponse({"id":"qa-new-enterprise"},201)
+    if part=="suppliers" and request.method=="POST":
+        body = await request.json()
+        assert body["organization_id"] == current[account]["organization_id"] and current[account]["personal"]
+        current[account] = dict(current[account], mode="supplier")
+        options.append(current[account])
+        return JSONResponse({"id":"personal-supplier"},201)
     if part=="suppliers": return []
-    if part==f"organizations/{qa_id}/invitations" and request.method == "POST" and profiles[account] == "OWNER":
+    if part==f"organizations/{qa_id}/invitations" and request.method == "POST" and current[account]["role"] == "OWNER":
         return {"invitation_code":"qa-profile-invitation"}
     if part=="products":
         items=[token] if request.query_params.get("market")=="TOKEN_API" else products
@@ -208,11 +245,15 @@ try:
 
         def check_nav(tab, active):
             nav = tab.get_by_role("navigation", name="主导航")
-            selected = nav.locator("a[aria-current=page]")
+            expect(tab.locator("body")).to_have_attribute("data-page", active)
+            expect(nav).to_be_visible()
+            selected = tab.locator('.workspace a[aria-current=page], nav[aria-label="主导航"] a[aria-current=page]')
+            if active == "supply":
+                expect(tab.locator(".workspace .wordmark")).to_have_attribute("href", "#supply")
             expect(selected).to_have_count(1)
-            expect(selected).to_have_attribute("href", "#" + active)
-            profile = nav.locator("a").last
-            expect(profile).to_have_attribute("href", "#profile")
+            parent = {"quotes": "rfqs", "monitor": "orders"}.get(active, active)
+            expect(selected).to_have_attribute("href", "#" + parent)
+            profile = tab.locator('.workspace a[href="#profile"]')
             expect(profile).to_have_accessible_name("个人")
             assert nav.locator("a").evaluate_all("""links => {
                 const boxes = links.map(link => link.getBoundingClientRect());
@@ -249,15 +290,16 @@ try:
         def sign_in(entry, mobile=False, email="buyer@example.test"):
             tab = auth_page(entry, mobile)
             submit_auth(tab.locator("form[data-auth=login]"), email)
-            expect_market(tab, entry)
+            home = {"operator@example.test": "ops", "finance@example.test": "orders"}.get(email, "market")
+            expect(tab).to_have_url(origin + entry.split("#")[0] + "#" + home)
+            check_nav(tab, home)
             return tab
 
         for mobile in (False, True):
             entry = "/mobile/" if mobile else "/"
             tab = auth_page(entry + "#register", mobile)
-            companies = [{"id":"first","name":"A 企业","role":"BUYER"},
-                         {"id":qa_id,"name":"Z 企业","role":"BUYER"}]
-            tab.route(origin + "/api/v1/organizations", lambda route: route.fulfill(json=companies))
+            owner_options = profiles["buyer"]
+            profiles["buyer"] = [workspace("first", "A 企业", "buyer", "BUYER")]
             tab.locator("summary", has_text="使用已有账号接受邀请").click()
             submit_auth(tab.locator("[data-auth=accept-invitation]"), "buyer@example.test", True)
             expect_market(tab, entry)
@@ -268,13 +310,16 @@ try:
                 tab.get_by_role("button", name="提交询价", exact=True).click()
             assert sent.value.status == 201 and calls[-1]["organization_id"] == qa_id
             expect(tab.locator("[data-refresh-quotes]")).to_be_visible()
-            tab.locator('nav a[href="#profile"]').click()
-            expect(tab.locator("[data-organization]")).to_have_value(qa_id)
-            companies.pop()
+            tab.locator('.workspace a[href="#profile"]').click()
+            expect(tab.locator("[data-workspace]")).to_have_value(qa_id + ":buyer")
+            profiles["buyer"].pop()
             tab.locator('nav a[href="#market"]').click()
             expect(tab.locator("#notice")).to_contain_text("权限已变更")
-            expect(tab).to_have_url(origin + entry + "#profile")
+            expect_market(tab, entry)
             expect(tab.locator("[data-rfq]")).to_have_count(0)
+            tab.locator('.workspace a[href="#profile"]').click()
+            expect(tab.locator(".profile-page")).to_contain_text("A 企业")
+            expect(tab.locator("[data-workspace]")).to_have_count(0)
             delayed = []
             tab.route(origin + "/api/v1/auth/logout", lambda route: delayed.append(route))
             with tab.expect_request(origin + "/api/v1/auth/logout"):
@@ -287,7 +332,7 @@ try:
             expect(tab.locator("[data-products] article").first).to_be_visible()
             expect(tab.locator("#notice")).to_be_hidden()
             tab.close()
-            profiles["buyer"] = "OWNER"
+            profiles["buyer"] = owner_options
 
             tab = sign_in(("/mobile/" if mobile else "/source/") + "#market", mobile)
             nav = check_nav(tab, "market")
@@ -320,59 +365,56 @@ try:
             tab.locator(".board-back,.figma-icon-link").click()
             expect(tab.locator("input[name=q]")).to_have_value("H100")
             expect(tab.get_by_role("heading", name="QA H100")).to_be_visible()
-            expect(tab.locator("[data-organization], [data-mode], [data-market-personal-supply], a[href='#account']")).to_have_count(0)
+            expect(tab.locator("[data-workspace], [data-market-personal-supply], a[href='#account']")).to_have_count(0)
             if not mobile:
                 nav.locator('a[href="#orders"]').click()
                 expect(tab.get_by_text("当前企业暂无订单。", exact=True)).to_be_visible()
-                expect(tab.locator('svg [id="04 My Orders Content"] text[x="160"][y="132"]')).to_have_text("订单")
-            nav.locator('a[href="#profile"]').click()
+                expect(tab.locator('svg [id="04 My Orders Content"] text[x="160"][y="132"]')).to_have_text("采购订单")
+            tab.locator('.workspace a[href="#profile"]').click()
             check_nav(tab, "profile")
             assert tab.evaluate("document.documentElement.scrollWidth === innerWidth")
             if evidence:
                 tab.screenshot(path=evidence / ("profile-mobile.png" if mobile else "profile-desktop.png"))
             expect(tab.locator("[data-team=invite]")).to_have_count(1)
             expect(tab.locator("[data-create-organization]")).to_have_count(0)
-            expect(tab.locator("[data-personal-orders]")).to_have_count(1)
+            expect(tab.locator("[data-workspace]")).to_have_value(qa_id + ":buyer")
             tab.get_by_text("邀请成员", exact=True).click()
             invite = tab.locator("[data-team=invite]")
             invite.locator("input[name=email]").fill("colleague@example.test")
             invite.get_by_role("button", name="生成邀请").click()
             expect(tab.locator("[data-invitation]")).to_contain_text("qa-profile-invitation")
-            tab.locator("[data-organization]").select_option("qa-personal-buyer")
+            tab.locator("[data-workspace]").select_option("qa-personal-buyer:buyer")
+            check_nav(tab, "market")
+            tab.locator('.workspace a[href="#profile"]').click()
+            expect(tab.locator("[data-workspace]")).to_have_value("qa-personal-buyer:buyer")
             expect(tab.locator("[data-team=invite], [data-invitation]")).to_have_count(0)
-            tab.locator("[data-organization]").select_option(qa_id)
+            tab.locator("[data-workspace]").select_option(qa_id + ":buyer")
+            check_nav(tab, "market")
+            tab.locator('.workspace a[href="#profile"]').click()
             expect(tab.locator("[data-invitation]")).to_be_empty()
-            tab.locator("select[data-mode]").select_option("supplier")
-            check_nav(tab, "profile").locator('a[href="#supply"]').click()
+            tab.locator("[data-workspace]").select_option(qa_id + ":supplier")
             nav = check_nav(tab, "supply")
             shortcuts = tab.locator(".supplier-shortcuts").get_by_role("link")
-            expect(shortcuts).to_have_text(["处理询价", "查看订单", "管理商品", "订单账单"])
+            expect(shortcuts).to_have_text(["商品与资质", "收到的询价", "报价", "供应订单", "履约", "供应账单"])
             assert shortcuts.evaluate_all("links => links.map(link => link.hash)") == [
-                "#rfqs", "#orders", "#supply/products", "#wallet",
+                "#supply/products", "#rfqs", "#quotes", "#orders", "#monitor", "#wallet",
             ]
+            expect(nav.locator("a")).to_have_text(["工作台", "询价报价", "订单履约", "供应账单"])
             for shortcut in shortcuts.all():
                 expect(shortcut).to_be_visible()
-            if mobile:
-                tab.locator('.figma-body a[href="#monitor"]').click()
-            else:
-                nav.locator('a[href="#monitor"]').click()
+            check_phone_layout(tab, source=not mobile)
+            shortcuts.and_(tab.locator('a[href="#monitor"]')).click()
             expect(tab.get_by_text("本页暂无符合条件的供应订单。", exact=True)).to_be_visible()
-            check_nav(tab, "supply" if mobile else "monitor")
-            if mobile:
-                nav.locator('a[href="#supply"]').click()
-                tab.locator('.figma-body a[href="#notifications"]').click()
-            else:
-                nav.locator('a[href="#notifications"]').click()
+            check_nav(tab, "monitor")
+            tab.locator('.workspace a[href="#notifications"]').click()
             expect(tab.get_by_text("当前分类暂无通知。", exact=True)).to_be_visible()
-            check_nav(tab, "supply" if mobile else "notifications")
-            nav.locator('a[href="#profile"]').click()
-            tab.locator("select[data-mode]").select_option("buyer")
-            check_nav(tab, "profile").locator('a[href="#market"]').click()
+            check_nav(tab, "notifications")
+            tab.locator('.workspace a[href="#profile"]').click()
+            tab.locator("[data-workspace]").select_option(qa_id + ":buyer")
             expect(tab.get_by_role("heading",name="QA H100")).to_be_visible()
             check_nav(tab, "market")
             tab.close()
         operator_tab = sign_in("/source/#ops", email="operator@example.test")
-        operator_tab.get_by_role("navigation").locator('a[href="#ops"]').click()
         check_nav(operator_tab, "ops")
         expect(operator_tab.get_by_text("当前没有待办。", exact=True)).to_be_visible()
         expect(operator_tab.locator('svg [id="09 Notifications Content"] text[x="160"][y="132"]')).to_have_text("运营待办")
@@ -382,22 +424,30 @@ try:
             tab = sign_in(entry + "#profile", mobile, "independent@example.test")
             if mobile:
                 tab.set_viewport_size({"width": 320, "height": 720})
-            nav = check_nav(tab, "market")
-            expect(tab.get_by_text("申请或管理个人供应", exact=True)).to_have_count(0)
-            nav.get_by_role("link", name="个人", exact=True).click()
+            check_nav(tab, "market")
+            expect(tab.get_by_text("申请个人供应", exact=True)).to_have_count(0)
+            tab.locator('.workspace a[href="#profile"]').click()
             check_nav(tab, "profile")
-            expect(tab.locator("[data-organization]")).to_have_value("qa-personal-independent")
+            expect(tab.locator("[data-workspace]")).to_have_count(0)
             expect(tab.locator("[data-team=invite], [data-create-organization], [data-personal-orders]")).to_have_count(0)
             expect(tab.locator("[data-password-change], [data-logout]")).to_have_count(2)
-            tab.locator("[data-personal-supply]").click()
+            tab.get_by_text("申请个人供应", exact=True).click()
+            application = tab.locator("[data-register-supplier]")
+            application.locator("[name=name]").fill("QA 个人供应")
+            application.get_by_role("button").click()
+            check_nav(tab, "supply")
+            tab.locator('.supplier-shortcuts a[href="#supply/products"]').click()
             expect(tab).to_have_url(origin + entry + "#supply/products")
             expect(tab.locator("[data-register-supplier]")).to_be_visible()
             tab.locator(".board-back,.figma-icon-link").click()
             expect(tab.locator(".supplier-shortcuts")).to_be_visible()
-            check_nav(tab, "supply").get_by_role("link", name="个人", exact=True).click()
+            check_nav(tab, "supply")
+            tab.locator('.workspace a[href="#profile"]').click()
+            expect(tab.locator("[data-workspace]")).to_have_value("qa-personal-independent:supplier")
             tab.locator("[data-logout]").click()
             expect(tab.locator("form[data-auth=login]")).to_be_visible()
             tab.close()
+            profiles["independent"] = [personal("independent")]
 
             for alias, account in (("team", "finance"), ("account", "operator")):
                 tab = sign_in(entry + "#" + alias, mobile, account + "@example.test")
@@ -407,14 +457,15 @@ try:
                 expect(tab.locator("[data-team=invite]")).to_have_count(0)
                 expect(tab.locator("[data-create-organization]")).to_have_count(int(account == "operator"))
                 if account == "finance":
-                    expect(tab.locator("[data-mode]")).to_be_disabled()
-                    expect(tab.locator("[data-organization]")).to_have_value(qa_id)
-                    tab.locator("[data-organization]").select_option("qa-personal-finance")
-                    expect(tab.locator("[data-mode]")).to_have_value("buyer")
+                    expect(tab.locator("[data-workspace]")).to_have_value(qa_id + ":finance")
+                    tab.locator("[data-workspace]").select_option("qa-personal-finance:buyer")
+                    expect_market(tab, entry)
+                    tab.locator('.workspace a[href="#profile"]').click()
                     check_nav(tab, "profile")
+                    expect(tab.locator("[data-workspace]")).to_have_value("qa-personal-finance:buyer")
                     expect(tab.locator("[data-team=invite]")).to_have_count(0)
                 else:
-                    expect(tab.locator("[data-personal-supply]")).to_have_count(0)
+                    expect(tab.locator("[data-register-supplier], [data-workspace]")).to_have_count(0)
                     tab.locator("summary", has_text="创建企业").click()
                     creation = tab.locator("[data-create-organization]")
                     creation.locator("[name=name]").fill("QA Enterprise")
@@ -440,13 +491,16 @@ try:
                 tab.get_by_role("link", name="创建账号", exact=True).click()
                 if form_name == "accept-invitation":
                     tab.locator("summary", has_text="使用已有账号接受邀请").click()
+                else:
+                    intent = "join" if code else "buyer"
+                    tab.locator(f'a[href="#register/{intent}"]').click()
                 posts = []
                 tab.on("request", lambda req: posts.append(req.url.removeprefix(origin + "/api/v1/"))
                        if req.method == "POST" else None)
                 submit_auth(tab.locator(f"form[data-auth={form_name}]"), email, code)
                 expect_market(tab, entry)
                 assert posts == (["auth/register"] if form_name == "register" else []) + ["auth/login"] + (
-                    ["organization-invitations/accept"] if code else [])
+                    ["organization-invitations/accept"] if form_name == "accept-invitation" else [])
                 tab.close()
 
             tab = sign_in(entry + "#rfqs/" + rfq_id, mobile)
@@ -532,7 +586,7 @@ try:
                 expect(tab.get_by_text("询价编号")).to_be_visible()
                 expect(tab.get_by_text(rfq_id)).to_be_visible()
 
-                nav.locator('a[href="#messages"]').click()
+                tab.locator('.workspace a[href="#messages"]').click()
                 conversation = tab.get_by_role("link",name="查看对话",exact=True).first
                 expect(conversation).to_be_visible()
                 expect(tab.locator('svg [id="Header"] path[d="M342 89 H356 M342 96 H352 M342 103 H348"]')).to_have_count(0)
@@ -549,7 +603,7 @@ try:
         browser.close()
     print(json.dumps({"routes":"pass","verified_assets":len(list(assets.iterdir())),"browser":"pass",
                       "viewports":["1280x950","320x720",*[f"{w}x{h}" for w,h in phone_sizes]],
-                      "auth_landing":"market","mock_rfq_calls":len(calls)}))
+                      "auth_landing":["market","ops","orders"],"mock_rfq_calls":len(calls)}))
 finally:
     server.should_exit=True
     th.join(4)

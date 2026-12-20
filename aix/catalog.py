@@ -3,14 +3,14 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_serializer, model_validator
 from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, LargeBinary, Numeric, String, UniqueConstraint, case, exists, func, or_, select
 from sqlalchemy.orm import Mapped, Session, column_property, contains_eager, mapped_column, relationship
 
 from .audit import audit
 from .db import Base, DB, utcnow
-from .identity import CurrentUser, Operator, Organization, User, require_independent_personal, require_role
+from .identity import CurrentUser, EditingSession, Operator, Organization, User, require_independent_personal, require_role, scoped_user
 
 
 Market = Literal["TOKEN_API", "COMPUTE"]
@@ -300,20 +300,32 @@ def change_intake(body: PauseInput, db: DB, user: Operator) -> IntakeView:
 
 
 @router.post("/suppliers", response_model=SupplierView, status_code=201)
-def register_supplier(body: SupplierInput, db: DB, user: CurrentUser) -> Supplier:
-    require_role(db, user, body.organization_id, "OWNER", "SUPPLIER")
-    organization = db.get(Organization, body.organization_id)
+def register_supplier(body: SupplierInput, db: DB, session: EditingSession, request: Request) -> Supplier:
+    user = scoped_user(db, session, request)
+    if body.organization_id != user.organization_id:
+        raise HTTPException(404, "Organization not found")
+    # Match membership changes' lock order and enforce one supplier per market.
+    organization = db.get(Organization, body.organization_id, with_for_update=True)
+    if user.workspace == "buyer":
+        require_role(db, user, body.organization_id, "OWNER")
+    else:
+        require_role(db, user, body.organization_id, "OWNER", "SUPPLIER")
     require_independent_personal(db, organization)
     if organization.personal_owner_id is not None and user.email.casefold() in body.name.casefold():
         raise HTTPException(422, "Use a public supplier name without your account email")
-    # Lock the organization before enforcing one supplier per market.
-    db.refresh(organization, with_for_update=True)
+    if user.workspace == "buyer" and (organization.personal_access == "both" or db.scalar(
+        select(Supplier.id).where(Supplier.organization_id == organization.id).limit(1)
+    )):
+        raise HTTPException(403, "Switch to the supplier workspace")
     if db.scalar(select(Supplier.id).where(
         Supplier.organization_id == body.organization_id, Supplier.market == body.market,
     )) is not None:
         raise HTTPException(409, "A supplier already exists in this market for the organization")
     supplier = Supplier(id=str(uuid4()), status="DRAFT", **body.model_dump())
     db.add(supplier)
+    if organization.personal_access == "buyer":
+        organization.personal_access = "both"
+    session.workspace = "supplier"
     audit(db, user, "supplier", supplier.id, "supplier.created")
     db.commit()
     return supplier

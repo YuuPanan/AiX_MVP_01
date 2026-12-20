@@ -25,7 +25,7 @@ def check(browser):
         const {renderOrders} = await import("/orders.js");
         const panel = document.querySelector("main");
         window.render = async ({state, role, order, receipts = [], usage = [], mobile = false, provision = null,
-                                actorRole, organizationId, list}) => {
+                                actorRole, organizationId, list, attachments = []}) => {
             const ctx = {
                 role, actorRole, mobile, organizationId: organizationId ?? (role === "supplier" ? "vendor" : "client"),
                 modelAttempts: new Map(), escape: String, scoped: path => path, bind() {},
@@ -33,7 +33,7 @@ def check(browser):
                     panel, svg: new DOMParser().parseFromString(art[file], "image/svg+xml").documentElement
                 }),
                 api: path => {
-                    if (path === "/orders") return list.map(item => ({...item, id:"test", snapshot:{name:"商品"}}));
+                    if (path === "/orders") return list.map(item => ({...item, snapshot:{name:item.id}}));
                     if (path === "/orders/local") return {
                         id: "local", rfq_id: "rfq", buyer_organization_id: "client", supplier_organization_id: "vendor",
                         state, snapshot: {name: "测试商品"}, market: "COMPUTE", amount: "4.00", currency: "USD",
@@ -46,7 +46,8 @@ def check(browser):
                     if (path.endsWith("provisioning")) return provision;
                     if (path.includes("/usage")) return usage;
                     if (path.endsWith("reservation")) return order.compute_reservation;
-                    if (path.endsWith("timeline") || path.endsWith("attachments")) return [];
+                    if (path.endsWith("timeline")) return [];
+                    if (path.endsWith("attachments")) return attachments;
                     throw Error(path);
                 },
             };
@@ -111,17 +112,29 @@ def check(browser):
     assert not page.get_by_role("button", name="确认验收").count()
     view("DELIVERED", "supplier", "退款", "争议与退款", dict(credit, refunds=[{"state": "APPROVED"}]))
     view("COMPLETED", "buyer", "部分退款", "交易账单", {"statement": {"payment_status": "PARTIALLY_REFUNDED"}})
-    view("DELIVERED", "supplier", "验收", "订单进度", credit, actorRole="OWNER", organizationId="client")
-    assert "采购" in page.locator('a[href="#profile"]').inner_text()
-    assert not page.get_by_role("button", name="确认验收").count()
-    view("CONTRACT_PENDING", "buyer", "供应方", "订单进度", {"contract": {}}, actorRole="OWNER", organizationId="vendor")
-    assert "供应" in page.locator('a[href="#profile"]').inner_text()
-    assert not page.get_by_role("button", name="确认合同").count()
-    rows = [{"buyer_organization_id": "client"}, {"supplier_organization_id": "client"}, {}]
-    for actor in ("OWNER", "BUYER"):
-        page.evaluate("fixture => render(fixture)", dict(role="buyer", actorRole=actor, list=rows))
-        assert page.locator("article").count() == 3
-        assert page.locator(".trade-side").all_inner_texts() == (["我方采购", "我方供应"] if actor == "OWNER" else [])
+    files = [dict(kind=kind, id=kind, reference=kind, filename=f"{kind}.pdf")
+             for kind in ("PAYMENT", "REFUND", "BANK_CREDIT", "DELIVERY")]
+    for mobile in (False, True):
+        for role, expected in (("buyer", {"PAYMENT", "REFUND", "DELIVERY"}), ("supplier", {"DELIVERY"})):
+            view("DELIVERED", role, "验收", "当前操作" if role == "buyer" else "订单进度",
+                 dict(credit, contract=dict(contract, payment_instructions="私有收款指引")),
+                 actorRole="OWNER", mobile=mobile, attachments=files)
+            text = page.locator("main").inner_text()
+            assert ("私有收款指引" in text) == (role == "buyer")
+            assert {f["kind"] for f in files if f["filename"] in text} == expected
+            assert bool(page.get_by_role("button", name="确认验收").count()) == (role == "buyer")
+
+    for role, org in (("supplier", "client"), ("buyer", "vendor"), ("buyer", "unrelated")):
+        status = page.evaluate("fixture => render(fixture).catch(error => error.status)",
+                               dict(role=role, actorRole="OWNER", organizationId=org, state="DELIVERED", order=credit))
+        assert status == 404 and not page.locator("main").inner_text()
+    rows = [dict(id="buy", buyer_organization_id="client", supplier_organization_id="other"),
+            dict(id="sell", buyer_organization_id="other", supplier_organization_id="client"),
+            dict(id="hidden", buyer_organization_id="foreign", supplier_organization_id="other")]
+    for role, expected in (("buyer", "buy"), ("supplier", "sell")):
+        for actor in ("OWNER", role.upper()):
+            page.evaluate("fixture => render(fixture)", dict(role=role, actorRole=actor, organizationId="client", list=rows))
+            assert page.locator("article h2").all_inner_texts() == [expected]
     page.close()
 
 

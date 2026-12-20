@@ -191,6 +191,10 @@ def reservation_view(db: Session, order: Order) -> ReservationView | None:
     )
 
 
+def blocking_reservations(now: datetime):
+    return or_(Reservation.status == "CONFIRMED", and_(Reservation.status == "HELD", Reservation.expires_at > now))
+
+
 def capacity_available(db: Session, resource: Resource, starts_at: datetime, ends_at: datetime,
                        gpu_count: int, now: datetime, *, exclude_order_id: str | None = None) -> bool:
     # Both writers hold the resource row lock. Provisioned reservations are counted by the actual provision.
@@ -199,7 +203,7 @@ def capacity_available(db: Session, resource: Resource, starts_at: datetime, end
     )
     reservations = select(Reservation.starts_at, Reservation.ends_at, Reservation.gpu_count).where(
         Reservation.resource_id == resource.id, Reservation.starts_at < ends_at, Reservation.ends_at > starts_at,
-        or_(Reservation.status == "CONFIRMED", and_(Reservation.status == "HELD", Reservation.expires_at > now)),
+        blocking_reservations(now),
     )
     if exclude_order_id is not None:
         provisions = provisions.where(Provision.order_id != exclude_order_id)

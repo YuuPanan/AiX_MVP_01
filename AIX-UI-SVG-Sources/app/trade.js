@@ -257,23 +257,27 @@ async function renderProduct(ctx, id) {
   await renderTrust(ctx, panel, product.id);
 }
 
-async function renderRfqList(ctx, messages) {
+async function renderRfqList(ctx, route) {
   const escape = ctx.escape;
-  const route = messages ? "messages" : "rfqs";
+  const messages = route === "messages";
+  const quotes = route === "quotes";
+  const title = messages ? "询价沟通" : quotes ? "报价" :
+    ctx.role === "supplier" ? "收到的询价" : ctx.role === "buyer" ? "采购询价" : "询价列表";
+  const states = quotes ? { QUOTED: "已报价", ACCEPTED: "已生成订单" } : { "": "全部", ...rfqStates };
   const { panel, svg, header } = await ctx.mount(messages ? threadListScreen : rfqListScreen, {
-    title: messages ? "询价沟通" : "询价列表", top: messages ? 134 : 114, crop: messages ? 76 : 55,
-    back: !messages && ctx.role === "supplier" ? "#supply" : undefined, backLabel: "返回供给",
+    title, top: messages ? 134 : 114, crop: messages ? 76 : 55,
+    back: !messages && ctx.role === "supplier" ? "#supply" : undefined, backLabel: "返回供应工作台",
     remove: messages ? [
       "Message Filters", "Conversation Nova AI", "Conversation Pixel Lab",
       "Conversation Sora Compute", "Conversation Global Media", "Conversation Beijing Robotics",
     ] : ["Quote Card Pending", "Quote Card Approved", "Quote Card Declined"],
   });
-  boardLabel(svg, messages ? "Messages" : "Quote Requests", messages ? "询价沟通" : "询价列表");
+  boardLabel(svg, messages ? "Messages" : "Quote Requests", title);
   if (messages) svg.querySelector('[id="Header"] text:first-child')?.remove();
   else svg.querySelector('path[d="M128 268 L118 278 L128 288"]')?.remove();
   panel.insertAdjacentHTML("beforeend", `
     ${messages ? "" : `<form data-state-filter class="stack">
-      <label>询价状态<select name="state"><option value="">全部</option>${Object.entries(rfqStates).map(([value, label]) =>
+      <label>${quotes ? "报价进度" : "询价状态"}<select name="state">${Object.entries(states).map(([value, label]) =>
         `<option value="${value}">${label}</option>`).join("")}</select></label>
       <button class="secondary" type="submit">筛选</button>
     </form>
@@ -287,7 +291,7 @@ async function renderRfqList(ctx, messages) {
         </div>
       </form>
     </dialog>`}
-    <section class="stack" data-inquiries aria-label="${messages ? "询价对话列表" : "询价记录"}"></section>`);
+    <section class="stack" data-inquiries aria-label="${messages ? "询价对话列表" : quotes ? "报价记录" : "询价记录"}"></section>`);
   const results = panel.querySelector("[data-inquiries]");
   let activeState = "";
   let activeRfqId = "";
@@ -314,16 +318,13 @@ async function renderRfqList(ctx, messages) {
     activeRfqId = rfqId;
     results.innerHTML = `${items.map((rfq) => {
       const product = byId.get(rfq.product_id);
-      const side = ctx.organizationId === rfq.buyer_organization_id ? "我方采购"
-        : ctx.organizationId === rfq.supplier_organization_id ? "我方供应" : "";
       return `<article class="record stack">
-        ${ctx.actorRole === "OWNER" && side ? `<span class="trade-side">${side}</span>` : ""}
         <h2>${escape(product?.name ?? `询价 ${rfq.id.slice(0, 8)}`)}</h2>
         <p>${escape(rfqStates[rfq.state] ?? rfq.state)} · ${escape(time(rfq.created_at))}</p>
         ${messages ? "" : `<p class="muted">${escape(rfq.quantity)} ${escape(units[product?.unit] ?? (rfq.compute_schedule ? "GPU 小时" : ""))}</p>`}
-        <a class="secondary" href="#${route}/${itemId(rfq.id)}">${messages ? "查看对话" : "查看询价"}</a>
+        <a class="secondary" href="#${route}/${itemId(rfq.id)}">${messages ? "查看对话" : quotes ? "查看报价" : "查看询价"}</a>
       </article>`;
-    }).join("") || `<p>${messages ? "暂无询价对话。" : "暂无符合条件的询价。"}</p>`}
+    }).join("") || `<p>${messages ? "暂无询价对话。" : quotes ? "暂无符合条件的报价。" : "暂无符合条件的询价。"}</p>`}
     ${rfqId ? "" : pager(offset, count)}`;
     if (!rfqId) bindPager(ctx, results, (next) => load(activeState, next));
   }
@@ -363,7 +364,7 @@ async function renderRfqList(ctx, messages) {
       }
     });
   }
-  await load("");
+  await load(quotes ? "QUOTED" : "");
 }
 
 function rfqSummary(ctx, rfq, product, quotes) {
@@ -380,11 +381,11 @@ function rfqSummary(ctx, rfq, product, quotes) {
   </section>`;
 }
 
-async function renderRfq(ctx, id) {
+async function renderRfq(ctx, id, route) {
   const escape = ctx.escape;
   const path = `/rfqs/${itemId(id)}`;
   const { panel, svg } = await ctx.mount(rfqDetailScreen, {
-    title: "询价与报价", top: 114, crop: 55, back: "#rfqs", backLabel: "返回询价",
+    title: "询价与报价", top: 114, crop: 55, back: `#${route}`, backLabel: route === "quotes" ? "返回报价" : "返回询价",
   });
   svg.querySelector('path[d="M656 268 L646 278 L656 288"]')?.remove();
   boardLabel(svg, "Review Quote Request", "询价与报价");
@@ -397,11 +398,7 @@ async function renderRfq(ctx, id) {
     const related = await ctx.api(ctx.scoped("/orders", { rfq_id: rfq.id, limit: 1 }));
     matchingOrder = related.find((order) => order.rfq_id === rfq.id);
   }
-  const opposite = ctx.actorRole === "OWNER" && (
-    (ctx.role === "buyer" && ctx.organizationId === rfq.supplier_organization_id) ||
-    (ctx.role === "supplier" && ctx.organizationId === rfq.buyer_organization_id));
   panel.insertAdjacentHTML("beforeend", `<div class="stack">
-    ${opposite ? `<p class="notice">此询价属于${ctx.role === "buyer" ? "供应" : "采购"}业务，请<a href="#profile">前往个人切换工作模式</a>后处理。</p>` : ""}
     <div class="row"><a href="#messages/${itemId(id)}">进入询价对话</a>
       <button type="button" class="secondary" data-refresh-quotes>刷新报价</button></div>
     ${rfqSummary(ctx, rfq, product, quotes)}
@@ -426,7 +423,7 @@ async function renderRfq(ctx, id) {
           <button type="submit" class="primary">确认报价并生成订单</button>
         </form>` : ""}
       </article>`;
-      }).join("") || "<p>暂未收到供应商报价。</p>"}
+      }).join("") || (canQuote ? "<p>尚未发送报价。</p>" : "<p>暂未收到供应商报价。</p>")}
       ${rfq.state === "ACCEPTED" ? `<a href="#orders${matchingOrder ? "/" + itemId(matchingOrder.id) : ""}" class="secondary">查看订单</a>` : ""}
     </section>
     ${canQuote && product && ["SUBMITTED", "QUOTED"].includes(rfq.state) ? `<section class="record stack"><h2>回复报价</h2>
@@ -598,6 +595,6 @@ export function renderTrade(ctx, page, id) {
   if (page === "market") return renderMarket(ctx);
   if (page === "product") return renderProduct(ctx, id);
   if (page === "messages" && id) return renderThread(ctx, id);
-  if (page === "rfqs" && id) return renderRfq(ctx, id);
-  return renderRfqList(ctx, page === "messages");
+  if (id && (page === "rfqs" || page === "quotes")) return renderRfq(ctx, id, page);
+  return renderRfqList(ctx, page);
 }

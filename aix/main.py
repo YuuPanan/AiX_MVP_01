@@ -68,7 +68,7 @@ def create_app() -> FastAPI:
             CORSMiddleware,
             allow_origins=origins,
             allow_methods=["GET", "POST", "PATCH", "DELETE"],
-            allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Filename"],
+            allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Filename", "X-AIX-Workspace"],
             expose_headers=["X-Request-ID", token.USAGE_ID_HEADER],
         )
 

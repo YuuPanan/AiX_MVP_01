@@ -126,18 +126,18 @@ async function records(ctx, panel, path, query, row, empty, onPage) {
   }
 }
 
-function ownerSide(ctx, order) {
-  if (ctx.actorRole !== "OWNER" || !ctx.organizationId) return;
-  if (ctx.organizationId === order.buyer_organization_id) return "buyer";
-  if (ctx.organizationId === order.supplier_organization_id) return "supplier";
+function currentOrder(ctx, order) {
+  if (ctx.role === "operator") return true;
+  const buyer = ctx.organizationId === order.buyer_organization_id;
+  const supplier = ctx.organizationId === order.supplier_organization_id;
+  return ctx.role === "buyer" ? buyer : ctx.role === "supplier" ? supplier : ctx.role === "finance" && (buyer || supplier);
 }
 
 const sideNames = { buyer: "采购", supplier: "供应" };
-const sideBadge = (side) => side ? `<span class="trade-side">我方${sideNames[side]}</span> ` : "";
 
 export async function renderOrders(ctx, id) {
   if (id) return renderOrder(ctx, id);
-  const title = ctx.isPersonal ? "个人订单" : "订单";
+  const title = `${ctx.isPersonal ? "个人" : ""}${sideNames[ctx.role] ?? ""}订单`;
   const { svg, panel } = await ctx.mount(art.orders, {
     title, top: 123,
     remove: ["Bottom Navigation", "Order 01", "Order 02", "Order 03"],
@@ -146,10 +146,9 @@ export async function renderOrders(ctx, id) {
   const query = { offset: 0 };
   panel.insertAdjacentHTML("beforeend", `<div class="stack"><label>订单状态
     <select name="state"><option value="">全部状态</option>${orderStates.map((state) => `<option value="${state}">${status(state)}</option>`).join("")}</select></label>
-    ${ctx.role === "supplier" ? '<div><a class="secondary" href="#monitor">打开订单监控</a></div>' : ""}
     <p data-error role="alert" hidden></p><div class="stack" data-results></div>${pager}</div>`);
   const load = () => records(ctx, panel, "/orders", query, (order) =>
-    `<article class="record"><h2>${ctx.escape(order.snapshot.name)}</h2><p>${sideBadge(ownerSide(ctx, order))}${ctx.escape(status(order.state))} · ${ctx.escape(amount(order.amount, order.currency))}</p>
+    !currentOrder(ctx, order) ? "" : `<article class="record"><h2>${ctx.escape(order.snapshot.name)}</h2><p>${ctx.escape(status(order.state))} · ${ctx.escape(amount(order.amount, order.currency))}</p>
       ${order.snapshot.buyer_organization_name ? `<p class="muted">采购主体：${ctx.escape(order.snapshot.buyer_organization_name)}</p>` : ""}
       <p class="muted">${short(order.id)} · ${date(order.created_at)}</p><a class="secondary" href="#orders/${encodeURIComponent(order.id)}">查看订单</a></article>`,
     ctx.isPersonal ? "暂无个人订单。" : "当前企业暂无订单。");
@@ -242,7 +241,7 @@ function bindProcurement(ctx, panel) {
 }
 
 export async function renderWallet(ctx) {
-  const title = ctx.isPersonal ? "个人交易账单" : "交易账单";
+  const title = `${ctx.isPersonal ? "个人" : ""}${sideNames[ctx.role] ?? "交易"}账单`;
   const { svg, panel } = await ctx.mount(art.wallet, {
     title, top: 275, remove: [
       "Status_Bar", "Lifecycle_Status", "Quick_Actions", "Active_Order", "Bottom_Navigation",
@@ -269,7 +268,7 @@ export async function renderWallet(ctx) {
     `<article class="record"><h2>订单 ${short(item.order_id)}</h2>
       <p>${escape(status(item.order_state))} · ${escape(status(item.payment_status))}</p>
       ${item.buyer_title ? `<p class="muted">采购主体：${escape(item.buyer_title)}</p>` : ""}
-      <p>应付 ${escape(amount(item.amount, item.currency))}<br>待核验 ${escape(amount(item.pending_verification, item.currency))}<br>已核验 ${escape(amount(item.verified_paid, item.currency))}<br>已退款 ${escape(amount(item.verified_refunded, item.currency))}</p>
+      <p>${ctx.role === "buyer" ? "应付" : "订单金额"} ${escape(amount(item.amount, item.currency))}<br>待核验 ${escape(amount(item.pending_verification, item.currency))}<br>已核验 ${escape(amount(item.verified_paid, item.currency))}<br>已退款 ${escape(amount(item.verified_refunded, item.currency))}</p>
       ${!ctx.mobile && item.billed_images != null ? `<p>图片计费张数 ${escape(item.billed_images)} 张<br>
       图片用量金额 ${escape(amount(item.image_usage_amount, item.currency))}</p>` : ""}
       <a class="secondary" href="#orders/${encodeURIComponent(item.order_id)}">查看账单和订单</a></article>`,
@@ -494,7 +493,7 @@ async function mountOrder(ctx, order) {
     const stage = await mount(art.payment, { title: "付款核验", top: 284, crop: 60,
       remove: ["Status_Bar", "Partner_Notice", "Payment_Methods", "Coverage", "CTA_Authorize_Payment"] });
     texts(stage.svg, "Header", ["付款核验", "03 · 付款"]);
-    texts(stage.svg, "Amount_Summary", ["订单应付金额", money, "订单编号", short(order.id), "付款状态", status(order.state)]);
+    texts(stage.svg, "Amount_Summary", [ctx.role === "supplier" ? "订单金额" : "订单应付金额", money, "订单编号", short(order.id), "付款状态", status(order.state)]);
     fitAmount(stage.svg.getElementById("Amount_Summary").querySelector('text[y="190"]'), 306);
     return stage;
   }
@@ -528,7 +527,7 @@ async function renderOrder(ctx, id) {
   const orderPath = `/orders/${encodeURIComponent(id)}`;
   const computePath = `/compute/orders/${encodeURIComponent(id)}`;
   const order = await ctx.api(ctx.scoped(orderPath));
-  const side = ownerSide(ctx, order);
+  if (!currentOrder(ctx, order)) throw Object.assign(new Error("当前身份无法查看此订单。"), { status: 404 });
   const { panel } = await mountOrder(ctx, order);
   const { escape } = ctx;
   const operator = ctx.role === "operator";
@@ -547,15 +546,18 @@ async function renderOrder(ctx, id) {
   const canConfirm = contract && ((buyer && !contract.buyer_confirmed_at) || (supplier && !contract.supplier_confirmed_at));
   const usagePath = operator ? "/admin/token/usage" : "/usage/records";
   const usePath = ctx.scoped(usagePath, { order_id: order.id, limit: 200 });
-  const [attachments, timeline, reservation, provision, receipts, usage] = await Promise.all([
+  const mayReadPayment = operator || buyer || finance;
+  const [files, timeline, reservation, provision, receipts, usage] = await Promise.all([
     ctx.api(ctx.scoped(`${orderPath}/attachments`, { limit: 100 })),
     ctx.api(ctx.scoped(`${orderPath}/timeline`, { limit: 100 })),
     compute && order.compute_reservation ? maybe(ctx, `${computePath}/reservation`) : null,
     compute && !["CONTRACT_PENDING", "PAYMENT_PENDING", "PAID"].includes(order.state)
       ? maybe(ctx, `${computePath}/provisioning`) : null,
-    operator || buyer || finance ? ctx.api(ctx.scoped(`${orderPath}/payment-receipts`, { limit: 50 })) : [],
+    mayReadPayment ? ctx.api(ctx.scoped(`${orderPath}/payment-receipts`, { limit: 50 })) : [],
     tokenOrder ? ctx.api(usePath) : [],
   ]);
+  const attachments = files.filter(({kind}) => operator || (kind !== "BANK_CREDIT" &&
+    (mayReadPayment || !["PAYMENT", "REFUND"].includes(kind))));
   const activeReceipt = receipts.find((receipt) => receipt.state === "PENDING");
   // Suppliers can read the statement but not the buyer's payment receipts.
   const awaitingCredit = Boolean(activeReceipt) || order.statement.payment_status === "PENDING_VERIFICATION";
@@ -581,7 +583,7 @@ async function renderOrder(ctx, id) {
   const unsettledUsage = usage.some((entry) => ["REVIEW_REQUIRED", "PENDING"].includes(entry.status));
   const rejectedReceipt = receipts.find((receipt) => receipt.state === "REJECTED");
   const reservationExpired = reservation?.status === "EXPIRED";
-  const paymentInstructions = contractConfirmed && !capacityReview && (!scheduledCompute ||
+  const paymentInstructions = mayReadPayment && contractConfirmed && !capacityReview && (!scheduledCompute ||
     (reservation && !["EXPIRED", "RELEASED"].includes(reservation.status))) ? contract.payment_instructions : null;
   const contractFile = contract && attachments.find((attachment) => attachment.reference === contract.evidence_ref);
   const actionHandlers = [];
@@ -1074,7 +1076,7 @@ async function renderOrder(ctx, id) {
     }
   }
   if (order.payment) details.push(["付款核验时间", date(order.payment.verified_at)], ["收款账户入账时间", date(order.payment.bank_credited_at)]);
-  const actionTitle = order.state === "PAYMENT_PENDING" ? "付款与回单" : "当前操作";
+  const actionTitle = order.state === "PAYMENT_PENDING" ? mayReadPayment ? "付款与回单" : "付款进度" : "当前操作";
   const nextStep = () => {
     const state = order.state;
     const issues = [];
@@ -1131,17 +1133,16 @@ async function renderOrder(ctx, id) {
       <button type="button" class="secondary" data-order-refresh>刷新订单</button></nav>
     <section class="record order-summary"><h1>${escape(order.snapshot.name)}</h1>
       <p class="order-total">订单金额 <strong>${escape(amount(order.amount, order.currency))}</strong></p>
-      <p>${sideBadge(side)}订单 ${short(order.id)} · ${escape(status(order.state))}</p>
+      <p>${sideNames[ctx.role] ?? ""}订单 ${short(order.id)} · ${escape(status(order.state))}</p>
       ${order.snapshot.buyer_organization_name ? `<p data-procurement-subject>采购主体：${escape(order.snapshot.buyer_organization_name)}</p>` : ""}
-      ${side && side !== ctx.role && order.state !== "CANCELLED" ? `<p class="actions"><a class="secondary" href="#profile">前往「个人」切换到${sideNames[side]}模式</a></p>` : ""}
       ${contractFile ? downloadAttachment(contractFile, "下载当前合同") : ""}</section>
     ${progress}
     <div class="order-guide"><p aria-live="polite"></p><button type="button" class="secondary"></button></div>
     ${actions ? `<section class="record stack"><h2 data-step="actions" tabindex="-1">${actionTitle}</h2>${actions}</section>` : ""}
     <section class="record"><h2>订单信息</h2><dl>${details.map(([key, value]) => pair(key, value, escape)).join("")}</dl></section>
-    <section class="record stack"><h2 data-step="bill" tabindex="-1">交易账单</h2><dl>
+    <section class="record stack"><h2 data-step="bill" tabindex="-1">${supplier ? "供应账单" : "交易账单"}</h2><dl>
       ${bill.buyer_title ? pair("采购主体", bill.buyer_title, escape) : ""}
-      ${pair("应付", amount(bill.amount, bill.currency), escape)}${pair("已核验", amount(bill.verified_paid, bill.currency), escape)}
+      ${pair(supplier ? "订单金额" : "应付", amount(bill.amount, bill.currency), escape)}${pair("已核验", amount(bill.verified_paid, bill.currency), escape)}
       ${pair("待核验", amount(bill.pending_verification, bill.currency), escape)}
       ${pair("已退款", amount(bill.verified_refunded, bill.currency), escape)}${pair("付款状态", status(bill.payment_status), escape)}</dl>
       ${!ctx.mobile && bill.billed_images != null ? `<dl data-image-statement>${imageBillDetails(bill)}</dl>` : ""}
@@ -1149,7 +1150,7 @@ async function renderOrder(ctx, id) {
     ${attachments.length ? `<section class="record stack"><h2>订单附件</h2>${attachments.map((item) => `<p>${escape(labelRef(item.kind))} · ${escape(item.filename)}</p>
       ${downloadAttachment(item, provision?.opening_attachment_id === item.id ? "下载开通凭证" : `下载${labelRef(item.kind)}`)}`).join("")}</section>` : ""}
     ${tokenOrder ? `<section class="record stack"><h2 data-step="usage" tabindex="-1">模型用量</h2>
-      <p class="muted">这里显示每次调用的用量金额。${imageOrder && !ctx.mobile ? "交易账单汇总图片用量。" : "交易账单显示订单应付和已核验收款。"}</p>
+      <p class="muted">这里显示每次调用的用量金额。${imageOrder && !ctx.mobile ? "交易账单汇总图片用量。" : "交易账单显示订单金额和已核验收款。"}</p>
       <ul data-model-usage>${usageRows(usage, escape, operator)}</ul>${reconcile}</section>` : ""}
     ${afterSale.length ? `<details class="record"><summary data-step="support">争议与退款</summary><div class="stack">${afterSale.join("")}</div></details>` : ""}
     <details class="record"><summary data-step="history">订单进度</summary><ol>${timeline.map((event) => `<li>${escape(timelineLabels[event.action] ?? event.action)} · ${date(event.created_at)}${

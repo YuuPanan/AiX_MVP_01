@@ -360,14 +360,13 @@ def run_browser(base, client, browser_path, output, *, mobile=False):
         try:
             browser_login(buyer, base, buyer_account, "market", mobile=mobile)
             browser_login(seller, base, seller_account, "market", mobile=mobile)
-            seller.get_by_role("navigation", name="主导航").get_by_role("link", name="个人").click()
-            seller.get_by_label("工作模式").select_option("supplier")
-            seller.get_by_role("navigation", name="主导航").locator('a[href="#supply"]').click()
-            browser_login(ops, base, ops_account, "market")
-            ops.get_by_role("navigation", name="主导航").get_by_role("link", name="待办", exact=True).click()
+            seller.locator('.workspace a[href="#profile"]').click()
+            seller.locator("select[data-workspace]").select_option(seller_company + ":supplier")
+            expect(seller.locator(".supplier-shortcuts")).to_be_visible()
+            browser_login(ops, base, ops_account, "ops")
             browser_login(outsider, base, outsider_account, "market", mobile=mobile)
             if mobile:
-                expect(seller.get_by_role("link", name="处理询价", exact=True)).to_be_visible()
+                expect(seller.locator('.supplier-shortcuts a[href="#rfqs"]')).to_have_text("收到的询价")
                 seller.screenshot(path=output / "00-supplier-home.png")
             results = []
             for index, sku in enumerate(skus):
@@ -386,7 +385,8 @@ def run_browser(base, client, browser_path, output, *, mobile=False):
                     with outsider.expect_response(lambda res: f"/api/v1/orders/{order['id']}?" in res.url) as blocked:
                         view(outsider, f"orders/{order['id']}")
                     assert blocked.value.status == 404
-                    expect(outsider.get_by_text("无法访问该订单，请核对当前企业和成员权限。")).to_be_visible()
+                    expect(outsider).to_have_url(base + ("/mobile/" if mobile else "/") + "#market")
+                    expect(outsider.locator("[data-search]")).to_be_visible()
                     print(f"PASS Chromium cross-company order read 404 for {order['id']}")
                 verify_credit(buyer, seller, ops, order, output)
                 timeout_request = fulfill(buyer, seller, ops, order, output)

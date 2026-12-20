@@ -1,8 +1,13 @@
 import { coverButton, navigationIcon, price, productSpecs } from "./mobile-trade.js";
+import { short, status } from "./orders.js";
 
 const supplierHome = "prototype_screens/prototype_supplier_01_01_supplier_home.svg";
 const supplierProducts = "prototype_screens/prototype_supplier_06_06_my_products.svg";
 const markets = { COMPUTE: "算力", TOKEN_API: "模型 API" };
+const shortcuts = [
+  ["supply/products", "商品与资质"], ["rfqs", "收到的询价"], ["quotes", "报价"],
+  ["orders", "供应订单"], ["monitor", "履约"], ["wallet", "供应账单"],
+];
 const statuses = {
   DRAFT: "草稿", SUBMITTED: "待审核", APPROVED: "已批准",
   REJECTED: "已退回", SUSPENDED: "已暂停", PUBLISHED: "已发布",
@@ -32,8 +37,140 @@ function options(entries, escape) {
   return entries.map(([value, text]) => `<option value="${escape(value)}">${escape(text)}</option>`).join("");
 }
 
+const allocation = { rented: "出租中", reserved: "待开通", idle: "空闲", unavailable: "暂不可租" };
+const resourceStatus = { UNVERIFIED: "待核验", EXPIRED: "权属到期", OFFLINE: "商品未上架" };
+const monthDay = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric" });
+const rentalTime = new Intl.DateTimeFormat("zh-CN", {
+  month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+});
+
+function usageRing(resources) {
+  const sum = (key) => resources.reduce((total, item) => total + item[key], 0);
+  const total = sum("gpu_count");
+  let offset = 0;
+  const arcs = Object.keys(allocation).map((key) => {
+    const size = sum(key) / total * 100;
+    const arc = `<circle class="${key}" cx="60" cy="60" r="52" pathLength="100"
+      stroke-dasharray="${size} ${100 - size}" stroke-dashoffset="${-offset}"/>`;
+    offset += size;
+    return arc;
+  }).join("");
+  return `<section class="gpu-overview" aria-label="GPU 出租情况">
+    <div class="dashboard-caption"><h2>GPU 出租情况</h2><span>共 ${total} 张</span></div>
+    <div class="gpu-allocation">
+      <div class="gpu-ring">
+        <svg viewBox="0 0 120 120" aria-hidden="true">${arcs}</svg>
+        <strong>${Number((100 * sum("rented") / total).toFixed(1))}%</strong><span>出租率</span>
+      </div>
+      <dl>${Object.entries(allocation).map(([key, label]) =>
+        `<div><dt><i class="${key}"></i>${label}</dt><dd>${sum(key)} 张</dd></div>`).join("")}</dl>
+    </div>
+  </section>`;
+}
+
+function rentalLinks(ctx, periods, now) {
+  return periods.map((item) => {
+    const label = item.status === "HELD" ? "待付款预留" : item.status === "CONFIRMED" ? "已确认待开通" :
+      Date.parse(item.starts_at) <= now ? "出租中" : "已开通待起租";
+    return `<a class="rental-link" href="#monitor/${encodeURIComponent(item.order_id)}">
+      <strong>${ctx.escape(item.gpu_model)} · ${item.gpu_count} 张</strong>
+      <span>${rentalTime.format(new Date(item.starts_at))} – ${rentalTime.format(new Date(item.ends_at))}</span>
+      <span>${label} ›</span>
+    </a>`;
+  }).join("");
+}
+
+function schedule(ctx, panel, periods, now) {
+  const days = [];
+  const boundary = new Date(now);
+  let start = now;
+  for (let i = 0; i < 7; i++) {
+    boundary.setHours(24, 0, 0, 0);
+    const end = boundary.getTime();
+    const items = periods.filter((p) => Date.parse(p.starts_at) < end && Date.parse(p.ends_at) > start);
+    let booked = 0;
+    let opened = 0;
+    for (const item of items) {
+      const overlap = Math.min(end, Date.parse(item.ends_at)) - Math.max(start, Date.parse(item.starts_at));
+      const hours = overlap * item.gpu_count / 3600000;
+      if (item.status === "PROVISIONED") opened += hours;
+      else booked += hours;
+    }
+    days.push({ label: i === 0 ? "今天" : monthDay.format(start), booked, opened, items });
+    start = end;
+  }
+  const scale = 100 / Math.max(1, ...days.map((day) => day.booked + day.opened));
+  const hours = (value) => value > 0 && value < 0.1 ? "&lt;0.1" : Number(value.toFixed(1));
+  const compact = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 0 });
+  panel.innerHTML = `<div class="dashboard-caption"><h2>未来 7 天租赁排期</h2><span>GPU·小时</span></div>
+    <div class="schedule-key"><span><i class="rented"></i>已开通</span><span><i class="reserved"></i>预订及预留</span></div>
+    <div class="gpu-days">${days.map(({ label, booked, opened }, index) => {
+      const total = opened + booked;
+      const top = 100 - scale * total;
+      return `<button type="button" aria-expanded="false" data-day="${index}"
+        aria-label="${label}，已开通 ${hours(opened)}，预订及预留 ${hours(booked)} GPU·小时">
+        <b>${total < 1 ? hours(total) : compact.format(total)}</b>
+        <svg viewBox="0 0 32 100" preserveAspectRatio="none" aria-hidden="true">
+          <rect class="reserved" width="32" y="${top}" height="${scale * booked}"/>
+          <rect class="rented" width="32" y="${100 - scale * opened}" height="${scale * opened}"/>
+        </svg><span>${label}</span></button>`;
+    }).join("")}</div>
+    <p class="schedule-note">今天仅计剩余时段，选择日期查看租约。</p>`;
+  const records = panel.parentElement.querySelector("[data-day-orders]");
+  for (const button of panel.querySelectorAll("[data-day]")) {
+    button.addEventListener("click", () => {
+      const open = button.getAttribute("aria-expanded") !== "true";
+      panel.querySelector('[aria-expanded="true"]')?.setAttribute("aria-expanded", "false");
+      button.setAttribute("aria-expanded", String(open));
+      records.hidden = !open;
+      const day = days[button.dataset.day];
+      records.innerHTML = open ? `<div class="dashboard-caption">
+        <h2>${day.label} · ${day.items.length} 笔租约</h2>
+        <span>已开通 ${hours(day.opened)} · 预订及预留 ${hours(day.booked)} GPU·小时</span>
+      </div>${rentalLinks(ctx, day.items, now)}` : "";
+    });
+  }
+}
+
+function equipment(ctx, resource, periods, now) {
+  let x = 0;
+  const segments = Object.keys(allocation).map((key) => {
+    const width = resource[key] / resource.gpu_count * 100;
+    const rect = `<rect class="${key}" x="${x}" width="${width}" height="8"/>`;
+    x += width;
+    return rect;
+  }).join("");
+  const breakdown = Object.entries(allocation).filter(([key]) => resource[key])
+    .map(([key, label]) => `${label} ${resource[key]}`).join(" · ");
+  const change = Math.min(...periods.map((item) =>
+    Date.parse(item.starts_at) <= now ? Date.parse(item.ends_at) : Date.parse(item.starts_at)));
+  return `<details class="equipment">
+    <summary>
+      <span><strong>${ctx.escape(resource.gpu_model)} · ${resource.vram_gb} GB</strong>
+        <small>${ctx.escape(resource.physical_region)} · ${ctx.escape(short(resource.id))}</small></span>
+      <span class="equipment-bar"><strong>${resource.rented} / ${resource.gpu_count} 张出租</strong>
+        <svg viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">${segments}</svg></span>
+      <span>${breakdown}<small>${resourceStatus[resource.status] ||
+        (Number.isFinite(change) ? "下次变动 " + rentalTime.format(change) : "未来 7 天无排期")}</small></span>
+    </summary>
+    <div class="resource-leases"><strong>${ctx.escape(resource.product_name)}</strong>
+      ${rentalLinks(ctx, periods, now) || "<p>当前及未来 7 天暂无租约。</p>"}</div>
+  </details>`;
+}
+
+function renderFleet(ctx, panel, resources, now) {
+  const rows = resources.map((resource) => resource.periods.map((item) => ({ ...item, gpu_model: resource.gpu_model })));
+  panel.innerHTML = `<div class="fleet-charts">${usageRing(resources)}<section class="fleet-schedule"></section>
+      <section data-day-orders hidden></section></div>
+    <section class="fleet-inventory"><div class="dashboard-caption"><h2>设备明细</h2><span>${resources.length} 个资源池</span></div>
+      ${resources.map((item, index) => equipment(ctx, item, rows[index], now)).join("")}
+    </section>`;
+  schedule(ctx, panel.querySelector(".fleet-schedule"), rows.flat().sort((a, b) =>
+    Date.parse(a.starts_at) - Date.parse(b.starts_at)), now);
+}
+
 async function dashboard(ctx) {
-  const title = ctx.isPersonal ? "个人供应工作台" : "供应商工作台";
+  const title = ctx.isPersonal ? "个人供应工作台" : "供应工作台";
   let panel;
   if (ctx.mobile) {
     panel = ctx.mountMobile({ title, active: "supply" });
@@ -49,36 +186,61 @@ async function dashboard(ctx) {
     panel = desktopPanel;
   }
 
-  const shortcuts = [
-    ["rfqs", "rfqs", "处理询价"], ["orders", "orders", "查看订单"],
-    ["supply/products", "supply", "管理商品"], ["wallet", "wallet", "订单账单"],
-  ];
-  panel.insertAdjacentHTML("beforeend", `<section class="stack">
-    <section class="record stack supplier-summary" aria-label="供给概览">
-      <p class="muted">${ctx.isPersonal ? "当前身份" : "当前企业"}</p>
-      <h2>${ctx.escape(ctx.organizationName ?? "供应团队")}</h2>
-      <div class="supplier-dashboard-grid">
-        <div class="supplier-metric"><span class="muted">进行中订单</span><strong data-active-orders>…</strong></div>
-        <div class="supplier-metric"><span class="muted">待报价询价</span><strong data-pending-quotes>…</strong></div>
-      </div>
-    </section>
+  panel.insertAdjacentHTML("beforeend", `<section class="stack supplier-dashboard" aria-label="供应概览">
+    <div class="dashboard-caption dashboard-meta">
+      <strong>${ctx.escape(ctx.organizationName ?? "供应团队")}</strong>
+      <span><time></time><button type="button" class="secondary" data-reload>刷新</button></span>
+    </div>
+    <div class="supplier-dashboard-grid supplier-metrics">
+      <div><span>在架商品</span><strong data-products-count>…</strong></div>
+      <div><span>待报价询价</span><strong data-pending-quotes>…</strong></div>
+      <div><span>进行中订单</span><strong data-active-orders>…</strong></div>
+      <div><span>已完成订单</span><strong data-completed>…</strong></div>
+    </div>
+    <div class="fleet" hidden></div>
+    ${ctx.needsSupplierProfile ? `<section class="record stack">
+      <h2>开始供应</h2>
+      <p class="muted">先登记供应商名称和市场，再提交资质。通过审核后，商品才可上架。</p>
+      <a class="primary" href="#supply/products">登记供应档案</a>
+    </section>` : ""}
     <h2>工作入口</h2>
-    <div class="supplier-dashboard-grid supplier-shortcuts">${shortcuts.map(([path, icon, label]) =>
-      `<a class="secondary" href="#${path}">${navigationIcon(icon)}<span>${label}</span></a>`
+    <div class="supplier-dashboard-grid supplier-shortcuts">${shortcuts.map(([path, label]) =>
+      `<a class="secondary" href="#${path}">${navigationIcon(path)}<span>${label}</span></a>`
     ).join("")}</div>
-    ${ctx.mobile ? `<div class="actions supplier-secondary-actions">
-      <a class="secondary" href="#monitor">订单监控</a><a class="secondary" href="#notifications">通知</a>
-    </div>` : ""}
   </section>`);
-  const orders = panel.querySelector("[data-active-orders]");
-  const quotes = panel.querySelector("[data-pending-quotes]");
+  const fleet = panel.querySelector(".fleet");
+  const path = `/organizations/${encodeURIComponent(ctx.organizationId)}`;
+  panel.querySelector("[data-reload]").addEventListener("click", ctx.refresh);
   try {
-    const counts = await ctx.api(`/organizations/${encodeURIComponent(ctx.organizationId)}/supplier-overview`);
-    orders.textContent = String(counts.active_orders);
-    quotes.textContent = String(counts.pending_quotes);
+    const data = await ctx.api(path + "/supplier-overview");
+    if (!ctx.current()) return;
+    panel.querySelector("[data-products-count]").textContent = data.published_products;
+    panel.querySelector("[data-pending-quotes]").textContent = data.pending_quotes;
+    panel.querySelector("[data-active-orders]").textContent = data.active_orders;
+    panel.querySelector("[data-completed]").textContent = data.completed_orders;
+    const now = Date.parse(data.as_of);
+    panel.querySelector("time").textContent = new Date(now).toLocaleTimeString("zh-CN") + " 更新";
+    if (ctx.needsSupplierProfile) return;
+    fleet.hidden = false;
+    if (data.resources.length) {
+      renderFleet(ctx, fleet, data.resources, now);
+    } else {
+      fleet.innerHTML = `<section class="fleet-empty"><h2>算力设备</h2>
+        <p>当前没有登记 GPU 资源池。登记设备后，这里会显示出租率、空闲卡数和租赁排期。</p>
+        <a href="#supply/products">查看商品与资质 ›</a></section>`;
+      if (data.active_orders + data.completed_orders) {
+        const recent = await ctx.api(path + "/supplier-orders?limit=3");
+        if (!ctx.current()) return;
+        fleet.insertAdjacentHTML("afterbegin", `<section class="fleet-inventory"><h2>近期订单</h2>
+          ${recent.map((item) => `<a class="rental-link" href="#monitor/${encodeURIComponent(item.id)}">
+            <strong>${ctx.escape(item.product_name)}</strong><span>${ctx.escape(status(item.state))}</span>
+            <span>查看履约 ›</span></a>`).join("")}</section>`);
+      }
+    }
   } catch (error) {
-    orders.textContent = quotes.textContent = "—";
-    ctx.notify(error.message);
+    if (!ctx.current()) return;
+    panel.querySelectorAll(".supplier-metrics strong").forEach((item) => { if (item.textContent === "…") item.textContent = "—"; });
+    ctx.notify(`暂时无法读取完整的供应概览，请刷新重试。${error.message}`);
   }
 }
 
@@ -99,8 +261,8 @@ async function productPanel(ctx, { title, back, backLabel }) {
 
 async function listSuppliers(ctx, operator) {
   const panel = await productPanel(ctx, {
-    title: operator ? "供应审核" : ctx.isPersonal ? "个人供应申请与资质" : "供应商品与资质",
-    back: operator ? undefined : "#supply", backLabel: "返回供应商工作台",
+    title: operator ? "供应审核" : ctx.isPersonal ? "个人供应申请与资质" : "商品与资质",
+    back: operator ? undefined : "#supply", backLabel: "返回供应工作台",
   });
   const e = ctx.escape;
   let suppliers;

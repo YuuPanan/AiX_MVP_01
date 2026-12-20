@@ -13,8 +13,8 @@ from starlette.concurrency import run_in_threadpool
 from .attachments import Scanner, read_file
 from .audit import audit
 from .catalog import Product, get_supplier, published_products
-from .db import DB, utcnow
-from .identity import ActiveSession, CurrentUser, LoginSession, Organization, User, require_independent_personal, require_role
+from .db import DB
+from .identity import ActiveSession, CurrentUser, Organization, User, recheck_workspace, require_independent_personal, require_role
 
 
 router = APIRouter(tags=["Product covers"])
@@ -71,7 +71,7 @@ def managed_product(db: Session, user: User, supplier_id: str, product_id: str, 
 async def upload_cover(supplier_id: str, product_id: str, request: Request, db: DB, user: CurrentUser,
                        session: ActiveSession, scanner: Scanner):
     await run_in_threadpool(managed_product, db, user, supplier_id, product_id, writing=True)
-    token_hash = session.token_hash
+    context = session.token_hash, user.organization_id, user.workspace
     await run_in_threadpool(db.rollback)
     if request.headers.get("content-type", "").strip().lower() not in FORMATS:
         raise HTTPException(415, "Only JPEG and PNG covers are supported")
@@ -80,10 +80,7 @@ async def upload_cover(supplier_id: str, product_id: str, request: Request, db: 
     cover = await run_in_threadpool(normalize_cover, data, content_type)
 
     def persist():
-        login = db.get(LoginSession, token_hash, with_for_update={"read": True})
-        if login is None or login.expires_at <= utcnow():
-            raise HTTPException(401, "Valid bearer token required")
-        actor = db.get(User, login.user_id)
+        actor = recheck_workspace(db, *context)
         product = managed_product(db, actor, supplier_id, product_id, writing=True)
         product.cover_image = cover
         audit(db, actor, "product", product.id, "product.cover_uploaded", {

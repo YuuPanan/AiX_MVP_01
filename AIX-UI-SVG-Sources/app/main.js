@@ -12,20 +12,43 @@ const escape = (text) => String(text ?? "").replace(/[&<>"']/g, (c) =>
 const svgNamespace = "http://www.w3.org/2000/svg";
 const svgElements = new Set("svg g rect circle path text line tspan defs linearGradient stop".split(" "));
 const svgAttributes = new Set("cx cy d fill font-family font-size font-weight height id letter-spacing offset opacity r rx stop-color stroke stroke-linecap stroke-linejoin stroke-opacity stroke-width text-anchor transform viewBox width x x1 x2 y y1 y2".split(" "));
-const navLabels = {
-  market: "市场", supply: "供给", rfqs: "询价", orders: "订单", messages: "沟通",
-  wallet: "账单", profile: "个人", ops: "待办", monitor: "监控", notifications: "通知",
+const menus = {
+  buyer: { market: "市场", rfqs: "采购询价", orders: "采购订单", wallet: "采购账单" },
+  supplier: { supply: "工作台", rfqs: "询价报价", orders: "订单履约", wallet: "供应账单" },
+  finance: { orders: "订单", wallet: "账单" },
+  operator: { ops: "运营待办", supply: "供应审核", rfqs: "询价", orders: "订单审核", wallet: "账单" },
 };
-const supplierTabs = ["supply", "market", "orders", "monitor", "messages", "notifications", "profile"];
-const navPages = {
-  buyer: ["market", "rfqs", "orders", "messages", "wallet", "profile"],
-  supplier: [...supplierTabs, "rfqs", "wallet"],
-  finance: ["orders", "wallet", "messages", "market", "profile"],
-  operator: ["ops", "market", "supply", "rfqs", "orders", "messages", "wallet", "profile"],
-  member: ["market", "profile"],
-};
-const roleModes = { BUYER: "buyer", SUPPLIER: "supplier", FINANCE: "finance" };
-const modeLabels = { buyer: "采购", supplier: "供应", finance: "财务", member: "成员" };
+// The first list in each supplier section is its navigation destination.
+const supplierViews = [
+  { rfqs: "收到的询价", quotes: "报价记录" },
+  { orders: "供应订单", monitor: "履约监控" },
+];
+const homes = { buyer: "market", supplier: "supply", finance: "orders", operator: "ops" };
+const commonPages = { messages: "消息", notifications: "通知", profile: "个人" };
+const modeLabels = { buyer: "采购", supplier: "供应", finance: "财务", operator: "运营" };
+const workspaceKey = (item) => `${item.organization_id ?? ""}:${item.mode}`;
+const workspaceBar = document.querySelector(".workspace");
+const logo = workspaceBar.querySelector(".wordmark");
+
+function navigation(role, page, id) {
+  const menu = menus[role];
+  const common = role === "supplier" ? ["messages", "notifications", "profile"] : ["messages", "profile"];
+  const views = role === "supplier" && supplierViews.find((group) => Object.hasOwn(group, page));
+  const active = views ? Object.keys(views)[0] : page === "product" && id ? "market" : page;
+  if (!Object.hasOwn(menu, active) && !common.includes(page)) return null;
+  const title = menu[active] ?? commonPages[page];
+  logo.href = "#" + homes[role];
+  workspaceBar.insertAdjacentHTML("beforeend", `<div class="workspace-links">${common.map((key) =>
+    `<a href="#${key}"${key === page ? ' aria-current="page"' : ""}>${commonPages[key]}</a>`).join("")}</div>`);
+  document.body.dataset.mode = role;
+  document.body.dataset.page = page;
+  document.title = `${page === "product" ? "商品详情" : title} · AIX`;
+  const tabs = views && !id ? `<nav class="supplier-views" aria-label="${title}">
+    ${Object.entries(views).map(([key, label]) =>
+      `<a href="#${key}"${key === page ? ' aria-current="page"' : ""}>${label}</a>`).join("")}
+  </nav>` : "";
+  return { nav: Object.entries(menu), active, title, tabs };
+}
 const requestErrors = new Map([
   ["Invalid login credentials", "邮箱或密码不正确，请核对后重试。"],
   ["Invalid current password", "当前密码不正确。"],
@@ -95,7 +118,8 @@ const requestErrors = new Map([
   ["Only single-frame covers are supported", "请选择静态图片。"],
   ["Invalid or damaged cover image", "图片损坏或格式不符，请重新选择。"],
 ]);
-let session = null;
+const savedToken = sessionStorage.getItem("aix.token");
+let session = savedToken ? { token: savedToken, key: sessionStorage.getItem("aix.workspace") } : null;
 let currentRoot;
 let currentView;
 
@@ -151,14 +175,16 @@ async function request(path, { method = "GET", body, token, headers = {}, raw = 
   if (!response.ok) {
     const detail = result?.detail;
     let message = Array.isArray(detail)
-      ? detail.map((issue) => `${issue.loc.at(-1)}：${issue.msg}`).join("，")
+      ? detail.map((issue) => issue.loc.at(-1) === "invitation_code"
+        ? "邀请码格式不正确，请复制完整的邀请码。" : `${issue.loc.at(-1)}：${issue.msg}`).join("，")
       : detail || `请求失败（${response.status}）`;
     if (/^Attachment scan/.test(message) && response.status === 503) message = "安全扫描暂不可用，附件未归档。";
     if (message === "Attachment failed the security scan") {
       message = path.endsWith("/cover") ? "图片未通过安全扫描，请重新选择。" : "附件未通过安全扫描。";
     }
     message = requestErrors.get(message) ?? message;
-    throw Object.assign(new Error(message), { status: response.status, usageId: response.headers.get("X-AIX-Usage-ID") });
+    const workspaceChanged = ["Workspace no longer available", "Workspace changed", "Workspace not permitted"].includes(detail);
+    throw Object.assign(new Error(message), { status: response.status, workspaceChanged, usageId: response.headers.get("X-AIX-Usage-ID") });
   }
   return result;
 }
@@ -252,7 +278,7 @@ async function loadArt(name) {
   return document.importNode(svg, true);
 }
 
-async function mount(root, role, page, artwork, navigationIcon, {
+async function mount(root, navigation, artwork, navigationIcon, {
   title, top = 120, crop = artwork.startsWith("prototype_screens/prototype_supplier_") ? 62 : 40,
   remove = [], back, backLabel = "返回",
 } = {}) {
@@ -275,7 +301,7 @@ async function mount(root, role, page, artwork, navigationIcon, {
   const heading = document.createElement("div");
   heading.className = "wide-title";
   heading.setAttribute("aria-hidden", "true");
-  heading.textContent = title || navLabels[page];
+  heading.textContent = title || navigation.title;
   header.append(heading);
   if (back) {
     const link = document.createElement("a");
@@ -290,18 +316,14 @@ async function mount(root, role, page, artwork, navigationIcon, {
   if (title) panel.innerHTML = `<h1 class="sr-only">${escape(title)}</h1>`;
   scroll.append(header, panel);
   board.append(scroll);
-  if (role) {
-    const nav = document.createElement("nav");
-    nav.className = "board-nav";
-    nav.setAttribute("aria-label", "主导航");
-    const tabs = role === "supplier" ? supplierTabs : navPages[role];
-    const current = page === "product" ? "market" : tabs.includes(page) ? page : "supply";
-    nav.innerHTML = tabs.map((tab) => {
-      const selected = tab === current;
-      return `<a href="#${tab}"${selected ? ' aria-current="page"' : ""}>${navigationIcon(tab)}${navLabels[tab]}</a>`;
-    }).join("");
-    board.append(nav);
-  }
+  const nav = document.createElement("nav");
+  nav.className = "board-nav";
+  nav.setAttribute("aria-label", "主导航");
+  nav.innerHTML = navigation.nav.map(([tab, label]) => {
+    const selected = tab === navigation.active;
+    return `<a href="#${tab}"${selected ? ' aria-current="page"' : ""}>${navigationIcon(tab)}${label}</a>`;
+  }).join("");
+  board.append(nav);
   root.replaceChildren(board);
   return { svg, panel, header };
 }
@@ -311,15 +333,21 @@ function renameProfile(svg, title) {
   if (label?.textContent === "Profile") label.textContent = title;
 }
 
-async function renderAuth(root, page) {
+async function renderAuth(root, page, intent) {
   const register = page === "register";
-  const title = register ? "创建账号" : "登录 AIX";
-  document.title = `${title} · 算力与模型采购`;
+  const paths = {
+    buyer: ["我要采购", "注册后进入采购市场，可发起询价和采购。"],
+    supplier: ["我要供应", "注册后进入供应工作台。完成资质审核后，商品才可上架。"],
+    join: ["加入企业", "请使用受邀邮箱注册，工作台由企业邀请的角色决定。"],
+  };
+  const selected = register && Object.hasOwn(paths, intent);
+  const title = !register ? "登录 AIX" : selected ? paths[intent][0] : "创建账号";
+  document.title = `${title} · 算力与模型交易平台`;
   root.innerHTML = `<div class="board"><div class="board-scroll auth-layout">
     <aside class="auth-cover">
       <div class="wordmark">AI<span>X</span></div>
-      <div><strong>算力与模型采购平台</strong>
-        <p>筛选 GPU 算力与模型 API，跟进报价、合同和交付。</p></div>
+      <div><strong>算力与模型交易平台</strong>
+        <p>采购或供应 GPU 算力与模型 API。</p></div>
     </aside>
     <section class="board-body auth-page"></section></div></div>`;
   const panel = root.querySelector(".auth-page");
@@ -330,19 +358,32 @@ async function renderAuth(root, page) {
         <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
           <path d="M2 12Q12-3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/><path d="M4 4l16 16"/></svg>
       </label></div>`;
-  const invitationField = (required) => `<label>邀请码${required ? "" : "（选填）"}
-    <input name="invitation_code" maxlength="64" autocomplete="off"${required ? " required" : ""}></label>`;
-  panel.innerHTML = `<div class="auth-form"><h1>${title}</h1>
-    <p class="muted">${register ? "个人可直接注册采购。加入企业请填写受邀邮箱和邀请码。" : "使用账号邮箱登录，进入采购市场。"}</p>
-    <form data-auth="${page}">
+  const invitationField = `<label>邀请码
+    <input name="invitation_code" maxlength="64" autocomplete="off" placeholder="请输入企业邀请码" required></label>`;
+  const choices = `<div class="auth-choices">
+    <a href="#register/buyer">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16l1 13H3L4 8ZM8 10V7a4 4 0 1 1 8 0v3"/></svg>
+      <strong>我要采购</strong><span>挑选商品并询价</span>
+    </a>
+    <a href="#register/supplier">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11v10h16V11M4 3h16l2 5a3.3 3.3 0 0 1-6.6 0 3.4 3.4 0 0 1-6.8 0A3.3 3.3 0 0 1 2 8l2-5ZM9 21v-6h6v6"/></svg>
+      <strong>我要供应</strong><span>上架商品并报价</span>
+    </a>
+    <a href="#register/join"><strong>加入企业</strong><span>使用邀请码注册</span></a>
+  </div>`;
+  panel.innerHTML = `<div class="auth-form">
+    ${selected ? '<a class="auth-back" href="#register">‹ 重新选择</a>' : ""}
+    <h1>${title}</h1>
+    <p class="muted">${!register ? "使用账号邮箱登录，进入工作台。" : selected ? paths[intent][1] : "你想如何使用 AIX？"}</p>
+    ${register && !selected ? choices : `<form data-auth="${page}">
       ${credentials(register ? "new-password" : "current-password")}
-      ${register ? invitationField(false) : ""}
-      <button type="submit" class="primary">${register ? "注册并登录" : "登录"}</button>
-    </form>
-    ${register ? `<details><summary>使用已有账号接受邀请</summary>
+      ${register && intent === "join" ? invitationField : ""}
+      <button type="submit" class="primary">${!register ? "登录" : intent === "join" ? "注册并加入企业" : "注册并登录"}</button>
+    </form>`}
+    ${register && (!selected || intent === "join") ? `<details><summary>使用已有账号接受邀请</summary>
       <form data-auth="accept-invitation">
         ${credentials("current-password")}
-        ${invitationField(true)}
+        ${invitationField}
         <button type="submit" class="primary">登录并接受邀请</button>
       </form></details>` : ""}
     <p class="auth-switch">${register ? "" : "还没有账号？"}<a href="#${register ? "login" : "register"}">${register ? "已有账号，去登录" : "创建账号"}</a></p></div>`;
@@ -355,7 +396,8 @@ async function renderAuth(root, page) {
     const createsAccount = form.dataset.auth === "register";
     const body = {email: email.trim(), password};
     const code = invitation_code?.trim();
-    if (form.dataset.auth === "accept-invitation" && !code) throw new Error("请输入邀请码。");
+    const acceptsInvite = form.dataset.auth === "accept-invitation";
+    if ((acceptsInvite || (createsAccount && intent === "join")) && !code) throw new Error("请输入邀请码。");
     const submit = form.querySelector('button[type="submit"]');
     const label = submit.textContent;
     submit.textContent = "加载工作台…";
@@ -366,36 +408,42 @@ async function renderAuth(root, page) {
       showWorkNotice(root, "工作台加载失败", "请检查网络后刷新页面。账号信息尚未提交。", "刷新页面", () => location.reload());
       return;
     }
-    if (createsAccount) await request("/auth/register", { method: "POST", body });
+    if (createsAccount) await request("/auth/register", {
+      method: "POST", body: { ...body, intent, invitation_code: code },
+    });
     if (currentRoot !== root) return;
     const { access_token: token } = await request("/auth/login", { method: "POST", body });
     try {
       if (currentRoot !== root) return;
-      const joined = code && await request("/organization-invitations/accept", {
+      if (acceptsInvite) await request("/organization-invitations/accept", {
         method: "POST", token, body: { invitation_code: code },
       });
       if (currentRoot !== root) return;
-      session = { token, workspace, organizationId: joined?.organization_id, modelAttempts: new Map() };
-    } catch (error) {
-      if (createsAccount) throw new Error(`${error.message}账号已创建，可使用已有账号重新接受邀请。`);
-      throw error;
+      sessionStorage.setItem("aix.token", token);
+      session = { token, restore: !code };
     } finally {
       if (session?.token !== token) await request("/auth/logout", { method: "POST", token }).catch(() => {});
     }
-    notify(code ? "已加入企业。可在「个人」切换当前身份。" : "");
-    history.replaceState(null, "", "#market");
+    notify(code ? "已加入企业。" : "");
+    history.replaceState(null, "", "#home");
     await render();
   });
 }
 
 function logout(message) {
   session = null;
+  sessionStorage.removeItem("aix.token");
+  sessionStorage.removeItem("aix.workspace");
   notify(message);
   history.replaceState(null, "", "#login");
   return render();
 }
 
-async function renderProfile(ctx, user, companies, organization, personalId, switchContext) {
+async function renderProfile(ctx, user, options, organization, switchContext) {
+  const canApply = ctx.actorRole === "OWNER" && !(ctx.isPersonal && ctx.hasCompanies) &&
+    !options.some((option) => option.organization_id === ctx.organizationId && option.mode === "supplier");
+  const canPurchase = ctx.isPersonal && !ctx.hasCompanies && ctx.role === "supplier" &&
+    !options.some((option) => option.mode === "buyer");
   const { svg, panel } = await ctx.mount(profileArt, { title: "个人", top: 124 });
   renameProfile(svg, "个人");
   panel.innerHTML = `<div class="profile-page">
@@ -410,19 +458,22 @@ async function renderProfile(ctx, user, companies, organization, personalId, swi
         <button type="submit" class="primary">保存新密码</button>
       </form></details>
     </section>
-    ${ctx.organizationId ? `<section class="panel profile-section"><h2>身份与工作模式</h2>
-      <div class="profile-controls"><label>当前身份<select data-organization>
-        ${companies.map((company) => `<option value="${escape(company.id)}"${company.id === ctx.organizationId ? " selected" : ""}>${escape(company.name)}</option>`).join("")}
-        ${personalId ? `<option value="${escape(personalId)}"${ctx.isPersonal ? " selected" : ""}>${ctx.hasCompanies ? "个人历史记录" : "个人"}</option>` : ""}
-      </select></label><label>工作模式<select data-mode${ctx.actorRole === "OWNER" ? "" : " disabled"}>
-        ${(ctx.actorRole === "OWNER" ? ["buyer", "supplier"] : [ctx.role]).map((mode) =>
-          `<option value="${mode}"${mode === ctx.role ? " selected" : ""}>${modeLabels[mode]}</option>`).join("")}
-      </select></label></div>
+    ${ctx.organizationId ? `<section class="panel profile-section"><h2>当前身份</h2>
+      ${options.length > 1 ? `<div class="profile-controls"><label>切换组织或身份<select data-workspace>
+        ${options.map((option) => `<option value="${escape(workspaceKey(option))}"${option.organization_id === ctx.organizationId && option.mode === ctx.role ? " selected" : ""}>${escape(option.personal ? ctx.hasCompanies ? "个人历史记录" : "个人" : option.name)} · ${modeLabels[option.mode]}</option>`).join("")}
+      </select></label></div>` : `<p>${escape(ctx.organizationName)}${ctx.isPersonal ? "" : " · " + modeLabels[ctx.role]}</p>`}
     </section>` : ""}
-    ${ctx.openPersonalSupply ? `<section class="panel profile-section"><h2>个人业务</h2><div class="profile-actions">
-      ${ctx.openPersonalOrders ? '<button type="button" class="secondary" data-personal-orders>查看个人历史订单</button>' : ""}
-      <button type="button" class="secondary" data-personal-supply>${ctx.hasCompanies ? "管理个人供应记录" : "申请或管理个人供应"}</button>
-    </div></section>` : ""}
+    ${canPurchase ? `<section class="panel profile-section"><details><summary>开通个人采购</summary>
+      <form data-enable-purchasing>
+        <p class="muted">开通后可在「个人」切换采购与供应，现有供应资料保留。</p>
+        <button class="primary" type="submit">开通并进入采购市场</button>
+      </form></details></section>` : ""}
+    ${canApply ? `<section class="panel profile-section"><details><summary>申请${ctx.isPersonal ? "个人" : "企业"}供应</summary>
+      <form data-register-supplier>
+        <label>公开供应商名称<input name="name" maxlength="120" required></label>
+        <label>市场<select name="market"><option value="COMPUTE">算力</option><option value="TOKEN_API">模型 API</option></select></label>
+        <button class="primary" type="submit">登记并进入供应工作台</button>
+      </form></details></section>` : ""}
     ${user.is_operator ? `<section class="panel profile-section"><h2>企业管理</h2><details><summary>创建企业</summary><form data-create-organization>
       <label>企业名称<input name="name" maxlength="120" required></label>
       <label>注册国家或地区代码<input name="registration_country" placeholder="例如 CN" pattern="[A-Za-z]{2}" maxlength="2"></label>
@@ -430,7 +481,7 @@ async function renderProfile(ctx, user, companies, organization, personalId, swi
       <button type="submit" class="primary">创建企业</button>
     </form></details></section>` : `<section class="panel profile-section"><h2>我的企业</h2>
       ${organization ? `<strong>${escape(organization.name)}</strong>
-        <p class="muted">注册地区 ${escape(organization.registration_country || "未填写")} · 我的角色 ${escape(modeLabels[roleModes[organization.role]] ?? "企业负责人")}</p>`
+        <p class="muted">注册地区 ${escape(organization.registration_country || "未填写")} · 我的角色 ${organization.role === "OWNER" ? "企业负责人" : modeLabels[ctx.role]}</p>`
         : `<p class="muted">${ctx.hasCompanies ? "切换至企业身份可查看企业资料。" : "你尚未加入企业。"}</p>`}
       ${organization?.role === "OWNER" ? `<details><summary>邀请成员</summary><form data-team="invite">
         <label>受邀邮箱<input name="email" type="email" maxlength="254" required></label>
@@ -438,18 +489,23 @@ async function renderProfile(ctx, user, companies, organization, personalId, swi
         <button type="submit" class="primary">生成邀请</button></form>
         <p data-invitation role="status" class="notice" hidden></p></details>` : ""}
     </section>`}</div>`;
-  panel.querySelector("[data-organization]")?.addEventListener("change", (event) => {
-    switchContext(event.target.value, "profile");
+  panel.querySelector("[data-workspace]")?.addEventListener("change", (event) => {
+    switchContext(options.find((option) => workspaceKey(option) === event.target.value));
   });
-  panel.querySelector("[data-mode]")?.addEventListener("change", (event) => {
-    switchContext(ctx.organizationId, "profile", event.target.value);
+  const purchasing = panel.querySelector("[data-enable-purchasing]");
+  if (purchasing) ctx.bind(purchasing, async () => {
+    await ctx.api("/auth/personal/purchasing", { method: "POST" });
+    ctx.route("market");
+  });
+  const application = panel.querySelector("[data-register-supplier]");
+  if (application) ctx.bind(application, async (fields) => {
+    await ctx.api("/suppliers", { method: "POST", body: { ...fields, organization_id: ctx.organizationId } });
+    ctx.route("supply");
   });
   ctx.bind(panel.querySelector("[data-password-change]"), async (body) => {
     await ctx.api("/auth/password/change", { method: "POST", body });
     ctx.passwordChanged();
   });
-  panel.querySelector("[data-personal-orders]")?.addEventListener("click", ctx.openPersonalOrders);
-  panel.querySelector("[data-personal-supply]")?.addEventListener("click", ctx.openPersonalSupply);
   const creation = panel.querySelector("[data-create-organization]");
   if (creation) ctx.bind(creation, async ({name, registration_country, owner_email}) => {
     await ctx.api("/organizations", {
@@ -470,13 +526,17 @@ async function renderProfile(ctx, user, companies, organization, personalId, swi
   ctx.bind(panel.querySelector('[data-team="invite"]'), async (fields) => {
     output.hidden = true;
     output.textContent = "";
-    const result = await ctx.api(`/organizations/${encodeURIComponent(organization.id)}/invitations`, {
+    const result = await ctx.api(`/organizations/${encodeURIComponent(ctx.organizationId)}/invitations`, {
       method: "POST", body: fields,
     });
     if (!ctx.current()) return;
     output.textContent = `邀请码 ${result.invitation_code}`;
     output.hidden = false;
   });
+}
+
+async function applyWorkspace(token, { organization_id, mode }) {
+  return request("/auth/workspace", { method: "POST", token, body: { organization_id, mode } });
 }
 
 async function render() {
@@ -496,7 +556,11 @@ async function render() {
     history.replaceState(null, "", "#profile");
   }
   let [page, id] = fragment.split("/");
-  document.body.dataset.page = active ? page : "auth";
+  workspaceBar.replaceChildren(logo);
+  logo.href = "#home";
+  delete document.body.dataset.mode;
+  document.body.dataset.page = active ? "loading" : "auth";
+  let home;
   const current = () => currentRoot === root && session === active;
   try {
     if (!active) {
@@ -504,92 +568,94 @@ async function render() {
         page = "login";
         history.replaceState(null, "", "#login");
       }
-      await renderAuth(root, page);
+      await renderAuth(root, page, id);
       return;
+    }
+    if (active.switching) await active.switching;
+    if (!current()) return;
+    const [modules, state] = await Promise.all([
+      workspaceReady, request("/auth/workspaces", { token: active.token, signal: view.signal }),
+    ]);
+    if (!current()) return;
+    if (!modules) throw new Error("工作台加载失败，请刷新页面。");
+    const [trade, { mountMobile, navigationIcon }, orders, supplier, monitor, notifications] = modules;
+    const { user, options } = state;
+    if (!options.length) return logout("当前账号没有可用身份。");
+    const preference = "aix.last." + user.id;
+    const saved = active.restore && localStorage.getItem(preference);
+    active.restore = false;
+    const selected = options.find((item) => workspaceKey(item) === saved) || state.current || options[0];
+    if (!state.current || workspaceKey(selected) !== workspaceKey(state.current)) {
+      await applyWorkspace(active.token, selected);
+      if (!current()) return;
+    }
+    const key = workspaceKey(selected);
+    const { mode: role, role: actorRole, organization_id: organizationId, personal: isPersonal } = selected;
+    home = homes[role];
+    if (active.key !== key || !state.current) {
+      active.marketSearch = null;
+      active.modelAttempts = null;
+      if (active.key || !state.current) {
+        notify(state.current ? "" : "原身份权限已变更，已返回可用工作台。");
+        page = "home";
+      }
+    }
+    active.key = key;
+    localStorage.setItem(preference, key);
+    sessionStorage.setItem("aix.workspace", key);
+    let links = navigation(role, page, id);
+    if (!links) {
+      page = home;
+      id = undefined;
+      history.replaceState(null, "", `#${page}`);
+      links = navigation(role, page);
     }
     const api = async (path, options) => {
       if (!current()) throw new Error("页面已切换。");
       try {
         const signal = !options?.method || options.method === "GET" ? view.signal : undefined;
-        return await request(path, { signal, ...options, token: active.token });
+        const headers = { ...options?.headers, "X-AIX-Workspace": key };
+        return await request(path, { signal, ...options, headers, token: active.token });
       } catch (error) {
         if (error.status === 401 && current()) logout("请重新登录后继续。");
+        else if (error.workspaceChanged && current()) render();
         throw error;
       }
     };
-    const [user, companies] = await Promise.all([active.user || api("/users/me"), api("/organizations")]);
-    if (!current()) return;
-    const [trade, { mountMobile, navigationIcon }, orders, supplier, monitor, notifications] = active.workspace;
-    active.user = user;
-    const personalId = user.is_operator ? null : user.personal_organization_id || null;
-    const selected = companies.find(({id}) => id === active.organizationId);
-    const selectedPersonal = personalId && personalId === active.organizationId;
-    if (active.organizationId && !selected && !selectedPersonal && !user.is_operator) {
-      active.marketSearch = null;
-      notify("原企业权限已变更，请确认当前身份后再继续。");
-      page = "profile";
-      id = undefined;
-      history.replaceState(null, "", "#profile");
-    }
-    const organization = user.is_operator || selectedPersonal ? null : selected || companies[0];
-    const isPersonal = Boolean(personalId && !organization);
-    const organizationId = isPersonal ? personalId : organization?.id;
-    const actorRole = user.is_operator ? "OPERATOR" : isPersonal ? "OWNER" : organization?.role;
-    const role = user.is_operator ? "operator" : actorRole === "OWNER"
-      ? active.organizationId === organizationId && active.mode === "supplier" ? "supplier" : "buyer"
-      : roleModes[actorRole] || "member";
-    const organizationName = isPersonal ? role === "supplier" ? "个人供应" : "个人采购" : organization?.name;
-    const hasCompanies = companies.length > 0;
-    active.organizationId = organizationId;
-    active.mode = role;
-    const allowed = navPages[role];
-    if (!allowed.includes(page) && !(page === "product" && allowed.includes("market"))) {
-      page = allowed[0];
-      id = undefined;
-      history.replaceState(null, "", `#${page}`);
-    }
-    document.body.dataset.page = page;
-    document.title = `${page === "product" ? "商品详情" : navLabels[page]} · AIX`;
-    const switchContext = (nextId, destination, mode = null) => {
-      if (!current()) return;
-      active.organizationId = nextId;
-      active.mode = mode;
-      active.marketSearch = null;
+    const switchContext = (next) => {
+      if (!current() || !next) return;
       notify();
-      return route(destination);
+      active.switching = applyWorkspace(active.token, next).finally(() => { active.switching = null; });
+      history.replaceState(null, "", "#home");
+      return render();
     };
-    const buyerCompany = companies.find((company) => ["OWNER", "BUYER"].includes(company.role));
-    const supplierCompany = companies.find((company) => ["OWNER", "SUPPLIER"].includes(company.role));
+    const organizationName = isPersonal ? role === "supplier" ? "个人供应" : "个人采购" : selected.name;
+    const companies = options.filter((item) => item.organization_id && !item.personal);
+    const hasCompanies = companies.length > 0;
+    const supplierCompany = companies.find((item) => item.mode === "supplier");
+    const buyerCompanies = companies.filter((item) => item.mode === "buyer");
     const purchaseBlocked = isPersonal && hasCompanies
-      ? buyerCompany ? "请切换至有采购权限的企业发起新询价。" : "请联系企业负责人开通采购权限后再发起询价。"
-      : role !== "buyer" || !organizationId ? actorRole === "OWNER" && role === "supplier"
-        ? "当前是供应模式，请切换至采购模式后发起询价。"
-        : "当前身份不能发起询价。请使用有采购权限的账号或联系运营。" : "";
+      ? buyerCompanies.length ? "请切换至有采购权限的企业发起新询价。" : "请联系企业负责人开通采购权限后再发起询价。"
+      : role !== "buyer" ? "当前身份不能发起询价。" : "";
     const showNotice = (title, message, actionLabel, action) => {
       if (current()) showWorkNotice(root, title, message, actionLabel, action);
     };
     const showPurchaseIssue = (message = purchaseBlocked, title = "暂无法发起询价") => {
-      const destination = page === "product" ? fragment : "market";
-      let actionLabel = "返回市场";
-      let action = () => route("market");
-      if (message === purchaseBlocked && isPersonal && buyerCompany) {
-        const multiple = companies.filter((company) => ["OWNER", "BUYER"].includes(company.role)).length > 1;
-        actionLabel = multiple ? "选择采购企业" : "切换至企业采购";
-        action = () => multiple ? route("profile") : switchContext(buyerCompany.id, destination, "buyer");
-      } else if (message === purchaseBlocked && role === "supplier" && actorRole === "OWNER") {
-        actionLabel = "切换至采购模式";
-        action = () => switchContext(organizationId, destination, "buyer");
+      if (message === purchaseBlocked && isPersonal && buyerCompanies.length) {
+        const multiple = buyerCompanies.length > 1;
+        showNotice(title, message, multiple ? "选择采购企业" : "切换至企业采购",
+          () => multiple ? route("profile") : switchContext(buyerCompanies[0]));
+      } else {
+        showNotice(title, message, "返回市场", () => route("market"));
       }
-      showNotice(title, message, actionLabel, action);
     };
     if (page !== "market" && page !== "product") active.marketSearch = null;
     const ctx = {
       role, actorRole, organizationId, organizationName, isPersonal, hasCompanies,
-      openPersonalOrders: personalId && hasCompanies ? () => switchContext(personalId, "orders", "buyer") : null,
-      openPersonalSupply: personalId ? () => switchContext(personalId, "supply/products", "supplier") : null,
-      openCompanySupply: supplierCompany ? () => switchContext(supplierCompany.id, "supply/products", "supplier") : null,
+      needsSupplierProfile: selected.needs_supplier_profile,
+      openCompanySupply: supplierCompany ? () => switchContext(supplierCompany) : null,
       purchaseBlocked, showPurchaseIssue, showNotice,
-      modelAttempts: active.modelAttempts,
+      modelAttempts: active.modelAttempts ??= new Map(),
       marketSearch: active.marketSearch ??= {},
       current, viewSignal: view.signal,
       signOut() {
@@ -605,18 +671,23 @@ async function render() {
       notify: (message) => current() && notify(message),
       mobile: mobile && role !== "operator",
       mount: async (art, options = {}) => {
-        if (!mobile || role === "operator" || !["rfqs","orders","wallet","messages","supply","profile","notifications","monitor"].includes(page)) {
-          return mount(root, role, page, art, navigationIcon, options);
+        if (links.tabs) options = { ...options, title: links.title };
+        let screen;
+        if (!mobile || role === "operator" || ["market", "product"].includes(page)) {
+          screen = await mount(root, links, art, navigationIcon, options);
+        } else {
+          const svg = await loadArt(art);
+          for (const key of options.remove ?? []) svg.getElementById(key)?.remove();
+          const panel = mountMobile(root, {
+            ...links, title: options.title ?? links.title,
+            back: options.back, backLabel: options.backLabel,
+          });
+          screen = { svg, panel, header: root.querySelector(".figma-header") };
         }
-        const svg = await loadArt(art);
-        for (const key of options.remove ?? []) svg.getElementById(key)?.remove();
-        const panel = mountMobile(root, {
-          title: options.title ?? navLabels[page] ?? "账户", role, active: page,
-          back: options.back, backLabel: options.backLabel,
-        });
-        return { svg, panel, header: root.querySelector(".figma-header") };
+        if (links.tabs) screen.panel.insertAdjacentHTML("beforeend", links.tabs);
+        return screen;
       },
-      mountMobile: (options) => mountMobile(root, { role, ...options }),
+      mountMobile: (options) => mountMobile(root, { ...links, ...options }),
       scoped(path, parameters = {}) {
         const [base, query] = path.split("?");
         const params = new URLSearchParams(query);
@@ -660,13 +731,23 @@ async function render() {
     else if (page === "notifications") await notifications.renderNotifications(ctx, id);
     else if (page === "wallet") await orders.renderWallet(ctx);
     else if (page === "ops") await orders.renderOps(ctx);
-    else if (page === "profile") await renderProfile(ctx, user, companies, organization, personalId, switchContext);
+    else if (page === "profile") await renderProfile(ctx, user, options, isPersonal ? null : selected, switchContext);
     else await trade.renderTrade(ctx, page, id);
   } catch (error) {
     if (!current()) return;
+    if (error.status === 401) return logout("请重新登录后继续。");
+    if (!home && error.workspaceChanged) {
+      notify("所选身份已失效，已重新读取权限。");
+      history.replaceState(null, "", "#home");
+      return render();
+    }
+    if (home && id && [403, 404].includes(error.status)) {
+      history.replaceState(null, "", "#" + home);
+      return render();
+    }
     root.innerHTML = `<section class="panel"><h1>无法加载此页面</h1><p role="alert">${escape(error.message)}</p>
       <div class="actions"><button class="secondary" type="button">重试</button>
-        ${active && page !== "market" ? '<a class="primary" href="#market">返回市场</a>' : ""}
+        ${home && page !== home ? `<a class="primary" href="#${home}">${home === "market" ? "返回市场" : "返回首页"}</a>` : ""}
       </div></section>`;
     root.querySelector("button").addEventListener("click", render);
   }
@@ -686,6 +767,16 @@ function fitFocusedField() {
 }
 (window.visualViewport ?? window).addEventListener("resize", fitFocusedField);
 
+window.addEventListener("pagehide", () => {
+  currentView?.abort();
+  currentRoot = null;
+  content.replaceChildren();
+  workspaceBar.replaceChildren(logo);
+  notify();
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) location.reload();
+});
 window.addEventListener("hashchange", () => {
   notify();
   render();
