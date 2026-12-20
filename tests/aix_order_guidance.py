@@ -90,6 +90,12 @@ def check(browser):
     view("FULFILLING", "supplier", "复核", "模型用量", dict(credit, market="TOKEN_API"),
          usage=[{"status": "RECORDED"}, {"status": "REVIEW_REQUIRED"}])
     assert not page.get_by_role("button", name="提交交付凭证").count()
+    image = dict(credit, market="TOKEN_API", snapshot={"name": "图片", "unit": "IMAGE", "specification": {"api_type": "IMAGE"}})
+    view("FULFILLING", "buyer", "主站", "当前操作", image, mobile=True)
+    assert page.get_by_role("link", name="打开主站").get_attribute("href") == "/"
+    assert not page.get_by_role("button", name="生成图片").count()
+    view("FULFILLING", "buyer", "生成图片", "当前操作", image)
+    assert page.get_by_role("button", name="生成图片").is_visible()
     view("DELIVERED", "buyer", "验收", "当前操作", credit)
     view("ACCEPTED", "buyer", "结单", "订单进度", credit)
     view("COMPLETED", "buyer", "账单", "交易账单", credit)

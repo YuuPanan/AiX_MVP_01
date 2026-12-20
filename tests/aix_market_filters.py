@@ -2,11 +2,13 @@
 import os
 import runpy
 import sys
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 
 if os.environ.get("AIX_QA_BROWSER_DEPS"):
     sys.path.insert(0, os.environ["AIX_QA_BROWSER_DEPS"])
@@ -24,13 +26,15 @@ fixtures = {
     "auth/login": {"access_token": "fixture"},
     "users/me": {"email": "buyer@example.test", "personal_organization_id": "buyer"},
     "organizations": [],
-    "products/gpu": gpu,
+    "products/gpu": dict(gpu, has_cover=True),
     "suppliers/vendor/public-profile": {"name": gpu["supplier_name"], "verified": True},
 }
 
 
-def check(page, entry, client):
+def check(page, entry, client, *, operator=False):
     queries, errors = [], []
+    cover = BytesIO()
+    Image.new("RGB", (120, 360), "teal").save(cover, "JPEG")
     page.on("pageerror", lambda error: errors.append(str(error)))
 
     def respond(route):
@@ -41,13 +45,17 @@ def check(page, entry, client):
             response = client.get(url.path)
             return route.fulfill(body=response.content, headers=dict(response.headers), status=response.status_code)
         path = url.path.removeprefix("/api/v1/")
+        if path == "products/gpu/cover":
+            return route.fulfill(body=cover.getvalue(), content_type="image/jpeg")
+        if operator and path == "users/me":
+            return route.fulfill(json={"email": "operator@example.test", "is_operator": True})
         if path != "products":
             return route.fulfill(json=fixtures.get(path, {}), status=200 if path in fixtures else 404)
         query = dict(parse_qsl(url.query))
         queries.append(query)
         if query.get("q") == "retry" and queries[-2].get("q") != "retry":
             return route.fulfill(status=503, json={"detail": "QA temporarily unavailable"})
-        rows = [gpu] if query["market"] == "COMPUTE" else [model]
+        rows = [fixtures["products/gpu"]] if query["market"] == "COMPUTE" else [model]
         if query.get("q") == "none":
             rows = []
         if query.get("market") == "COMPUTE" and query.get("sort") and query["offset"] == "0":
@@ -69,6 +77,24 @@ def check(page, entry, client):
     submit = form.get_by_role("button", name="应用筛选")
     expect(results.locator('a[href="#product/gpu"]')).to_be_visible()
     form.locator("summary").click()
+    if operator:
+        for width in (768, 1440):
+            page.set_viewport_size({"width": width, "height": 900})
+            for name in ("currency", "unit", "service_region"):
+                assert field(name).bounding_box()["width"] >= 130, (width, name)
+        results.locator('a[href="#product/gpu"]').click()
+        expect(page.locator(".product-hero .cover-image")).to_be_visible()
+        assert page.locator(".product-hero").bounding_box()["width"] >= 300
+        assert not errors, errors
+        print(entry, "operator filters and product detail passed")
+        return
+    expect(results.locator(".cover-image")).to_have_css("object-fit", "contain")
+    if entry == "/":
+        thumbnail = results.get_by_role("button", name="查看商品大图：H100")
+        thumbnail.tap()
+        page.get_by_role("dialog", name="商品大图").get_by_role("button", name="关闭").tap()
+        expect(thumbnail).to_be_focused()
+        expect(results.locator('[data-compare-id=gpu]')).to_have_attribute("aria-pressed", "false")
     expect(field("sort")).to_be_disabled()
     field("currency").select_option("USD")
     expect(field("sort")).to_be_disabled()
@@ -96,7 +122,28 @@ def check(page, entry, client):
                    max_price="2.1", sort="price_desc", gpu_model="H100", offset="25", limit="26")
     assert queries[-1] == applied, queries
     results.locator("[data-compare-id=gpu]").click()
-    results.locator('a[href="#product/gpu"]').click()
+    # A slow cover must not move the inquiry action out from under a finger.
+    delayed = []
+    page.route("**/products/gpu/cover?*", lambda route: delayed.append(route), times=1)
+    with page.expect_request("**/products/gpu/cover?*"):
+        results.locator('a[href="#product/gpu"]').click()
+    inquiry = page.locator('.inquiry-details summary, a[href="#product/gpu/quote"]')
+    inquiry.evaluate("el => el.scrollIntoView({block: 'center'})")
+    top = inquiry.bounding_box()["y"]
+    delayed[0].fulfill(body=cover.getvalue(), content_type="image/jpeg")
+    preview = page.get_by_role("button", name="查看商品大图")
+    expect(preview).to_be_visible()
+    assert abs(inquiry.bounding_box()["y"] - top) <= 1
+    dialog = page.get_by_role("dialog", name="商品大图")
+    preview.tap()
+    expect(dialog).to_be_visible()
+    expect(dialog.locator("canvas")).to_have_css("object-fit", "contain")
+    dialog.get_by_role("button", name="关闭").tap()
+    expect(dialog).to_have_count(0)
+    preview.click()
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    expect(preview).to_be_focused()
     page.get_by_text("发起询价", exact=True).click()
     page.locator("[name=gpu_count]").fill("2")
     expect(page.locator("[data-quote-estimate]")).to_have_text("100.8 USD")
@@ -143,6 +190,11 @@ def check(page, entry, client):
     results.get_by_role("button", name="重试").click()
     expect(results.locator('a[href="#product/api"]')).to_be_visible()
     assert queries[-1] == queries[-2] and queries[-1]["q"] == "retry"
+    page.set_viewport_size({"width": 568, "height": 320})
+    results.locator('a[href="#product/api"]').click()
+    expect(page.get_by_role("button", name="重试")).to_be_visible()
+    page.get_by_role("link", name="返回市场").tap()
+    expect(results.locator('a[href="#product/api"]')).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors, errors
     print(entry, "passed", len(queries), "catalog requests")
@@ -152,6 +204,9 @@ if __name__ == "__main__":
     with TestClient(app) as client, sync_playwright() as pw:
         browser = pw.webkit.launch() if os.environ.get("AIX_QA_WEBKIT") else pw.chromium.launch(
             executable_path=os.environ.get("AIX_QA_CHROME"), args=["--disable-background-networking"])
+        page = browser.new_page(viewport={"width": 768, "height": 1024})
+        check(page, "/mobile/", client, operator=True)
+        page.close()
         for entry in ("/", "/mobile/"):
             page = browser.new_page(viewport={"width": 320, "height": 568}, is_mobile=True, has_touch=True)
             check(page, entry, client)

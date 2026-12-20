@@ -19,12 +19,47 @@ export function productSpecs(p) {
   return specs.filter(Boolean);
 }
 
+export function coverButton(image, label) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'cover-open';
+  button.setAttribute('aria-label', label || '放大' + image.getAttribute('aria-label'));
+  button.setAttribute('aria-haspopup', 'dialog');
+  button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6M4 14v6h6m4 0h6v-6"/></svg>';
+  button.prepend(image);
+  button.onclick = () => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'cover-viewer';
+    dialog.setAttribute('aria-label', '商品大图');
+    dialog.innerHTML = '<button type="button" class="secondary" autofocus>关闭</button><canvas role="img" aria-label="商品封面"></canvas>';
+    const canvas = dialog.querySelector('canvas');
+    canvas.width = image.naturalWidth || image.width;
+    canvas.height = image.naturalHeight || image.height;
+    canvas.getContext('2d').drawImage(image, 0, 0);
+    dialog.querySelector('button').onclick = () => dialog.close();
+    dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
+    dialog.onclose = () => {
+      dialog.remove();
+      button.focus({ preventScroll: true });
+    };
+    button.closest('.view').append(dialog);
+    dialog.showModal();
+  };
+  return button;
+}
+
 export function showCover(placeholder, product) {
   if (!product.has_cover) return;
+  // Reserve the same space before the image arrives so inquiry controls stay put.
+  placeholder.closest('.product-hero, .figma-hero')?.classList.add('cover-slot');
   const image = new Image();
   image.className = 'cover-image';
   image.alt = '商品封面';
-  image.onload = () => placeholder.replaceWith(image);
+  image.onload = () => {
+    // Mobile results already link the whole card to the product.
+    const label = placeholder.closest('[data-product-item]') ? '查看商品大图：' + product.name : '查看商品大图';
+    placeholder.replaceWith(placeholder.closest('a') ? image : coverButton(image, label));
+  };
   // Browsers can reuse a decoded image within the same document even with no-store.
   image.src = '/api/v1/products/' + idPart(product.id) + '/cover?t=' + Date.now();
 }

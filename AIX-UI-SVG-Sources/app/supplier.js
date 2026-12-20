@@ -1,4 +1,4 @@
-import { navigationIcon, price, productSpecs } from "./mobile-trade.js";
+import { coverButton, navigationIcon, price, productSpecs } from "./mobile-trade.js";
 
 const supplierHome = "prototype_screens/prototype_supplier_01_01_supplier_home.svg";
 const supplierProducts = "prototype_screens/prototype_supplier_06_06_my_products.svg";
@@ -195,7 +195,11 @@ async function coverCanvas(file, label) {
     canvas.height = Math.max(1, Math.round(bitmap.height * scale));
     canvas.setAttribute("role", "img");
     canvas.setAttribute("aria-label", label);
-    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const context = canvas.getContext("2d");
+    // Match the white background used when the server converts transparent PNGs to JPEG.
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     return canvas;
   } finally {
     bitmap.close();
@@ -211,7 +215,7 @@ function bindCover(ctx, card, path, product) {
     try {
       const blob = await ctx.api(endpoint, { download: true });
       const image = await coverCanvas(blob, "当前商品封面");
-      if (ctx.current() && id === loadId) current.replaceChildren(image);
+      if (ctx.current() && id === loadId) current.replaceChildren(coverButton(image));
     } catch {
       if (ctx.current() && id === loadId) current.textContent = "封面加载失败";
     }
@@ -227,7 +231,7 @@ function bindCover(ctx, card, path, product) {
   function reset() {
     input.value = "";
     preview.hidden = true;
-    preview.querySelector("canvas")?.remove();
+    preview.querySelector(".cover-open")?.remove();
     form.querySelector("[role=alert]").hidden = true;
     message.textContent = "";
   }
@@ -250,8 +254,8 @@ function bindCover(ctx, card, path, product) {
     try {
       const image = await coverCanvas(file, "待上传图片预览");
       if (!ctx.current() || input.files[0] !== file) return;
-      preview.querySelector("canvas")?.remove();
-      preview.prepend(image);
+      preview.querySelector(".cover-open")?.remove();
+      preview.prepend(coverButton(image));
       preview.hidden = false;
       message.textContent = "待上传 · " + file.name;
       preview.scrollIntoView({ block: "nearest" });
@@ -270,7 +274,6 @@ function bindCover(ctx, card, path, product) {
       pick.textContent = "更换商品图片";
       await loadSaved();
       message.textContent = "商品图片已保存。";
-      pick.focus();
     } catch (error) {
       message.textContent = "";
       if (error.status === 503) throw new Error("安全扫描不可用，图片未保存。请稍后重试。");
@@ -278,6 +281,7 @@ function bindCover(ctx, card, path, product) {
     } finally {
       pick.disabled = cancel.disabled = false;
     }
+    pick.focus();
   });
 }
 

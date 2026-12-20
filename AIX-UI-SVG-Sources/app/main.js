@@ -633,7 +633,9 @@ async function render() {
   } catch (error) {
     if (!current()) return;
     root.innerHTML = `<section class="panel"><h1>无法加载此页面</h1><p role="alert">${escape(error.message)}</p>
-      <button class="secondary" type="button">重试</button></section>`;
+      <div class="actions"><button class="secondary" type="button">重试</button>
+        ${active && page !== "market" ? '<a class="primary" href="#market">返回市场</a>' : ""}
+      </div></section>`;
     root.querySelector("button").addEventListener("click", render);
   }
 }

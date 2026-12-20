@@ -917,6 +917,9 @@ async function renderOrder(ctx, id) {
         : '<p class="muted">等待运营登记算力开通。</p>';
     } else if (!actions && tokenOrder && unsettledUsage) {
       actions = '<p class="muted">模型用量尚未结清，请等待处理完成后再交付。</p>';
+    } else if (imageOrder && buyer && ctx.mobile) {
+      actions = '<p>登录主站后，在「订单」中找到本单，生成并下载图片。</p>' +
+        '<div class="actions"><a class="primary" href="/" target="_blank" rel="noopener noreferrer">打开主站</a></div>';
     } else if (!actions && tokenOrder) {
       actions = `<p class="muted">等待采购方在本订单${imageOrder ? "生成图片" : "调用模型"}。记录用量后可提交交付凭证。</p>`;
     }
@@ -1108,7 +1111,7 @@ async function renderOrder(ctx, id) {
         if (usage.some((item) => item.status === "REVIEW_REQUIRED")) return ["模型用量待运营复核。", "usage"];
         if (usage.some((item) => item.status === "PENDING")) return ["模型调用正在处理，请勿重复提交。", "usage"];
         if (!usage.some((item) => item.status === "RECORDED")) {
-          if (buyer && ctx.mobile && imageOrder) return ["请在主站打开此订单生成图片。", "usage"];
+          if (buyer && ctx.mobile && imageOrder) return ["请在主站打开此订单生成图片。", "actions"];
           return [imageOrder ? "待采购方生成图片。" : "待采购方调用模型。", buyer ? "actions" : "usage"];
         }
       }

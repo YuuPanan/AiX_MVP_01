@@ -82,9 +82,14 @@ def browser_checks(client, page, buyer_account, purchaser, other_company, operat
     alpha, beta = orders
     base = str(client.base_url).rstrip("/")
     browser_login(page, base, buyer_account, "market", mobile=True)
-    organization = page.get_by_label("当前企业")
-    organization.select_option(company)
-    expect(page).to_have_url(f"{base}/mobile/#market")
+
+    def switch_company(company_id):
+        view(page, "profile")
+        organization = page.get_by_label("当前身份")
+        organization.select_option(company_id)
+        expect(organization).to_have_value(company_id)
+
+    switch_company(company)
     view(page, f"orders/{alpha['id']}")
     selector = page.get_by_label("流式接收")
     reply = page.locator("[data-model-output]")
@@ -154,14 +159,11 @@ def browser_checks(client, page, buyer_account, purchaser, other_company, operat
             view(page, f"orders/{alpha['id']}")
             expect(reply).to_have_text("")
         else:
-            organization.select_option(other_company)
-            expect(page).to_have_url(f"{base}/mobile/#market")
-            expect(organization).to_have_value(other_company)
+            switch_company(other_company)
             view(page, f"orders/{beta['id']}")
             expect(page.get_by_role("alert")).to_contain_text("无法访问该订单")
             expect(reply).to_have_count(0)
-            organization.select_option(company)
-            expect(page).to_have_url(f"{base}/mobile/#market")
+            switch_company(company)
         check_disconnect(client, beta, buyer, previous[1], streams[prompt], BETA.completion_tokens)
         view(page, f"orders/{beta['id']}")
         expect(reply).to_have_text("")
