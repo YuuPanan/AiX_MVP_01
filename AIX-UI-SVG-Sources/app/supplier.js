@@ -502,7 +502,15 @@ async function supplierDetails(ctx, id, operator) {
 
 async function renderResources(ctx, body, product, activeRights, evidence, fileByRef, operator, save) {
   const e = ctx.escape;
+  const scroll = body.closest(".board-scroll, .figma-body");
+  body.textContent = "正在加载算力资源…";
+  const openedAt = scroll.scrollTop;
   const resources = await ctx.api(`/compute/resources?product_id=${encodeURIComponent(product.id)}`);
+  if (!ctx.current()) return;
+  // Keep the next card under the pointer if the user has scrolled past this request.
+  const movedOn = scroll.scrollTop > openedAt && body.getBoundingClientRect().bottom <
+    scroll.getBoundingClientRect().top + scroll.clientHeight / 2;
+  const remaining = scroll.scrollHeight - scroll.scrollTop;
   const benchmarks = evidence.filter((item) => item.kind === "BENCHMARK" && !item.revoked_at && (
     !item.valid_until || Date.parse(item.valid_until) > Date.now()
   ));
@@ -525,6 +533,7 @@ async function renderResources(ctx, body, product, activeRights, evidence, fileB
         <label>基准报告<select name="benchmark">${documentOptions(benchmarks)}</select></label>
         <button type="submit" class="secondary">登记算力资源</button>
       </form>` : '<p class="muted">登记算力资源需要有效权属凭证和基准测试报告。</p>' : ""}`;
+  if (movedOn) scroll.scrollTop = scroll.scrollHeight - remaining;
   save(body.querySelector("[data-register-resource]"), (fields) => {
     const rights = activeRights.find((item) => item.id === fields.rights);
     const benchmark = benchmarks.find((item) => item.id === fields.benchmark);

@@ -1,9 +1,8 @@
-import { renderTrade } from "./trade.js";
-import { mountMobile, navigationIcon } from "./mobile-trade.js";
-import { renderOrders, renderOps, renderWallet } from "./orders.js";
-import { renderSupplier } from "./supplier.js";
-import { renderMonitor } from "./monitor.js";
-import { renderNotifications } from "./notifications.js";
+// Fetch signed-in pages in parallel without blocking the login and invitation forms.
+const workspaceReady = Promise.all([
+  import("./trade.js"), import("./mobile-trade.js"), import("./orders.js"),
+  import("./supplier.js"), import("./monitor.js"), import("./notifications.js"),
+]).catch(() => null);
 
 const content = document.querySelector("#content");
 const notice = document.querySelector("#notice");
@@ -253,7 +252,7 @@ async function loadArt(name) {
   return document.importNode(svg, true);
 }
 
-async function mount(root, role, page, artwork, {
+async function mount(root, role, page, artwork, navigationIcon, {
   title, top = 120, crop = artwork.startsWith("prototype_screens/prototype_supplier_") ? 62 : 40,
   remove = [], back, backLabel = "返回",
 } = {}) {
@@ -357,6 +356,16 @@ async function renderAuth(root, page) {
     const body = {email: email.trim(), password};
     const code = invitation_code?.trim();
     if (form.dataset.auth === "accept-invitation" && !code) throw new Error("请输入邀请码。");
+    const submit = form.querySelector('button[type="submit"]');
+    const label = submit.textContent;
+    submit.textContent = "加载工作台…";
+    const workspace = await workspaceReady;
+    submit.textContent = label;
+    if (currentRoot !== root) return;
+    if (!workspace) {
+      showWorkNotice(root, "工作台加载失败", "请检查网络后刷新页面。账号信息尚未提交。", "刷新页面", () => location.reload());
+      return;
+    }
     if (createsAccount) await request("/auth/register", { method: "POST", body });
     if (currentRoot !== root) return;
     const { access_token: token } = await request("/auth/login", { method: "POST", body });
@@ -366,7 +375,7 @@ async function renderAuth(root, page) {
         method: "POST", token, body: { invitation_code: code },
       });
       if (currentRoot !== root) return;
-      session = { token, organizationId: joined?.organization_id, modelAttempts: new Map() };
+      session = { token, workspace, organizationId: joined?.organization_id, modelAttempts: new Map() };
     } catch (error) {
       if (createsAccount) throw new Error(`${error.message}账号已创建，可使用已有账号重新接受邀请。`);
       throw error;
@@ -510,6 +519,7 @@ async function render() {
     };
     const [user, companies] = await Promise.all([active.user || api("/users/me"), api("/organizations")]);
     if (!current()) return;
+    const [trade, { mountMobile, navigationIcon }, orders, supplier, monitor, notifications] = active.workspace;
     active.user = user;
     const personalId = user.is_operator ? null : user.personal_organization_id || null;
     const selected = companies.find(({id}) => id === active.organizationId);
@@ -596,7 +606,7 @@ async function render() {
       mobile: mobile && role !== "operator",
       mount: async (art, options = {}) => {
         if (!mobile || role === "operator" || !["rfqs","orders","wallet","messages","supply","profile","notifications","monitor"].includes(page)) {
-          return mount(root, role, page, art, options);
+          return mount(root, role, page, art, navigationIcon, options);
         }
         const svg = await loadArt(art);
         for (const key of options.remove ?? []) svg.getElementById(key)?.remove();
@@ -644,14 +654,14 @@ async function render() {
         setTimeout(() => URL.revokeObjectURL(link.href), 1000);
       },
     };
-    if (page === "supply") await renderSupplier(ctx, id);
-    else if (page === "orders") await renderOrders(ctx, id);
-    else if (page === "monitor") await renderMonitor(ctx, id);
-    else if (page === "notifications") await renderNotifications(ctx, id);
-    else if (page === "wallet") await renderWallet(ctx);
-    else if (page === "ops") await renderOps(ctx);
+    if (page === "supply") await supplier.renderSupplier(ctx, id);
+    else if (page === "orders") await orders.renderOrders(ctx, id);
+    else if (page === "monitor") await monitor.renderMonitor(ctx, id);
+    else if (page === "notifications") await notifications.renderNotifications(ctx, id);
+    else if (page === "wallet") await orders.renderWallet(ctx);
+    else if (page === "ops") await orders.renderOps(ctx);
     else if (page === "profile") await renderProfile(ctx, user, companies, organization, personalId, switchContext);
-    else await renderTrade(ctx, page, id);
+    else await trade.renderTrade(ctx, page, id);
   } catch (error) {
     if (!current()) return;
     root.innerHTML = `<section class="panel"><h1>无法加载此页面</h1><p role="alert">${escape(error.message)}</p>

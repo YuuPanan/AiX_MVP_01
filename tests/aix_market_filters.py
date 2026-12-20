@@ -28,11 +28,16 @@ fixtures = {
     "organizations": [],
     "products/gpu": dict(gpu, has_cover=True),
     "suppliers/vendor/public-profile": {"name": gpu["supplier_name"], "verified": True},
+    "suppliers/vendor": dict(id="vendor", name="QA Compute", market="COMPUTE", status="APPROVED"),
+    "suppliers/vendor/evidences": [],
+    "suppliers/vendor/attachments": [],
+    "suppliers/vendor/products": [dict(gpu, id=f"sku-{i}", status="PUBLISHED") for i in range(5)],
+    "compute/resources": [],
 }
 
 
 def check(page, entry, client, *, operator=False):
-    queries, errors = [], []
+    queries, errors, submissions = [], [], []
     cover = BytesIO()
     Image.new("RGB", (120, 360), "teal").save(cover, "JPEG")
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -45,6 +50,8 @@ def check(page, entry, client, *, operator=False):
             response = client.get(url.path)
             return route.fulfill(body=response.content, headers=dict(response.headers), status=response.status_code)
         path = url.path.removeprefix("/api/v1/")
+        if route.request.method == "POST":
+            submissions.append(path)
         if path == "products/gpu/cover":
             return route.fulfill(body=cover.getvalue(), content_type="image/jpeg")
         if operator and path == "users/me":
@@ -63,8 +70,20 @@ def check(page, entry, client, *, operator=False):
         route.fulfill(json=rows)
 
     page.route("**/*", respond)
+    if not operator:
+        page.route("**/orders.js", lambda route: route.abort(), times=1)
     page.goto("http://127.0.0.1" + entry)
     if not operator:
+        login = page.locator("[data-auth=login]")
+        expect(login).to_be_visible()
+        login.locator("[name=email]").fill("buyer@example.test")
+        login.locator("[name=password]").fill("fixture-password")
+        login.locator("button").tap()
+        expect(page.get_by_role("dialog")).to_contain_text("加载失败")
+        assert not submissions
+        with page.expect_navigation():
+            page.get_by_role("button", name="刷新页面").tap()
+        expect(login).to_be_visible()
         page.locator('a[href="#register"]').tap()
         invitation = page.locator('[data-auth="accept-invitation"]')
         toggle = page.locator(".auth-form summary")
@@ -93,6 +112,7 @@ def check(page, entry, client, *, operator=False):
     field = lambda name: form.locator(f"[name={name}]")
     submit = form.get_by_role("button", name="应用筛选")
     expect(results.locator('a[href="#product/gpu"]')).to_be_visible()
+    assert submissions == ["auth/login"]
     form.locator("summary").click()
     if operator:
         for width in (768, 1440):
@@ -102,8 +122,28 @@ def check(page, entry, client, *, operator=False):
         results.locator('a[href="#product/gpu"]').click()
         expect(page.locator(".product-hero .cover-image")).to_be_visible()
         assert page.locator(".product-hero").bounding_box()["width"] >= 300
+        # Loading a previous card must not move the next button under the pointer.
+        pending = []
+        page.route("**/api/v1/compute/resources?*", lambda route: pending.append(route), times=1)
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.evaluate("location.hash = '#supply/vendor'")
+        cards = page.locator("[data-resources]")
+        first, second = cards.nth(0), cards.nth(1)
+        first.evaluate("el => el.scrollIntoView({block:'center'})")
+        with page.expect_request("**/api/v1/compute/resources?*"):
+            first.locator("summary").click()
+        target = second.locator("summary")
+        target.evaluate("el => el.scrollIntoView({block:'center'})")
+        rect = target.bounding_box()
+        pending.pop().fulfill(json=[dict(gpu_model="H100", gpu_count=8, physical_region="US",
+                                         verified_at="2026-01-01", rights_valid_until="2028-01-01",
+                                         ownership_reference="rights", benchmark_reference="report")])
+        expect(first).to_contain_text("已核验")
+        assert abs(rect["y"] - target.bounding_box()["y"]) <= 1
+        page.mouse.click(rect["x"] + rect["width"] / 2, rect["y"] + rect["height"] / 2)
+        expect(second).to_contain_text("暂无已登记")
         assert not errors, errors
-        print(entry, "operator filters and product detail passed")
+        print(entry, "operator filters, product detail and delayed resource expansion passed")
         return
     expect(results.locator(".cover-image")).to_have_css("object-fit", "contain")
     if entry == "/":
