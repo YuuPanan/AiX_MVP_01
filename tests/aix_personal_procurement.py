@@ -166,7 +166,7 @@ def run(legacy, fixture):
     verify_scratch("DATABASE_URL", "aix", "aix_regression")
     assert environ["AIX_ENV"] == "pilot" and environ["AIX_TOKEN_PROVIDER_URL"].startswith("https://aix-regression.invalid/")
     with engine().connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM public.alembic_version")) == "0015"
+        assert connection.scalar(text("SELECT version_num FROM public.alembic_version")) == "0016"
     operator_account = credentials()
     with Session(engine()) as session:
         create_operator(session, operator_account["email"], operator_account["password"])

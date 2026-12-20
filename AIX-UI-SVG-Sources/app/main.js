@@ -91,6 +91,10 @@ const requestErrors = new Map([
   ["Only PDF, PNG and JPEG attachments are supported", "请选择 PDF、PNG 或 JPEG 文件。"],
   ["Filename extension does not match the attachment type", "文件扩展名与附件格式不一致，请重新选择。"],
   ["File signature does not match the attachment type", "文件内容与附件格式不一致，请重新选择。"],
+  ["Only JPEG and PNG covers are supported", "商品图片仅支持 JPG 或 PNG。"],
+  ["Cover dimensions exceed the limit", "图片不能超过 1,600 万像素，单边不能超过 8,192 像素。"],
+  ["Only single-frame covers are supported", "请选择静态图片。"],
+  ["Invalid or damaged cover image", "图片损坏或格式不符，请重新选择。"],
 ]);
 let session = null;
 let currentRoot;
@@ -151,7 +155,9 @@ async function request(path, { method = "GET", body, token, headers = {}, raw = 
       ? detail.map((issue) => `${issue.loc.at(-1)}：${issue.msg}`).join("，")
       : detail || `请求失败（${response.status}）`;
     if (/^Attachment scan/.test(message) && response.status === 503) message = "安全扫描暂不可用，附件未归档。";
-    if (message === "Attachment failed the security scan") message = "附件未通过安全扫描。";
+    if (message === "Attachment failed the security scan") {
+      message = path.endsWith("/cover") ? "图片未通过安全扫描，请重新选择。" : "附件未通过安全扫描。";
+    }
     message = requestErrors.get(message) ?? message;
     throw Object.assign(new Error(message), { status: response.status, usageId: response.headers.get("X-AIX-Usage-ID") });
   }

@@ -1,5 +1,5 @@
 const art = (name) => '/mobile/assets/' + name;
-const price = (value) => String(value).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
+export const price = (value) => String(value).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
 const units = { GPU_HOUR: 'GPU / 小时', INPUT_TOKEN: '输入 Token', OUTPUT_TOKEN: '输出 Token', TOKEN: 'Token', REQUEST: '次请求', IMAGE: '张图', SECOND: '秒', INSTANCE: '实例', RESERVATION: '预留', SERVICE: '服务' };
 const discrete = new Set(['TOKEN','INPUT_TOKEN','OUTPUT_TOKEN','IMAGE','REQUEST','INSTANCE']);
 const idPart = encodeURIComponent;
@@ -10,6 +10,24 @@ const firstDate = () => {
 const quoteLink = (id) => '#product/' + idPart(id) + '/quote';
 const productLink = (id) => '#product/' + idPart(id);
 const icon = (name) => '<img class="figma-icon" src="' + art(name + '.svg') + '" alt="">';
+
+export function productSpecs(p) {
+  const s = p.specification;
+  const specs = p.market === 'COMPUTE'
+    ? [s.gpu_model, s.gpu_count && s.gpu_count + ' 卡', s.vram_gb && s.vram_gb + ' GB / 卡']
+    : [s.model, s.model_version];
+  return specs.filter(Boolean);
+}
+
+export function showCover(placeholder, product) {
+  if (!product.has_cover) return;
+  const image = new Image();
+  image.className = 'cover-image';
+  image.alt = '商品封面';
+  image.onload = () => placeholder.replaceWith(image);
+  // Browsers can reuse a decoded image within the same document even with no-store.
+  image.src = '/api/v1/products/' + idPart(product.id) + '/cover?t=' + Date.now();
+}
 
 const navigationGlyphs = {
   supply: '<rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M7 7h.01M7 17h.01M11 7h6m-6 10h6"/>',
@@ -62,7 +80,7 @@ export function searchMarket(ctx, form, results, render, clearComparison) {
         <label>币种<select name="currency"><option value="">不限</option><option value="CNY">CNY 人民币</option><option value="USD">USD 美元</option></select></label>
         <label>计价单位<select name="unit"></select></label>
       </div>
-      <small data-price-note>选定币种和计价单位后，可按单价筛选和排序。</small>
+      <small data-price-note>选好币种和单位可筛选单价、排序。</small>
       <div class="stack" data-price-filters>
         <div class="market-filter-pair">
           <label>最低单价<input name="min_price" inputmode="decimal" placeholder="不限"></label>
@@ -193,15 +211,11 @@ export function marketComparison(ctx, panel) {
     compare.hidden = !selected.size;
     compare.innerHTML = `<div class="row between"><h2>商品比较（${selected.size}/3）</h2>
       <button type="button" class="secondary" data-clear-compare>清空比较</button></div>
-      <p class="muted">按原币种和单位展示。请在询价前核对最新价格及可用性。</p>
+      <p class="muted">保留原币种、单位。询价前请核对价格和余量。</p>
       <div class="comparison-items">${[...selected.values()].map(p => {
-        const s = p.specification;
-        const spec = p.market === 'COMPUTE'
-          ? [s.gpu_model, s.gpu_count && s.gpu_count + ' 卡', s.vram_gb && s.vram_gb + ' GB / 卡']
-          : [s.model, s.model_version];
         return `<article class="record">
           <h3>${h(p.name)}</h3><p class="muted">${h(p.supplier_name)}</p>
-          <p>${h(spec.filter(Boolean).join(' · ') || '未提供')}</p><p>服务地区 · ${h(p.service_region)}</p>
+          <p>${h(productSpecs(p).join(' · ') || '未提供')}</p><p>服务地区 · ${h(p.service_region)}</p>
           <strong>${h(price(p.unit_price))} ${h(p.currency)} / ${h(units[p.unit] ?? p.unit)}</strong>
           <div class="row between"><a href="${productLink(p.id)}">商品详情</a>
           <button class="secondary" type="button" data-remove="${h(p.id)}">移除</button></div>
@@ -248,14 +262,23 @@ export async function mobileMarket(ctx) {
   return searchMarket(ctx, form, results, (data, offset, changePage) => {
       const rows = data.slice(0,25);
       results.innerHTML = '<p class="figma-count" role="status">' + (rows.length ? '本页 ' + rows.length + ' 件商品' : '暂无符合条件的商品。') + '</p>' +
-        rows.map(p => '<article class="figma-result-wrap"><a class="figma-result" href="' + productLink(p.id) + '"><img src="' + art('list.jpg') + '" alt="示意图" width="68" height="76"><div><h2>' +
-          h(p.name) + '</h2><p>' + h(p.supplier_name) + '</p><p>' +
-          h(p.specification.gpu_model ?? p.specification.model ?? '') + ' · ' + h(p.service_region) + '</p><strong>' +
-          h(price(p.unit_price)) + ' ' + h(p.currency) + ' / ' + h(units[p.unit] ?? p.unit) + '</strong></div></a><button type="button" class="figma-quiet figma-compare-button" data-compare-id="' + h(p.id) + '"></button></article>').join('') +
+        rows.map(p => `<article class="figma-result-wrap">
+          <a class="figma-result" href="${productLink(p.id)}">
+            <img src="${art('list.jpg')}" alt="示意图" width="76" height="76">
+            <div><h2>${h(p.name)}</h2>
+              <p class="product-cost"><strong>${h(price(p.unit_price))} ${h(p.currency)}</strong> / ${h(units[p.unit] ?? p.unit)}</p>
+            </div>
+            <p>${h([...productSpecs(p), p.service_region].join(' · '))}</p>
+            <p class="figma-muted">${h(p.supplier_name)}</p>
+            <span class="figma-cta">查看详情</span>
+          </a>
+          <button type="button" class="figma-quiet figma-compare-button" data-compare-id="${h(p.id)}"></button>
+        </article>`).join('') +
         ((offset || data.length > 25) ? '<div class="figma-page">' +
           (offset ? '<button class="figma-quiet" data-prev type="button">上一页</button>' : '') +
           (data.length > 25 ? '<button class="figma-quiet" data-next type="button">下一页</button>' : '') +
           '</div>' : '');
+      results.querySelectorAll('.figma-result img').forEach((img, i) => showCover(img, rows[i]));
       comparison.bind(rows);
       for (const [attr, next] of [['data-prev',offset-25], ['data-next',offset+25]]) {
         results.querySelector('[' + attr + ']')?.addEventListener('click', () =>
@@ -323,13 +346,15 @@ export async function mobileProduct(ctx,id,quote,renderTrust) {
       ['部署地区',s.physical_region,'pin'],
     ] : [['模型',s.model,'cpu'], ['模型版本',s.model_version,'server']];
     panel.innerHTML = '<figure class="figma-hero"><img src="' + art('product.jpg') + '" alt="商品示意图" width="342" height="160"></figure>' +
-      '<h2 class="figma-product-name">' + h(p.name) + '</h2><p class="figma-muted">' + h(vendor.name) + '</p>' + verified +
-      '<p class="figma-price">' + cost + '</p><p class="figma-region">' + icon('pin') + ' ' + h(p.service_region) + '</p>' +
+      '<h2 class="figma-product-name">' + h(p.name) + '</h2><p class="figma-price">' + cost + '</p>' +
+      '<p class="figma-muted">' + h(vendor.name) + ' ' + verified + '</p>' +
+      '<p class="figma-region">' + icon('pin') + ' 服务地区 · ' + h(p.service_region) + '</p>' +
       '<h3 class="figma-spec-title">关键规格</h3><dl class="figma-specs">' +
       rows.map(([label,value,graphic]) => '<div>' + icon(graphic) + '<dt>' + label + '</dt><dd>' + h(value ?? '未提供') + '</dd></div>').join('') + '</dl>' +
       '<details class="figma-trust" data-trust><summary>供应商核验与履约指标</summary><div data-trust-content></div></details>' +
       (canQuote ? '<div class="figma-actions"><a class="figma-quiet" href="#messages">查看消息</a><a class="figma-cta" href="' + quoteLink(id) + '">发起询价</a></div>'
         : '<button type="button" class="figma-cta" data-blocked-inquiry>发起询价</button>');
+    showCover(panel.querySelector('.figma-hero img'), p);
     panel.querySelector('[data-blocked-inquiry]')?.addEventListener('click', () => ctx.showPurchaseIssue(blocked));
     if (quote && blocked) ctx.showPurchaseIssue(blocked);
     const trust = panel.querySelector('[data-trust]');
@@ -343,9 +368,10 @@ export async function mobileProduct(ctx,id,quote,renderTrust) {
     '<form class="figma-quote-form"><p data-procurement-subject>采购主体：' + h(ctx.organizationName) + '</p>' +
     (scheduled ? '<div class="figma-counter"><label for="aix-mobile-gpu">GPU 数量</label><div><button type="button" class="figma-quiet" aria-label="减少 GPU" data-step="-1">' + icon('minus') + '</button><input id="aix-mobile-gpu" type="number" name="gpu_count" min="1" max="10000" value="1" required><button type="button" class="figma-quiet" aria-label="增加 GPU" data-step="1">' + icon('plus') + '</button></div></div><label>开始时间（本地）<input type="datetime-local" name="starts_at" value="' + firstDate() + '" required></label><label>租用时长（小时）<input type="number" name="duration_hours" min="1" max="2160" value="24" required></label>' :
       '<label>采购数量（' + h(unit) + '）<input type="number" name="quantity" min="' + step + '" step="' + step + '" required></label>') +
-    '<aside class="figma-estimate"><div><strong>预计费用</strong><output data-quote-estimate>待填写</output></div><p>按目录单价估算，不含税费。成交金额以确认的报价为准。</p></aside>' +
+    '<aside class="figma-estimate"><div><strong>预计费用</strong><output data-quote-estimate>待填写</output></div><p>目录价未含税费，以确认的报价为准。</p></aside>' +
     '<label>补充要求<textarea name="requirements" maxlength="3000" ' + (scheduled ? '' : 'required') + '></textarea></label>' +
     '<button type="submit" class="figma-cta">提交询价</button></form>';
+  showCover(panel.querySelector('.figma-quote-product img'), p);
   const form = panel.querySelector('form');
   bindEstimate(form, p, scheduled);
   ctx.bind(form, async fields => {

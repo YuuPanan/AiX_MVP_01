@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
-from . import attachments, catalog, fulfillment, identity, messages, operations, procurement, purchasing, supplier_monitor, token, token_image, trust
+from . import attachments, catalog, covers, fulfillment, identity, messages, operations, procurement, purchasing, supplier_monitor, token, token_image, trust
 from .audit import request_context
 from .db import DB, database_url, engine, utcnow, verify_runtime_role
 from .portal import install_portal
@@ -144,7 +144,7 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=422, content={"detail": errors})
 
     for module in (identity, catalog, procurement, purchasing, fulfillment, token, token_image, messages,
-                   attachments, operations, supplier_monitor, trust):
+                   attachments, covers, operations, supplier_monitor, trust):
         app.include_router(module.router, prefix=API_PREFIX)
     return app
 

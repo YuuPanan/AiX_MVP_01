@@ -1,4 +1,4 @@
-import { bindEstimate, marketComparison, mobileMarket, mobileProduct, quoteCents, searchMarket } from "./mobile-trade.js";
+import { bindEstimate, marketComparison, mobileMarket, mobileProduct, price, productSpecs, quoteCents, searchMarket, showCover } from "./mobile-trade.js";
 
 const marketplace = "aix_buyer_region_filtered_marketplace.svg";
 const productScreen = "aix_product_details_reviews_unified.svg";
@@ -38,7 +38,7 @@ const trustSampleUnits = { gateway_attempt: "次网关尝试", order_and_event: 
 const pageSize = 25;
 const itemId = encodeURIComponent;
 const time = (value) => displayTime.format(new Date(value));
-const money = (value, currency) => `${String(value).replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "")} ${currency}`;
+const money = (value, currency) => `${price(value)} ${currency}`;
 const post = (ctx, path, body) => ctx.api(path, { method: "POST", body });
 
 function localTime(hoursAhead) {
@@ -144,18 +144,22 @@ async function renderMarket(ctx) {
     results.innerHTML = `<p role="status" class="muted">${items.length ? `本页 ${Math.min(items.length, pageSize)} 件商品` : "暂无匹配商品。"}</p>
       ${items.slice(0, pageSize).map((product) => `<article class="record product-card">
         <div class="row" data-product-item>
-          <div><h3>${escape(product.name)}</h3><p class="muted">${escape(product.supplier_name)}</p></div>
+          <div><h3>${escape(product.name)}</h3>
+            <p class="product-cost"><strong>${escape(money(product.unit_price, product.currency))}</strong> / ${escape(units[product.unit] ?? product.unit)}</p>
+          </div>
         </div>
-        <div class="product-specs">${[product.specification.gpu_model ?? product.specification.model,
-          product.specification.vram_gb && `${product.specification.vram_gb} GB / 卡`,
-          product.specification.model_version, product.service_region].filter(Boolean).map(text => `<span>${escape(text)}</span>`).join("")}</div>
-        <p class="product-cost"><strong>${escape(money(product.unit_price, product.currency))}</strong> / ${escape(units[product.unit] ?? product.unit)}</p>
+        <div class="product-specs">${productSpecs(product).map(text => `<span>${escape(text)}</span>`).join("")}</div>
+        <p class="muted">${escape(product.service_region)} · ${escape(product.supplier_name)}</p>
         <div class="actions">
           <button type="button" class="secondary" data-compare-id="${escape(product.id)}"></button>
           <a class="primary" href="#product/${itemId(product.id)}" aria-label="查看详情：${escape(product.name)}">查看详情</a>
         </div>
       </article>`).join("")}${pager(offset, items.length)}`;
-    for (const card of results.querySelectorAll("[data-product-item]")) card.prepend(illustration.cloneNode(true));
+    results.querySelectorAll("[data-product-item]").forEach((card, i) => {
+      const placeholder = illustration.cloneNode(true);
+      card.prepend(placeholder);
+      showCover(placeholder, items[i]);
+    });
     comparison.bind(items.slice(0, pageSize));
     bindPager(ctx, results, changePage);
   }, comparison.clear);
@@ -201,8 +205,9 @@ async function renderProduct(ctx, id) {
     title: "商品详情", top: 258, back: "#market", backLabel: "返回采购市场",
     remove: ["Product Summary", "Service Facts", "Tabs", "Reviews Summary", "Buyer Review", "Sticky Actions"],
   });
-  boardLabel(svg, "Product details", "商品详情");
-  for (const path of svg.querySelectorAll('[id="Header"] path')) path.remove();
+  svg.setAttribute("viewBox", "24 108 342 142");
+  svg.setAttribute("width", "342");
+  svg.setAttribute("height", "142");
   const product = await ctx.api(`/products/${itemId(id)}`);
   const profile = await ctx.api(`/suppliers/${itemId(product.supplier_id)}/public-profile`);
   const spec = [...productSpec(product), ["服务地区", product.service_region]];
@@ -211,9 +216,10 @@ async function renderProduct(ctx, id) {
   const blocked = product.paused_at || product.status === "DRAFT"
     ? "商品当前不可交易，请返回市场刷新目录。" : ctx.purchaseBlocked;
   panel.insertAdjacentHTML("beforeend", `<section class="stack product-detail">
+    <figure class="product-hero"><img src="/mobile/assets/product.jpg" alt="商品示意图"></figure>
     <h2>${escape(product.name)}</h2>
-    <p>${escape(profile.name)}${profile.verified ? " · 授权已核验" : ""}</p>
     <p class="product-cost"><strong>${escape(money(product.unit_price, product.currency))}</strong> / ${escape(units[product.unit] ?? product.unit)}</p>
+    <p>${escape(profile.name)}${profile.verified ? " · 授权已核验" : ""}</p>
     <dl>${spec.map(([label, value]) => `<div><dt>${label}</dt><dd>${escape(value ?? "—")}</dd></div>`).join("")}</dl>
     ${!blocked ? `<details class="inquiry-details"><summary>发起询价</summary><form class="stack" data-rfq>
       <p data-procurement-subject>采购主体：${escape(ctx.organizationName)}</p>
@@ -223,7 +229,7 @@ async function renderProduct(ctx, id) {
         <label>开始时间（本地）<input type="datetime-local" name="starts_at" value="${localTime(48)}" required></label>
       ` : `<label>采购数量（${escape(units[product.unit] ?? product.unit)}）<input type="number" name="quantity" min="${step}" step="${step}" required></label>`}
       <aside class="figma-estimate"><div><strong>预计费用</strong><output data-quote-estimate>待填写</output></div>
-        <p>按目录单价估算，不含税费。成交金额以确认的报价为准。</p></aside>
+        <p>目录价未含税费，以确认的报价为准。</p></aside>
       <label>采购要求<textarea name="requirements" maxlength="3000" ${scheduled ? "" : "required"}></textarea></label>
       <button type="submit" class="primary">提交询价</button>
     </form></details>` : '<button type="button" class="primary" data-blocked-inquiry>发起询价</button>'}
@@ -232,6 +238,9 @@ async function renderProduct(ctx, id) {
     </details>
   </section>`);
 
+  const hero = panel.querySelector(".product-hero");
+  hero.prepend(svg);
+  showCover(hero.querySelector("img"), product);
   panel.querySelector("[data-blocked-inquiry]")?.addEventListener("click", () => ctx.showPurchaseIssue(blocked));
   const form = panel.querySelector("[data-rfq]");
   if (form) bindEstimate(form, product, scheduled);

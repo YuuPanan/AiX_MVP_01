@@ -5,8 +5,8 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_serializer, model_validator
-from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, Numeric, String, UniqueConstraint, case, exists, func, or_, select
-from sqlalchemy.orm import Mapped, Session, contains_eager, mapped_column, relationship
+from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, LargeBinary, Numeric, String, UniqueConstraint, case, exists, func, or_, select
+from sqlalchemy.orm import Mapped, Session, column_property, contains_eager, mapped_column, relationship
 
 from .audit import audit
 from .db import Base, DB, utcnow
@@ -67,6 +67,8 @@ class Product(Base):
     version: Mapped[int] = mapped_column(default=1)
     paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     publication_evidence_id: Mapped[str | None] = mapped_column(ForeignKey("supplier_evidence.id"))
+    cover_image: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
+    has_cover = column_property(cover_image.is_not(None))
     supplier: Mapped[Supplier] = relationship()
 
     @property
@@ -181,6 +183,7 @@ class ProductView(ProductInput):
 
     id: str
     supplier_name: str
+    has_cover: bool
     status: Literal["DRAFT", "PUBLISHED"]
     version: int
     paused_at: AwareDatetime | None

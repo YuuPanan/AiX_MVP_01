@@ -1,4 +1,4 @@
-import { navigationIcon } from "./mobile-trade.js";
+import { navigationIcon, price, productSpecs } from "./mobile-trade.js";
 
 const supplierHome = "prototype_screens/prototype_supplier_01_01_supplier_home.svg";
 const supplierProducts = "prototype_screens/prototype_supplier_06_06_my_products.svg";
@@ -181,8 +181,104 @@ function productForm(compute, e, allowImages) {
     <label>计费单位<select name="unit">${options(marketUnits.map((unit) => [unit, units[unit]]), e)}</select></label>
     <label>币种<select name="currency"><option>USD</option><option>CNY</option></select></label>
     <label>单价<input name="unit_price" type="number" min="0.00000001" step="0.00000001" required></label>
+    <p class="muted">保存草稿后，可在商品卡上传封面。</p>
     <button class="primary" type="submit">创建草稿</button>
   </form>`;
+}
+
+async function coverCanvas(file, label) {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement("canvas");
+    const scale = Math.min(1, 640 / Math.max(bitmap.width, bitmap.height));
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", label);
+    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  } finally {
+    bitmap.close();
+  }
+}
+
+function bindCover(ctx, card, path, product) {
+  const endpoint = `${path}/products/${encodeURIComponent(product.id)}/cover`;
+  const current = card.querySelector("[data-current-cover]");
+  let loadId = 0;
+  async function loadSaved() {
+    const id = ++loadId;
+    try {
+      const blob = await ctx.api(endpoint, { download: true });
+      const image = await coverCanvas(blob, "当前商品封面");
+      if (ctx.current() && id === loadId) current.replaceChildren(image);
+    } catch {
+      if (ctx.current() && id === loadId) current.textContent = "封面加载失败";
+    }
+  }
+  if (product.has_cover) void loadSaved();
+  const form = card.querySelector("[data-cover]");
+  if (!form) return;
+  const input = form.elements.file;
+  const pick = form.querySelector("[data-pick]");
+  const preview = form.querySelector("[data-preview]");
+  const cancel = form.querySelector("[data-cancel]");
+  const message = form.querySelector("[role=status]");
+  function reset() {
+    input.value = "";
+    preview.hidden = true;
+    preview.querySelector("canvas")?.remove();
+    form.querySelector("[role=alert]").hidden = true;
+    message.textContent = "";
+  }
+  pick.onclick = () => input.click();
+  cancel.onclick = () => { reset(); pick.focus(); };
+  input.onchange = async () => {
+    const file = input.files[0];
+    preview.hidden = true;
+    form.querySelector("[role=alert]").hidden = true;
+    if (!file) return reset();
+    if (!["image/jpeg", "image/png"].includes(file.type) || !file.size) {
+      message.textContent = "请选择 JPG 或 PNG 图片。";
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      message.textContent = "图片不能超过 5 MiB。";
+      return;
+    }
+    message.textContent = "正在预览…";
+    try {
+      const image = await coverCanvas(file, "待上传图片预览");
+      if (!ctx.current() || input.files[0] !== file) return;
+      preview.querySelector("canvas")?.remove();
+      preview.prepend(image);
+      preview.hidden = false;
+      message.textContent = "待上传 · " + file.name;
+      preview.scrollIntoView({ block: "nearest" });
+    } catch {
+      if (input.files[0] === file) message.textContent = "无法预览，请选择完整的 JPG 或 PNG 图片。";
+    }
+  };
+  ctx.bind(form, async () => {
+    if (preview.hidden) return;
+    pick.disabled = cancel.disabled = true;
+    message.textContent = "正在扫描并保存…";
+    try {
+      await ctx.upload(endpoint, input.files[0]);
+      if (!ctx.current()) return;
+      reset();
+      pick.textContent = "更换商品图片";
+      await loadSaved();
+      message.textContent = "商品图片已保存。";
+      pick.focus();
+    } catch (error) {
+      message.textContent = "";
+      if (error.status === 503) throw new Error("安全扫描不可用，图片未保存。请稍后重试。");
+      throw error;
+    } finally {
+      pick.disabled = cancel.disabled = false;
+    }
+  });
 }
 
 const reviewOptions = {
@@ -221,8 +317,9 @@ async function supplierDetails(ctx, id, operator) {
       <span class="muted">${e(markets[supplier.market])} · ${e(statuses[supplier.status])}</span>
       ${supplier.review_reason ? `<p>${e(supplier.review_reason)}</p>` : ""}
     </div>
-    <section class="record stack" aria-label="供应商凭证">
-      <h2>供应商凭证</h2>
+    <details class="record" aria-label="供应商凭证" ${operator || !canCreateProduct ? "open" : ""}>
+      <summary>供应商凭证（${evidence.length}）</summary>
+      <div class="stack">
       ${evidence.length ? evidence.map((item) => {
         const file = fileByRef.get(item.reference);
         return `<div class="stack">
@@ -245,12 +342,31 @@ async function supplierDetails(ctx, id, operator) {
         <label>${supplierAction ? `${supplierAction}原因` : "审核说明"}<textarea name="reason" maxlength="500" required></textarea></label>
         <button type="submit" class="primary">${supplierAction ? `${supplierAction}供应商` : "保存审核决定"}</button>
       </form>` : ""}
-    </section>
-    <section class="stack" aria-label="供应商品">
+      </div>
+    </details>
+    <section class="stack supplier-catalog" aria-label="供应商品">
       <h2>供应商品</h2>
+      ${canManageApplication ? '<p class="muted">每件 1 张封面 · JPG / PNG · 最多 5 MiB</p>' : ""}
+      <div class="stack supplier-cards">
       ${products.length ? products.map((item) => `
-        <article class="record stack"><strong>${e(item.name)}</strong>
-          <span class="muted">${e(item.unit_price)} ${e(item.currency)} / ${e(units[item.unit] ?? item.unit)} · ${e(statuses[item.status])}</span>
+        <article class="record stack" id="sku-${e(item.id)}">
+          <div class="supplier-product">
+            ${!operator ? `<div data-current-cover>${item.has_cover ? "读取中…" : "暂无封面"}</div>` : ""}
+            <div><h3>${e(item.name)}</h3>
+              <p class="product-cost"><strong>${e(price(item.unit_price))} ${e(item.currency)}</strong> / ${e(units[item.unit] ?? item.unit)}</p>
+            </div>
+          </div>
+          <p>${e([...productSpecs(item), item.service_region].join(" · "))}</p>
+          <strong class="trade-side">${e(statuses[item.status])}${item.paused_at ? " · 已暂停" : ""}</strong>
+          ${canManageApplication ? `<form data-cover>
+            <input type="file" name="file" accept="image/jpeg,image/png" aria-label="商品图片" hidden>
+            <button type="button" class="secondary" data-pick>${item.has_cover ? "更换商品图片" : "上传商品图片"}</button>
+            <p role="status" class="muted"></p>
+            <div class="stack" data-preview hidden>
+              <div class="actions"><button type="button" class="secondary" data-cancel>取消</button>
+                <button type="submit" class="primary">确认上传</button></div>
+            </div>
+          </form>` : ""}
           ${compute ? `
             <details data-resources="${e(item.id)}"><summary>算力资源</summary><div class="stack" data-resources-body></div></details>
           ` : ""}
@@ -270,15 +386,18 @@ async function supplierDetails(ctx, id, operator) {
             </form>
           ` : ""}
         </article>`).join("") : '<p class="muted">暂无商品。</p>'}
+      </div>
     </section>
     ${canCreateProduct ? productForm(compute, e, !ctx.mobile) : !operator
       ? '<button type="button" class="secondary" data-supplier-listing>上架商品</button>' : ""}
   </div>`);
 
+  if (!operator) panel.querySelectorAll(".supplier-cards > article").forEach((card, i) => bindCover(ctx, card, path, products[i]));
   const save = (form, action, text) => {
     if (form) ctx.bind(form, async (fields) => {
+      let result;
       try {
-        await action(fields);
+        result = await action(fields);
       } catch (error) {
         if (!form.matches("[data-product]") || ![403, 404, 409, 503].includes(error.status)) throw error;
         ctx.showNotice("暂无法上架商品", error.message, "刷新供应档案", () => ctx.refresh());
@@ -286,6 +405,7 @@ async function supplierDetails(ctx, id, operator) {
       }
       ctx.notify(text);
       await ctx.refresh();
+      if (form.matches("[data-product]")) document.getElementById("sku-" + result.id)?.scrollIntoView({ block: "center" });
     });
   };
   const evidenceForm = panel.querySelector("[data-evidence]");
@@ -297,7 +417,9 @@ async function supplierDetails(ctx, id, operator) {
       ctx.showNotice("暂无法上架商品", `当前供应档案：${statuses[supplier.status]}。供应商及商品对应资质审核通过后方可上架。`,
         supplier.status === "SUBMITTED" ? "刷新审核进度" : "查看供应资质", () => {
           if (supplier.status === "SUBMITTED") return ctx.refresh();
-          panel.querySelector('[aria-label="供应商凭证"]').scrollIntoView({ block: "start" });
+          const credentials = panel.querySelector('[aria-label="供应商凭证"]');
+          credentials.open = true;
+          credentials.scrollIntoView({ block: "start" });
           evidenceForm?.elements.kind.focus();
         });
     }
@@ -334,7 +456,7 @@ async function supplierDetails(ctx, id, operator) {
       gpu_model: fields.gpu_model.trim(), gpu_count: Number(fields.gpu_count),
       vram_gb: Number(fields.vram_gb), physical_region: fields.physical_region.trim(),
     } : { model: fields.model.trim(), model_version: fields.model_version.trim(), api_type: fields.api_type ?? "TEXT" },
-  }), "已创建商品草稿。");
+  }), "已创建草稿，可上传商品图片。");
   for (const form of panel.querySelectorAll("[data-publish]")) {
     save(form, (fields) => post(ctx, `/products/${encodeURIComponent(form.dataset.publish)}/publish`, {
       evidence_id: fields.evidence_id,

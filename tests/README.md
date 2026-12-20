@@ -1,3 +1,9 @@
+# 商品封面回归
+
+使用下节的隔离配置，升级到 `0016` 并应用 `ops/grant-runtime.sql`。ClamAV 使用本机 AIX 合成测试签名。运行 `python -B -m tests.aix_product_covers`，检查归属与访问、扫描前后身份、图片边界、替换失败保留、发布和暂停。用单独的源库、空库和空恢复库运行 `tests.aix_candidate_recovery`，对照 `products` 整表指纹及非空图片摘要。不要执行含降级的旧版恢复演练。
+
+浏览器回归使用 `tests/aix_mobile_figma_smoke.py`、`tests/aix_market_filters.py`、`tests/aix_order_guidance.py` 和 `tests.aix08_browser` 的两种入口。每次调整界面都在 320、390、平板和桌面宽度检查市场、详情、供应商品、询价及订单，另测横屏、长文本和放大字体。上传时分别确认预览、取消、刷新后重新登录、替换和图片读取失败回退。浏览器模拟与手机真机分开记录。
+
 # AIX-02 权限与授权回归
 
 用 [AIX-01 回归说明](aix01/README.md) 准备隔离的 PostgreSQL 和 ClamAV。`pilot-prepare` 将独立测试库升级至当前 Alembic 版本。脚本在写入前核对回环地址、测试库 `aix`、角色 `aix_regression` 和本机测试实例标记 `aix_local_regression`。每轮新建合成业务记录并保留在测试库中。
