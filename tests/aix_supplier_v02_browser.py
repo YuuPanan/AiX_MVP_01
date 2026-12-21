@@ -172,13 +172,17 @@ def check_monitor(page, entry, output, data, pending):
             expect(card).to_contain_text("60%")
         else:
             assert "%" not in card.inner_text()
-        expect(card.locator(".figma-order-steps li")).to_have_count(5)
-        expect(card.locator('[aria-current="step"]')).to_have_count(1)
+        markers = {"pending": ["1", "2", "3", "4", "5"], "opened": ["✓", "✓", "3", "4", "5"],
+                   "completed": ["✓"] * 5}[name]
+        steps = ".figma-order-steps li"
+        get_markers = "steps => steps.map(s => s.dataset.marker)"
+        assert card.locator(steps).evaluate_all(get_markers) == markers
+        expect(card.locator('.figma-order-steps [aria-current="step"]')).to_have_count(1)
         capture(page, output, "AC06-card-" + name, card)
         card.locator(".inspect-order").click()
         current = page.locator(f'[data-monitor-id="{oid}"]')
         expect(current).to_contain_text(oid)
-        expect(current.locator(".figma-order-steps li")).to_have_count(5)
+        assert current.locator(steps).evaluate_all(get_markers) == markers
         expect(page.locator(f'a[href="#messages/{order["rfq_id"]}"]')).to_be_attached()
         if name == "pending":
             expect(current).to_contain_text("尚未开始")

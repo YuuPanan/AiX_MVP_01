@@ -152,8 +152,12 @@ const personalSides = { buyer: msg("workspace.personal_buyer"), supplier: msg("w
 
 function orderSteps(order) {
   const phase = { CONTRACT_PENDING: 0, PAYMENT_PENDING: 1, PAID: 2, FULFILLING: 2, DELIVERED: 3, ACCEPTED: 4, COMPLETED: 4 }[order.state];
-  return phase != null ? `<ol class="figma-order-steps" aria-label="${msg("order.stage")}">${[msg("attachment.contract"), msg("order.verify"), msg("order.deliver"), msg("order.accept"), msg("order.close")].map((item, index) =>
-      `<li${index === phase ? ' aria-current="step"' : ""}${index < phase || (index === 4 && order.state === "COMPLETED") ? ' data-done="true"' : ""}>${item}</li>`).join("")}</ol>` : "";
+  if (phase == null) return "";
+  const stages = [msg("attachment.contract"), msg("order.verify"), msg("order.deliver"), msg("order.accept"), msg("order.close")];
+  return `<ol class="figma-order-steps" aria-label="${msg("order.stage")}">${stages.map((item, index) => {
+    const done = index < phase || order.state === "COMPLETED";
+    return `<li data-marker="${done ? "✓" : index + 1}"${index === phase ? ' aria-current="step"' : ""}${done ? ' data-done="true"' : ""}>${item}</li>`;
+  }).join("")}</ol>`;
 }
 
 // Refresh only this visible supplier view. Never reload the page or touch another form.

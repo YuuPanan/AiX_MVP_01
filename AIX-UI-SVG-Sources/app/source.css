@@ -257,11 +257,11 @@ body[data-page="auth"] :is(#content, #notice) { width: 100%; }
   border-radius: 10px; border: 1px solid var(--line); background: #f7f8f7;
 }
 .figma-order-steps li::before {
-  content: counter(list-item); display: grid; place-items: center; border-radius: 50%;
+  content: attr(data-marker); display: grid; place-items: center; border-radius: 50%;
   width: 22px; height: 22px; font-size: .8rem; font-weight: 700; color: #565d59; background: #e6e9e6;
 }
 .figma-order-steps li[data-done] { color: #186041; background: #edf8f0; border-color: #cfe9d8; }
-.figma-order-steps li[data-done]::before { content: "✓"; color: #fff; background: #23764d; }
+.figma-order-steps li[data-done]::before { color: #fff; background: #23764d; }
 .figma-order-steps li[aria-current] { font-weight: 700; border-color: currentColor; }
 .figma-order-steps li[aria-current]:not([data-done]) { color: #963603; border-color: var(--accent); background: #fff0e8; }
 .figma-order-steps li[aria-current]:not([data-done])::before { color: #fff; background: #b44005; }
