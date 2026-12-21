@@ -184,6 +184,14 @@ def check_monitor(page, entry, output, data, pending):
             expect(current).to_contain_text("尚未开始")
         if name == "completed":
             expect(current).to_contain_text("15 / 25 Token")
+            expect(page.locator(".monitor-detail .event-timeline")).to_contain_text("采购方已确认合同")
+            expect(page.locator(".monitor-detail .event-timeline")).to_contain_text("供应方已确认合同")
+            page.locator(".monitor-usage summary").click()
+            usage = page.locator(".monitor-usage .usage-entry").first
+            expect(usage.locator(".usage-totals")).to_contain_text("15 Token")
+            expect(usage.locator(".field-list")).to_contain_text("输入 Token")
+            expect(usage.locator(".usage-ids dd").first).to_be_visible()
+            capture(page, output, "AC06-model-usage", usage)
         else:
             expect(page.locator("body")).to_contain_text("未接入")
             assert "%" not in current.inner_text()
@@ -204,6 +212,13 @@ def check_monitor(page, entry, output, data, pending):
         print(f"PASS {output.name} AC-06 {name} list -> {oid} -> {order['state']}")
     card.locator(f'a[href="#orders/{oid}"]').click()
     expect(page.locator(".order-summary")).to_contain_text(oid[:8].upper())
+    page.locator('[data-step="history"]').click()
+    progress = page.locator(".event-timeline")
+    expect(progress.locator(".event-heading small")).to_have_count(1)
+    expect(progress).to_contain_text("采购方已确认合同")
+    expect(progress).to_contain_text("供应方已确认合同")
+    assert progress.locator("li").count() == progress.locator("time").count() > 2
+    capture(page, output, "AC06-progress", progress)
     page.goto(entry + "#orders")
     state.select_option("")
     expect(page.locator(f'[data-order-id="{pending["id"]}"]')).to_be_visible()
@@ -387,68 +402,88 @@ def check_analytics(client, data, page, entry, output):
     print(f"PASS {output.name} AC-01/02/08 {len(cards)} orders, {paid}, 15 Token, filter roundtrip, failure/retry")
 
 
-def check_inbox(client, data, page, entry, output):
+def check_inbox(client, data, page, buyer, entry, output):
     threads = (data.opened["rfq_id"], data.completed["rfq_id"])
-    titles = ("请核对交付起始时间 · QA-A", "本次 Token 清单已收到 · QA-B")
-    if output.name == "desktop":
-        # Put real, empty RFQs in the same synthetic tenant to exercise the next-page cursor.
-        for i in range(9):
-            request(client, "POST", "/rfqs", data.buyer, status=201, json={
-                "organization_id": data.customer, "product_id": data.product, "requirements": f"Inbox sample {i}",
-                "compute_schedule": {"gpu_count": 1, "duration_hours": 2,
-                                     "starts_at": (datetime.now(UTC) + timedelta(hours=i+3)).isoformat()},
-            })
-    else:
-        titles = ("请确认 A100 排期 · QA-A", "请复核 15 Token 的用量 · QA-B")
+    titles = ("请核对交付起始时间 · QA-A", "本次 Token 清单已收到 · QA-B") if output.name == "desktop" else (
+        "请确认 A100 排期 · QA-A", "请复核 15 Token 的用量 · QA-B")
     for rfq, text in zip(threads, titles):
         for item in (("Earlier · " + text[-4:], text) if output.name == "desktop" else (text,)):
             request(client, "POST", f"/rfqs/{rfq}/messages", data.buyer, status=201, json={"body": item})
     page.goto(entry + "#messages")
     rows = page.locator("[data-thread-key]")
-    expect(rows.first).to_contain_text(titles[1])
-    expect(rows.nth(1)).to_contain_text(titles[0])
-    expect(rows.first.locator(".inbox-mark")).to_have_text("合")
+    person = page.locator(".inbox-row:not(.inbox-system)")
+    expect(rows).to_have_count(2)
+    expect(person).to_contain_text(titles[1])
+    expect(person.locator(".inbox-mark")).to_have_text("合")
+    badge = person.locator(".inbox-unread")
+    expect(badge).to_have_text("4" if output.name == "desktop" else "2")
+    assert badge.evaluate("""node => {
+        const b = node.getBoundingClientRect(), r = node.parentElement.getBoundingClientRect();
+        return b.left > r.left + r.width / 2 && Math.abs((r.top + r.bottom - b.top - b.bottom) / 2) < 2;
+    }""")
+    system = page.locator(".inbox-system")
+    system_badge = system.locator(".inbox-unread")
+    before = system_badge.all_text_contents()
+    if output.name == "desktop":
+        assert before and int(before[0]) > 0
     capture(page, output, "AC05-all")
-    more = page.locator(".supplier-inbox [data-more]")
-    expect(more).to_be_visible()
-    while more.is_visible():
-        more.click()
-        expect(page.locator("[data-inbox-status]")).to_be_empty()
     keys = rows.evaluate_all("nodes => nodes.map(n => n.dataset.threadKey)")
-    api = data.api + "/supplier-inbox"
-    expected = request(client, "GET", api, data.seller, params={"limit": 100}).json()["items"]
-    assert keys == [item["key"] for item in expected] and len(set(keys)) == len(keys) > 25
+    expected = request(client, "GET", data.api + "/supplier-inbox", data.seller, params={"limit": 100}).json()["items"]
+    assert keys == [item["key"] for item in expected] and len(set(keys)) == 2
     page.locator("[data-inbox-filter=BUYERS]").click()
+    expect(system).to_have_count(0)
+    expect(person).to_have_attribute("href", f"#messages/{threads[1]}")
+    person.click()
+    expect(page.locator(".chat-person .inbox-mark")).to_have_text("合")
+    transcript = page.locator("[data-transcript]")
+    select = page.locator("select[data-reply-context]")
+    expect(select).to_have_value(threads[1])
+    replies = []
     for index, rfq in enumerate(threads):
-        row = page.locator(f'.inbox-row[href="#messages/{rfq}"]')
-        expect(row).to_contain_text(titles[index])
-        assert not page.locator(".inbox-system").count()
-        row.click()
-        expect(page.locator(f'a[href="#rfqs/{rfq}"]')).to_be_visible()
-        expect(page.locator(".chat-person .inbox-mark")).to_have_text("合")
         order = (data.opened, data.completed)[index]
+        select.select_option(rfq)
+        expect(page.locator(f'.chat-context a[href="#rfqs/{rfq}"]')).to_be_visible()
         expect(page.locator(f'.chat-context a[href="#orders/{order["id"]}"]')).to_be_visible()
-        transcript = page.locator("[data-transcript]")
         expect(transcript).to_contain_text(titles[index])
         expect(transcript).to_contain_text("Earlier · " + titles[index][-4:])
-        expect(transcript).not_to_contain_text(titles[1-index])
+        reply = f"Reply {output.name} · {index}"
+        replies.append(reply)
+        page.locator("[data-message] textarea").fill(reply)
+        with page.expect_response(lambda r: r.request.method == "POST" and f"/rfqs/{rfq}/messages" in r.url) as sent:
+            page.locator("[data-message] button").click()
+        assert sent.value.status == 201
+        expect(transcript).to_contain_text(reply)
         capture(page, output, f"AC05-thread-{index+1}", transcript)
-        page.locator('a[aria-label="返回沟通"]').click()
-        expect(page.locator("[data-inbox-filter=BUYERS]")).to_have_attribute("aria-pressed", "true")
+    for index, rfq in enumerate(threads):
+        history = request(client, "GET", f"/rfqs/{rfq}/messages", data.buyer).json()["messages"]
+        bodies = [row["body"] for row in history]
+        assert replies[index] in bodies and replies[1-index] not in bodies
+    page.locator('a[aria-label="返回沟通"]').click()
+    expect(page.locator("[data-inbox-filter=BUYERS]")).to_have_attribute("aria-pressed", "true")
+    expect(person).to_contain_text(replies[-1])
+    expect(badge).to_have_count(0)
     page.locator("[data-inbox-filter=ORDERS]").click()
-    expect(rows.first).to_contain_text(titles[1])
-    assert not page.locator(".inbox-system").count()
+    expect(person).to_contain_text(replies[-1])
+    expect(system).to_have_count(0)
     capture(page, output, "AC05-orders")
     page.locator("[data-inbox-filter=SYSTEM]").click()
-    expect(page.locator(".inbox-system").first).to_be_visible()
-    assert page.locator('a.inbox-row:not(.inbox-system)').count() == 0
+    expect(system).to_be_visible()
+    expect(person).to_have_count(0)
+    assert system_badge.all_text_contents() == before
     capture(page, output, "AC05-system")
-    event = rows.first.get_attribute("href").split("/")[-1]
-    rows.first.click()
+    system.click()
+    trace = page.locator(".notice-trace-link").first
+    expect(trace).to_be_visible()
+    event = trace.get_attribute("href").split("/")[-1]
+    trace.click()
     expect(page.locator("[data-notice-trace]")).to_contain_text("#" + event)
     capture(page, output, "AC05-notice", page.locator("[data-notice-trace]"))
     page.locator('a[aria-label="返回沟通"]').click()
+    expect(trace).to_be_visible()
+    page.locator('a[aria-label="返回沟通"]').click()
     expect(page.locator("[data-inbox-filter=SYSTEM]")).to_have_attribute("aria-pressed", "true")
+    expect(system).to_be_visible()
+    expect(system_badge).to_have_count(0)
     page.route("**/supplier-inbox*", lambda route: route.fulfill(status=503, json={"detail": "Unavailable"}), times=1)
     page.locator("[data-inbox-filter=ALL]").click()
     retry = page.locator("[data-inbox-status] [data-retry]")
@@ -456,10 +491,21 @@ def check_inbox(client, data, page, entry, output):
     switch(page, "en")
     expect(retry).to_have_text("Retry")
     retry.click()
-    expect(rows.first).to_contain_text(titles[1])
+    expect(person).to_contain_text(replies[-1])
     capture(page, output, "AC05-list-en")
     switch(page, "zh-CN")
-    print(f"PASS {output.name} AC-05 {len(keys)} unique rows, threads {threads}, SYSTEM {event}, retry")
+    buyer.goto(entry + "#messages")
+    supplier = buyer.locator(".inbox-row:not(.inbox-system)")
+    expect(supplier).to_have_count(1)
+    expect(supplier.locator(".inbox-unread")).to_have_text("2")
+    capture(buyer, output, "AC05-buyer")
+    supplier.click()
+    for reply in replies:
+        expect(buyer.locator("[data-transcript]")).to_contain_text(reply)
+    buyer.locator('a[aria-label="返回沟通"]').click()
+    expect(supplier).to_contain_text(replies[-1])
+    expect(supplier.locator(".inbox-unread")).to_have_count(0)
+    print(f"PASS {output.name} AC-05 both parties, threads {threads}, scoped replies, independent unread, SYSTEM {event}, retry")
     return {"rfqs": threads, "messages": titles, "event": event, "unique_rows": len(keys)}
 
 
@@ -569,7 +615,7 @@ def run(client, browser, output):
             # Inspect the seeded lease at the beginning of its scheduled window.
             with patch("aix.supplier_monitor.utcnow", return_value=data.start):
                 check_analytics(client, data, page, entry, directory)
-            inbox = check_inbox(client, data, page, entry, directory)
+            inbox = check_inbox(client, data, page, buyer, entry, directory)
             check_live_progress(client, data, page, entry, directory, pending)
             check_profile(client, data, page, entry, directory)
             check_empty_owner(page, entry, data, directory)

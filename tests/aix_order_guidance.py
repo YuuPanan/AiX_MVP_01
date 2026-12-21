@@ -17,7 +17,7 @@ def check(browser):
     page.route("**/*", lambda route: route.abort())
     page.route("http://127.0.0.1/", lambda route: route.fulfill(
         content_type="text/html", body='<main class="board-body"></main>'))
-    for module in ("orders.js", "i18n.js", "zh-CN.json", "en.json"):
+    for module in ("orders.js", "supplier-ui.js", "i18n.js", "zh-CN.json", "en.json"):
         page.route(f"http://127.0.0.1/{module}", lambda route: route.fulfill(
             content_type="application/json" if route.request.url.endswith(".json") else "text/javascript",
             path=app / route.request.url.rsplit("/", 1)[-1]))
@@ -30,12 +30,18 @@ def check(browser):
                                 actorRole, organizationId, list, attachments = []}) => {
             const ctx = {
                 role, actorRole, mobile, organizationId: organizationId ?? (role === "supplier" ? "vendor" : "client"),
+                supplierView: {}, viewSignal: new AbortController().signal, current: () => true,
                 modelAttempts: new Map(), escape: String, scoped: path => path, bind() {},
                 mount: file => ({
                     panel, svg: new DOMParser().parseFromString(art[file], "image/svg+xml").documentElement
                 }),
                 api: path => {
-                    if (path === "/orders") return list.map(item => ({...item, snapshot:{name:item.id}}));
+                    if (path === "/orders") return list.map(item => ({...item, created_at: new Date(), snapshot:{name:item.id}}));
+                    if (path === "/organizations/client/supplier-orders") {
+                        return list.filter(item => item.supplier_organization_id === "client").map(item => ({
+                            ...item, created_at: new Date(), product_name: item.id, buyer_name: "Buyer", state: "CONTRACT_PENDING",
+                        }));
+                    }
                     if (path === "/orders/local") return {
                         id: "local", rfq_id: "rfq", buyer_organization_id: "client", supplier_organization_id: "vendor",
                         state, snapshot: {name: "测试商品"}, market: "COMPUTE", amount: "4.00", currency: "USD",
@@ -136,7 +142,8 @@ def check(browser):
     for role, expected in (("buyer", "buy"), ("supplier", "sell")):
         for actor in ("OWNER", role.upper()):
             page.evaluate("fixture => render(fixture)", dict(role=role, actorRole=actor, organizationId="client", list=rows))
-            assert page.locator("article h2").all_inner_texts() == [expected]
+            assert page.locator("article[data-order-id]").count() == 1
+            assert page.locator("article[data-order-id]").get_attribute("data-order-id") == expected
     page.close()
 
 

@@ -172,8 +172,12 @@ async def fixture(part:str, request:Request):
     if part==f"rfqs/{rfq_id}/quotes": return []
     if part==f"rfqs/{inquiries[0]['id']}" and request.query_params.get("organization_id")==qa_id:
         return inquiries[0]
+    peer = dict(rfq_id=inquiries[0]["id"],order_id=None,product_name=product["name"],state=rfq["state"])
+    if part==f"organizations/{qa_id}/buyer-inbox":
+        return {"items":[dict(peer,key="qa-vendor-org",peer_name="QA Compute",updated_at=rfq["created_at"],
+                              body=None,unread_count=0)],"next_cursor":None}
     if part==f"rfqs/{inquiries[0]['id']}/messages":
-        return {"messages":[],"next_before_id":None,"can_send":True}
+        return {"messages":[],"next_before_id":None,"can_send":True,"peer_name":"QA Compute","contexts":[peer]}
     return JSONResponse({"detail":"No fixture for "+part},404)
 
 sock=socket.socket()
@@ -604,7 +608,7 @@ try:
                 expect(tab.get_by_text(rfq_id)).to_be_visible()
 
                 tab.locator('.workspace a[href="#messages"]').click()
-                conversation = tab.get_by_role("link",name="查看对话",exact=True).first
+                conversation = tab.locator(".inbox-row:not(.inbox-system)").first
                 expect(conversation).to_be_visible()
                 expect(tab.locator('svg [id="Header"] path[d="M342 89 H356 M342 96 H352 M342 103 H348"]')).to_have_count(0)
                 expect(tab.locator('svg [id="Header"] rect[x="332"][y="78"]')).to_have_count(0)

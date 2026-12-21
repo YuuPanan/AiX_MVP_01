@@ -241,7 +241,7 @@ def finance(owner, entry, save):
     with owner.expect_download() as download:
         owner.locator("[data-procurement-export]").click()
     assert b"order_id" in download.value.path().read_bytes()
-    for tab, key in (("messages", "rfq.no_messages"), ("orders", "order.empty_company")):
+    for tab, key in (("messages", "message.empty"), ("orders", "order.empty_company")):
         owner.goto(entry + "#" + tab)
         expect(owner.get_by_text(EN[key], exact=True)).to_be_visible()
         save(owner, tab + "-empty")

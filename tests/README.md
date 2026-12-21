@@ -1,10 +1,14 @@
 # 采购与供应身份隔离回归
 
-使用下文 AIX-02 的本机临时库和本机测试扫描器，迁移到 `0018` 并使用受限运行角色。执行 `python -B -m tests.aix_workspaces` 和 `python -B -m tests.aix_supplier_dashboard`，验证身份隔离、资源池归属、出租统计和预留边界。再按 AIX-08 的隔离配置执行 `python -B -m tests.aix_workspace_browser --settings <本机测试配置> --browser <Chrome路径> --output-dir <新的证据目录>`。该脚本在桌面和移动端分别验证三种注册路径、供应档案、开通第二身份、邀请、撤权、供应导航、设备租约与履约详情，生成合成数据、截图和 `evidence.json`。详见[权限表及验收结果](../docs/AIX-采购与供应身份隔离验收.md)。
+使用下文 AIX-02 的本机临时库和本机测试扫描器，迁移到 `0019` 并使用受限运行角色。执行 `python -B -m tests.aix_workspaces` 和 `python -B -m tests.aix_supplier_dashboard`，验证身份隔离、资源池归属、出租统计和预留边界。再按 AIX-08 的隔离配置执行 `python -B -m tests.aix_workspace_browser --settings <本机测试配置> --browser <Chrome路径> --output-dir <新的证据目录>`。该脚本在桌面和移动端分别验证三种注册路径、供应档案、开通第二身份、邀请、撤权、供应导航、设备租约与履约详情，生成合成数据、截图和 `evidence.json`。详见[权限表及验收结果](../docs/AIX-采购与供应身份隔离验收.md)。
+
+## 会话、未读数和订单可读性
+
+沿用上述隔离配置运行 `python -B -m tests.aix_supplier_v02`，检查同一对象的跨询价历史、分账号已读、自己的消息、系统通知、跨企业访问、重复确认及延迟到达的消息。再运行 `python -B -m tests.aix_supplier_v02_browser --settings <本机测试配置> --browser <Chrome路径> --output-dir <新的证据目录>`，核对买卖双方的未读数字、按原询价回复、模型用量分栏、订单步骤、报价与中英文切换。只对临时测试库运行。
 
 # 商品封面回归
 
-使用下节的隔离配置，升级到 `0018` 并应用 `ops/grant-runtime.sql`。ClamAV 使用本机 AIX 合成测试签名。运行 `python -B -m tests.aix_product_covers`，检查归属与访问、扫描前后身份、图片边界、替换失败保留、发布和暂停。用单独的源库、空库和空恢复库运行 `tests.aix_candidate_recovery`，对照 `products` 整表指纹及非空图片摘要。不要执行含降级的旧版恢复演练。
+使用下节的隔离配置，升级到 `0019` 并应用 `ops/grant-runtime.sql`。ClamAV 使用本机 AIX 合成测试签名。运行 `python -B -m tests.aix_product_covers`，检查归属与访问、扫描前后身份、图片边界、替换失败保留、发布和暂停。用单独的源库、空库和空恢复库运行 `tests.aix_candidate_recovery`，对照 `products` 整表指纹及非空图片摘要。不要执行含降级的旧版恢复演练。
 
 浏览器回归使用 `tests/aix_mobile_figma_smoke.py`、`tests/aix_market_filters.py`、`tests/aix_order_guidance.py` 和 `tests.aix08_browser` 的两种入口。每次调整界面都在 320、390、平板和桌面宽度检查市场、详情、供应商品、询价及订单，另测横屏、长文本和放大字体。上传时分别确认预览、取消、刷新后重新校验身份、替换和图片读取失败回退。浏览器模拟与手机真机分开记录。
 

@@ -56,26 +56,48 @@ function displayTime(date) {
 }
 
 function eventTitle({ action, event_kind, category }) {
+  if (action === "contract.confirmed" && event_kind === "BUYER") return msg("event.buyer_confirmed");
+  if (action === "contract.confirmed" && event_kind === "SUPPLIER") return msg("event.supplier_confirmed");
   return action === "COMPUTE_SLA_EVENT" ? slaLabels[event_kind] ?? msg("notification.service")
     : actionLabels[action] ?? categories[category] ?? categories.SYSTEM;
 }
 
 export function buyerAvatar(name, escape) {
-  const letters = name ? name.trim().split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join("").toUpperCase()
+  const words = name?.trim().split(/\s+/).filter(word => /^[\p{L}\p{N}]/u.test(word));
+  const letters = name ? (words.length ? words : [name]).slice(0, 2).map(word => Array.from(word)[0]).join("").toUpperCase()
     : msg("inbox.personal");
   const tone = name ? name.codePointAt(0) % 4 : 0;
   return `<span class="inbox-mark" data-tone="${tone}" aria-hidden="true">${escape(letters)}</span>`;
 }
 
+export function watchMessages(ctx, refresh) {
+  const check = () => { if (!document.hidden && ctx.current()) void refresh(); };
+  const timer = setInterval(check, 10000);
+  document.addEventListener("visibilitychange", check, { signal: ctx.viewSignal });
+  ctx.viewSignal.addEventListener("abort", () => clearInterval(timer), { once: true });
+}
+
+export async function markRead(ctx, kind, entries) {
+  const ids = entries.filter(entry => entry.unread).map(entry => entry.id);
+  if (!ids.length || !ctx.current() || document.hidden) return;
+  try {
+    await ctx.api(`/organizations/${encodeURIComponent(ctx.organizationId)}/inbox/read`,
+      { method: "POST", body: { kind, ids } });
+  } catch (error) {
+    if (ctx.current()) ctx.notify(errorText(error));
+  }
+}
+
 function inboxRow(item, escape) {
   const system = item.event_id != null;
-  const title = system ? categories.SYSTEM : item.buyer_name || msg("workspace.personal_buyer");
+  const title = system ? categories.SYSTEM : item.peer_name || msg("workspace.personal_buyer");
   const avatar = system ? `<span class="inbox-mark" aria-hidden="true">${supplierIcon("notifications")}</span>` :
-    buyerAvatar(item.buyer_name, escape);
+    buyerAvatar(item.peer_name, escape);
   const body = system ? eventTitle(item) : item.body || msg("message.empty");
-  const link = system ? `#notifications/${encodeURIComponent(item.event_id)}` : `#messages/${encodeURIComponent(item.rfq_id)}`;
+  const link = system ? "#messages/system" : `#messages/${encodeURIComponent(item.rfq_id)}`;
   const reference = item.order_id ? msg("order.reference", { id: item.order_id.slice(0, 8).toUpperCase() })
     : msg("rfq.reference", { id: item.rfq_id.slice(0, 8).toUpperCase() });
+  const count = item.unread_count;
   return `<a class="inbox-row${system ? " inbox-system" : ""}" href="${link}" data-thread-key="${escape(item.key)}">
     ${avatar}
     <span class="inbox-content">
@@ -83,22 +105,24 @@ function inboxRow(item, escape) {
         <time datetime="${escape(item.updated_at)}" title="${dateText(item.updated_at)}">${displayTime(new Date(item.updated_at))}</time></span>
       <span class="inbox-body">${escape(body)}</span>
       <small>${reference} · ${escape(item.product_name)}</small>
-    </span></a>`;
+    </span>${count ? `<span class="inbox-unread" aria-label="${msg("inbox.unread", { count })}">${count}</span>` : ""}
+  </a>`;
 }
 
-export async function renderSupplierInbox(ctx, panel, header) {
-  const filters = { ALL: categories.ALL, BUYERS: msg("inbox.buyers"), ORDERS: categories.ORDERS, SYSTEM: categories.SYSTEM };
+export async function renderInbox(ctx, panel, header, system = false) {
+  const peer = ctx.role === "buyer" ? { SUPPLIERS: msg("inbox.suppliers") } : { BUYERS: msg("inbox.buyers") };
+  const filters = { ALL: categories.ALL, ...peer, ORDERS: categories.ORDERS, SYSTEM: categories.SYSTEM };
   const state = ctx.supplierView;
   state.inbox ??= "ALL";
   state.inboxEvent = null;
   markup(panel, `<section class="panel supplier-inbox">
-    <div class="inbox-controls">
-      <div class="notice-filters" role="group" aria-label="${msg("inbox.filters")}">
-        ${Object.entries(filters).map(([key, label]) => `<button type="button" class="notice-filter" data-inbox-filter="${key}">${label}</button>`).join("")}
+    ${system ? '<ul class="notice-feed" data-inbox-list></ul>' : `
+      <div class="inbox-controls">
+        <div class="notice-filters" role="group" aria-label="${msg("inbox.filters")}">
+          ${Object.entries(filters).map(([key, label]) => `<button type="button" class="notice-filter" data-inbox-filter="${key}">${label}</button>`).join("")}
+        </div>
       </div>
-
-    </div>
-    <div data-inquiries><div data-inbox-list></div></div>
+      <div data-inquiries><div data-inbox-list></div></div>`}
     <div data-inbox-status role="status"></div>
     <button class="secondary" type="button" data-more hidden>${msg("inbox.more")}</button>
   </section>`);
@@ -107,44 +131,65 @@ export async function renderSupplierInbox(ctx, panel, header) {
   const status = panel.querySelector("[data-inbox-status]");
   const more = panel.querySelector("[data-more]");
   const tabs = panel.querySelectorAll("[data-inbox-filter]");
-  const path = `/organizations/${encodeURIComponent(ctx.organizationId)}/supplier-inbox`;
+  const path = `/organizations/${encodeURIComponent(ctx.organizationId)}/${system ? "inbox/system" : ctx.role + "-inbox"}`;
   let sequence = 0;
-  let cursor;
+  let cursor, busy, paged, last;
 
-  async function load(append = false) {
+  async function load(append = false, quiet = false) {
+    if (quiet && (busy || paged || status.querySelector("[data-retry]"))) return;
     const request = ++sequence;
-    if (!append) {
-      cursor = null;
+    busy = true;
+    if (!append && !quiet) {
+      cursor = last = null;
+      paged = false;
       list.replaceChildren();
     }
     for (const tab of tabs) tab.setAttribute("aria-pressed", String(tab.dataset.inboxFilter === state.inbox));
-    more.hidden = true;
-    setText(status, msg("common.loading"));
+    if (!quiet) {
+      more.hidden = true;
+      setText(status, msg("common.loading"));
+    }
     try {
-      const params = new URLSearchParams({ category: state.inbox, ...cursor });
+      const params = new URLSearchParams({ ...(!system && { category: state.inbox }), ...(append && cursor) });
       const page = await ctx.api(`${path}?${params}`);
       if (!ctx.current() || request !== sequence) return;
-      markup(list, page.items.map(item => inboxRow(item, ctx.escape)).join(""), "beforeend");
-      cursor = page.next;
+      const snapshot = JSON.stringify(page.items);
+      if (quiet && snapshot === last) {
+        if (system) await markRead(ctx, "system", page.items);
+        return;
+      }
+      paged = append;
+      last = snapshot;
+      const rows = page.items.map(item => system ? eventRow({
+        ...item, category: "SYSTEM", target_type: "order", target_id: item.order_id,
+      }, ctx.escape, ctx.role === "supplier") : inboxRow(item, ctx.escape));
+      markup(list, rows.join(""), append ? "beforeend" : "replace");
+      cursor = system ? (page.next_before_id && { before_id: page.next_before_id }) : page.next;
       more.hidden = !cursor;
       setText(status, list.childElementCount ? "" : msg("message.empty"));
+      if (system) await markRead(ctx, "system", page.items);
     } catch (error) {
       if (!ctx.current() || request !== sequence) return;
+      if (quiet && ![403, 404].includes(error.status)) return;
+      if ([403, 404].includes(error.status)) list.replaceChildren();
       markup(status, `<p role="alert">${ctx.escape(errorText(error))}</p>
         <button class="secondary" type="button" data-retry>${msg("workspace.retry")}</button>`);
       status.querySelector("button").onclick = () => load(append);
+    } finally {
+      if (request === sequence) busy = false;
     }
   }
   for (const tab of tabs) tab.onclick = () => {
     state.inbox = tab.dataset.inboxFilter;
     void load();
   };
-  list.addEventListener("click", event => {
-    const notice = event.target.closest(".inbox-system");
+  if (system) list.addEventListener("click", event => {
+    const notice = event.target.closest(".notice-trace-link");
     if (notice) state.inboxEvent = notice.hash.split("/")[1];
   });
   more.onclick = () => load(true);
   header.querySelector("[data-refresh]").onclick = () => load();
+  watchMessages(ctx, () => load(false, true));
   await load();
 }
 
@@ -173,7 +218,7 @@ export async function renderNotifications(ctx, id) {
   if (!id) ctx.supplierView.inboxEvent = null;
   const { panel, svg } = await ctx.mount(artwork, {
     title: msg("nav.notifications"), top: 130, remove: ["Bottom Navigation", "Notice 01", "Notice 02", "Notice 03", "Notice 04"],
-    back: fromInbox ? "#messages" : id ? "#notifications" : "#supply",
+    back: fromInbox ? "#messages/system" : id ? "#notifications" : "#supply",
     backLabel: fromInbox ? msg("message.back") : id ? msg("notification.back") : msg("supplier.back"),
   });
   svg.querySelector('text[x="22"][y="134"]')?.remove();
@@ -188,6 +233,7 @@ export async function renderNotifications(ctx, id) {
     try {
       const item = await ctx.api(`${path}/${encodeURIComponent(id)}`);
       const escape = ctx.escape;
+      if (item.category === "SYSTEM") void markRead(ctx, "system", [{ id: item.id, unread: true }]);
       const recordedAt = dateText(item.created_at, "utc");
       markup(trace, `
         <dl><div><dt>${msg("notification.event_id")}</dt><dd>#${escape(item.id)}</dd></div>

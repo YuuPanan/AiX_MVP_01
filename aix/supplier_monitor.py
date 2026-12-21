@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import AwareDatetime, BaseModel, ConfigDict
-from sqlalchemy import String, case, func, literal, select, tuple_, union_all
+from sqlalchemy import case, func, literal, select, union_all
 
 from .audit import AuditLog
 from .catalog import Product, Supplier, published_products
@@ -13,8 +13,8 @@ from .db import DB, utcnow
 from .fulfillment import (
     Provision, ProvisionView, Reservation, ReservationView, Resource, SLAEvent, blocking_reservations, reservation_status,
 )
-from .identity import CurrentUser, Organization, require_role
-from .messages import RFQMessage
+from .identity import CurrentUser, require_role
+from .messages import SYSTEM_ACTIONS
 from .procurement import (
     ComputeScheduleView, Order, Payment, RFQ, SELLERS, ShortText, StatementView, order_refunds,
     pending_receipt_amount, statement,
@@ -29,11 +29,6 @@ ORDER_ACTIONS = (
     "order.completed", "dispute.opened", "dispute.resolved", "refund.requested", "refund.reviewed", "refund.verified",
 )
 QUOTE_ACTIONS = ("rfq.submitted", "rfq.declined", "quote.sent", "quote.accepted")
-SYSTEM_ACTIONS = (
-    "COMPUTE_RESERVATION_HELD", "COMPUTE_RESERVATION_CONFIRMED", "COMPUTE_RESERVATION_RELEASED", "COMPUTE_SLA_EVENT",
-    "COMPUTE_CAPACITY_REVIEW", "COMPUTE_CAPACITY_REVIEW_RESOLVED", "GPU_REFUND_REVIEW", "GPU_REFUND_REVIEW_RESOLVED",
-    "TOKEN_CALL_REVIEW_REQUIRED", "TOKEN_CALL_RECONCILED",
-)
 PageLimit = Annotated[int, Query(ge=1, le=100)]
 
 
@@ -219,13 +214,17 @@ def supplier_order(order: Order, pending: bool, provisioned: bool, usage: Confir
     )
 
 
-def event_columns():
+def event_columns(organization_id):
+    confirmed_by = AuditLog.details["organization_id"].as_string()
     return (
         AuditLog.id, AuditLog.action, AuditLog.created_at, AuditLog.request_id,
         AuditLog.details["to_state"].as_string().label("to_state"),
         case(
             (AuditLog.action.in_(("TOKEN_CALL_REVIEW_REQUIRED", "COMPUTE_CAPACITY_REVIEW")),
              AuditLog.details["reason"].as_string()),
+            (AuditLog.action == "contract.confirmed", case(
+                (confirmed_by == organization_id, "SUPPLIER"), (confirmed_by.is_not(None), "BUYER"),
+            )),
             (AuditLog.action == "TOKEN_CALL_RECONCILED", AuditLog.details["outcome"].as_string()),
             else_=AuditLog.details["kind"].as_string(),
         ).label("event_kind"),
@@ -259,7 +258,7 @@ def read_supplier_order(organization_id: str, order_id: UUID, db: DB, user: Curr
     if row is None:
         raise HTTPException(404, "Supplier order not found")
     order, reservation, provision, payment, pending = row
-    events = db.execute(select(*event_columns()).where(
+    events = db.execute(select(*event_columns(organization_id)).where(
         AuditLog.entity_type == "order", AuditLog.entity_id == order.id,
         AuditLog.action.in_((*ORDER_ACTIONS, *SYSTEM_ACTIONS)),
     ).order_by(AuditLog.id.desc()).limit(25)).mappings()
@@ -284,7 +283,7 @@ def notification_feed(organization_id: str, category: Category | None = None):
     for name, actions in (("ORDERS", ORDER_ACTIONS), ("SYSTEM", SYSTEM_ACTIONS)):
         if category is None or category == name:
             queries.append(select(
-                *event_columns(), literal(name).label("category"), literal("order").label("target_type"),
+                *event_columns(organization_id), literal(name).label("category"), literal("order").label("target_type"),
                 Order.id.label("target_id"), func.coalesce(Order.snapshot["name"].as_string(), Order.id).label("product_name"),
             ).join(Order, Order.id == AuditLog.entity_id).where(
                 AuditLog.entity_type == "order", AuditLog.action.in_(actions),
@@ -292,7 +291,7 @@ def notification_feed(organization_id: str, category: Category | None = None):
             ))
     if category in (None, "QUOTES"):
         queries.append(select(
-            *event_columns(), literal("QUOTES").label("category"), literal("rfq").label("target_type"),
+            *event_columns(organization_id), literal("QUOTES").label("category"), literal("rfq").label("target_type"),
             RFQ.id.label("target_id"), Product.name.label("product_name"),
         ).join(RFQ, RFQ.id == AuditLog.entity_id).join(Product, Product.id == RFQ.product_id).where(
             AuditLog.entity_type == "rfq", AuditLog.action.in_(QUOTE_ACTIONS),
@@ -328,75 +327,3 @@ def read_supplier_notification(
     if row is None:
         raise HTTPException(404, "Supplier notification not found")
     return SupplierNotification.model_validate(row)
-
-
-class InboxItem(BaseModel):
-    key: str
-    updated_at: AwareDatetime
-    product_name: str
-    order_id: str | None
-    rfq_id: str | None
-    buyer_name: str | None
-    body: str | None
-    event_id: int | None
-    action: str | None
-    event_kind: str | None
-
-
-class InboxCursor(BaseModel):
-    as_of: AwareDatetime
-    before_at: AwareDatetime
-    before_key: str
-
-
-class SupplierInbox(BaseModel):
-    items: list[InboxItem]
-    next: InboxCursor | None
-
-
-@router.get("/supplier-inbox")
-def supplier_inbox(organization_id: str, db: DB, user: CurrentUser,
-                   category: Literal["ALL", "BUYERS", "ORDERS", "SYSTEM"] = "ALL", limit: PageLimit = 25,
-                   as_of: AwareDatetime | None = None, before_at: AwareDatetime | None = None,
-                   before_key: ShortText | None = None) -> SupplierInbox:
-    require_role(db, user, organization_id, *SELLERS)
-    if (before_at is None) != (before_key is None):
-        raise HTTPException(422, "Incomplete inbox cursor")
-    now = utcnow()
-    cutoff = min(as_of, now) if as_of else now
-    queries = []
-    if category != "SYSTEM":
-        # One latest visible message per RFQ. A buyer can have multiple independent threads.
-        latest = (select(RFQMessage.id).where(RFQMessage.rfq_id == RFQ.id, RFQMessage.created_at <= cutoff)
-                  .order_by(RFQMessage.id.desc()).limit(1).correlate(RFQ).scalar_subquery())
-        threads = (select(
-            (literal("thread/") + RFQ.id).label("key"),
-            func.coalesce(RFQMessage.created_at, RFQ.created_at).label("updated_at"),
-            Product.name.label("product_name"), Order.id.label("order_id"), RFQ.id.label("rfq_id"),
-            case((Organization.personal_owner_id.is_(None), Organization.name)).label("buyer_name"),
-            RFQMessage.body, literal(None).label("event_id"), literal(None).label("action"),
-            literal(None).label("event_kind"),
-        ).select_from(RFQ).join(Organization, Organization.id == RFQ.buyer_organization_id)
-            .join(Product, Product.id == RFQ.product_id)
-            .outerjoin(RFQMessage, RFQMessage.id == latest)
-            .outerjoin(Order, (Order.rfq_id == RFQ.id) & (Order.created_at <= cutoff))
-            .where(RFQ.supplier_organization_id == organization_id, RFQ.created_at <= cutoff))
-        if category == "ORDERS":
-            threads = threads.where(Order.id.is_not(None))
-        queries.append(threads)
-    if category in ("ALL", "SYSTEM"):
-        event = notification_feed(organization_id, "SYSTEM").c
-        queries.append(select(
-            (literal("system/") + event.id.cast(String)).label("key"), event.created_at.label("updated_at"),
-            event.product_name, event.target_id.label("order_id"), literal(None).label("rfq_id"),
-            literal(None).label("buyer_name"), literal(None).label("body"), event.id.label("event_id"),
-            event.action, event.event_kind,
-        ).where(event.created_at <= cutoff))
-    feed = (union_all(*queries) if len(queries) > 1 else queries[0]).subquery()
-    query = select(feed)
-    if before_at is not None:
-        query = query.where(tuple_(feed.c.updated_at, feed.c.key) < tuple_(before_at, before_key))
-    rows = db.execute(query.order_by(feed.c.updated_at.desc(), feed.c.key.desc()).limit(limit + 1)).mappings().all()
-    items = [InboxItem.model_validate(row) for row in rows[:limit]]
-    cursor = InboxCursor(as_of=cutoff, before_at=items[-1].updated_at, before_key=items[-1].key) if len(rows) > limit else None
-    return SupplierInbox(items=items, next=cursor)

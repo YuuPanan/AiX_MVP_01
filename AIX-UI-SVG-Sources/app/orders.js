@@ -287,6 +287,13 @@ function bindProcurement(ctx, panel) {
   const filter = panel.querySelector("[data-procurement-month]");
   const results = panel.querySelector("[data-procurement-results]");
   const money = (value, currency) => value == null ? "—" : amount(value, currency);
+  const totals = row => `
+    ${pair(msg("procurement.field.orders"), decimal(row.order_count), escape)}
+    ${row.completed_count != null ? pair(msg("dashboard.completed"), decimal(row.completed_count), escape) : ""}
+    ${pair(msg("billing.due"), money(row.ordered_amount, row.currency), escape)}
+    ${pair(msg("billing.field.verified"), money(row.verified_paid, row.currency), escape)}
+    ${pair(msg("payment.status.refunded"), money(row.verified_refunded, row.currency), escape)}
+    ${pair(msg("procurement.field.spent"), money(row.net_spent, row.currency), escape)}`;
   const unit = (row) => usageUnits[row.unit] ?? (row.unit === "GPU_HOUR" ? msg("unit.gpu_hour") : row.unit) ?? "—";
   let requestNumber = 0;
 
@@ -307,23 +314,26 @@ function bindProcurement(ctx, panel) {
     markup(results, `<section class="stack"><h2>${escape(report.month)} ${ctx.isPersonal ? msg("procurement.personal") : msg("procurement.budget")}</h2>
       <p class="muted">${msg("procurement.month_hint", { note: ctx.isPersonal ? "" : msg("procurement.balance_hint") })}</p>
       ${report.currencies.map((row) => `<div class="record"><h3>${escape(row.currency)}</h3>
-        ${ctx.isPersonal ? "" : `<p>${msg("procurement.budget_remaining", { budget: row.budget == null ? msg("procurement.unset") : money(row.budget, row.currency), balance: money(row.remaining_budget, row.currency) })}</p>`}
-        <p>${msg("procurement.due", { count: row.order_count, amount: money(row.ordered_amount, row.currency) })}<br>
-          ${msg("procurement.paid", { paid: money(row.verified_paid, row.currency), refunded: money(row.verified_refunded, row.currency) })}<br>
-          ${msg("procurement.spent", { amount: money(row.net_spent, row.currency) })}</p></div>`).join("") || `<p class="muted">${ctx.isPersonal ? msg("procurement.empty_personal") : msg("procurement.empty_company")}</p>`}
+        <dl class="field-list">
+          ${ctx.isPersonal ? "" : pair(msg("procurement.field.budget"), row.budget == null ? msg("procurement.unset") : money(row.budget, row.currency), escape)
+            + pair(msg("procurement.field.remaining"), money(row.remaining_budget, row.currency), escape)}
+          ${totals(row)}
+        </dl></div>`).join("") || `<p class="muted">${ctx.isPersonal ? msg("procurement.empty_personal") : msg("procurement.empty_company")}</p>`}
       ${maySetBudget ? `<form class="stack" data-set-budget>${currencyField(msg("procurement.currency"))}${input("amount", msg("procurement.limit"), amountAttrs)}
         <button type="submit" class="secondary">${msg("procurement.save")}</button></form>` : ""}</section>
     <section class="stack"><h2>${msg("procurement.analysis")}</h2>
       ${report.suppliers.map((row) => `<div class="record"><h3>${escape(row.supplier_name ?? msg("procurement.suppliers"))} · ${escape(row.currency)}</h3>
-        <p>${msg("procurement.orders", { count: row.order_count, completed: row.completed_count })}<br>
-          ${msg("procurement.total", { due: money(row.ordered_amount, row.currency), spent: money(row.net_spent, row.currency) })}<br>
-          ${msg("procurement.paid", { paid: money(row.verified_paid, row.currency), refunded: money(row.verified_refunded, row.currency) })}</p></div>`).join("") || `<p class="muted">${msg("procurement.empty_suppliers")}</p>`}</section>
+        <dl class="field-list">${totals(row)}</dl></div>`).join("") || `<p class="muted">${msg("procurement.empty_suppliers")}</p>`}</section>
     <section class="stack" data-history><h2>${msg("procurement.prices")}</h2>
       <div><button type="button" class="secondary" data-procurement-export>${msg("procurement.download")}</button></div>
       ${report.history.map((row) => `<article class="record"><h3>${escape(row.product_name ?? msg("procurement.products"))}</h3>
-        <p>${escape(row.supplier_name ?? msg("procurement.suppliers"))}${row.product_version == null ? "" : ` ${msg("procurement.version", { version: row.product_version })}`} · ${escape(orderStatus(row))}<br>
-          ${msg("procurement.unit_price", { price: money(row.unit_price, row.currency), unit: unit(row), quantity: row.quantity ?? "—" })}<br>
-          ${msg("procurement.order_total", { amount: money(row.amount, row.currency), date: date(row.created_at) })}</p>
+        <p>${escape(row.supplier_name ?? msg("procurement.suppliers"))}${row.product_version == null ? "" : ` ${msg("procurement.version", { version: row.product_version })}`} · ${escape(orderStatus(row))}</p>
+        <dl class="field-list">
+          ${pair(msg("procurement.field.price"), `${money(row.unit_price, row.currency)} / ${unit(row)}`, escape)}
+          ${pair(msg("procurement.field.quantity"), row.quantity, escape)}
+          ${pair(msg("billing.due"), money(row.amount, row.currency), escape)}
+          ${pair(msg("order.created"), date(row.created_at), escape)}
+        </dl>
         <a class="secondary" href="#orders/${encodeURIComponent(row.order_id)}">${msg("procurement.view_order")}</a></article>`).join("") || `<p class="muted">${msg("procurement.empty_orders")}</p>`}
       <div class="actions"><button type="button" class="secondary" data-history-prev ${offset ? "" : "disabled"}>${msg("procurement.previous")}</button>
         <button type="button" class="secondary" data-history-next ${report.next_offset == null ? "disabled" : ""}>${msg("procurement.next")}</button></div></section>`);
@@ -382,12 +392,15 @@ export async function renderWallet(ctx) {
     panel.querySelector("[data-page-count]").textContent = count;
     panel.querySelector("[data-page-pending]").textContent = pending;
   };
-  const paymentDetails = item => `${msg("billing.pending", { amount: amount(item.pending_verification, item.currency) })}<br>
-    ${msg("billing.verified", { amount: amount(item.verified_paid, item.currency) })}<br>
-    ${msg("billing.refunded", { amount: amount(item.verified_refunded, item.currency) })}`;
-  const imageCharges = item => (!ctx.mobile || supplier) && item.billed_images != null
-    ? `<p>${msg("billing.images", { count: item.billed_images })}<br>
-      ${msg("billing.image_charges", { amount: amount(item.image_usage_amount, item.currency) })}</p>` : "";
+  const paymentDetails = item => `<dl class="field-list">
+    ${supplier ? "" : pair(ctx.role === "buyer" ? msg("billing.due") : msg("billing.total"), amount(item.amount, item.currency), escape)}
+    ${pair(msg("fleet.unverified"), amount(item.pending_verification, item.currency), escape)}
+    ${pair(msg("billing.field.verified"), amount(item.verified_paid, item.currency), escape)}
+    ${pair(msg("payment.status.refunded"), amount(item.verified_refunded, item.currency), escape)}
+    ${(!ctx.mobile || supplier) && item.billed_images != null
+      ? pair(msg("order.image_count"), msg("fleet.count", { count: item.billed_images }), escape)
+        + pair(msg("order.image_charges"), amount(item.image_usage_amount, item.currency), escape) : ""}
+  </dl>`;
   await records(ctx, panel, "/billing/statements", { offset: 0, with_buyer_type: true }, (item) => supplier ?
     `<article class="statement-line">
       <a href="#orders/${encodeURIComponent(item.order_id)}">
@@ -398,14 +411,13 @@ export async function renderWallet(ctx) {
         ${supplierIcon("next")}
       </a>
       <details><summary>${msg("supplier_ui.payments")}</summary>
-        <p>${paymentDetails(item)}</p>${imageCharges(item)}
+        ${paymentDetails(item)}
       </details>
     </article>` :
     `<article class="record"><h2>${msg("order.reference", { id: short(item.order_id) })}</h2>
       <p>${escape(orderStatus(item))}${item.payment_status === "PENDING_VERIFICATION" ? "" : ` · ${escape(status(item.payment_status))}`}</p>
       ${item.buyer_title ? `<p class="muted">${msg("rfq.buyer", { name: buyerName(item) })}</p>` : ""}
-      <p>${ctx.role === "buyer" ? msg("billing.due") : msg("billing.total")} ${escape(amount(item.amount, item.currency))}<br>${paymentDetails(item)}</p>
-      ${imageCharges(item)}
+      ${paymentDetails(item)}
       <a class="secondary" href="#orders/${encodeURIComponent(item.order_id)}">${msg("billing.details")}</a></article>`,
     ctx.isPersonal ? msg("billing.no_personal") : msg("billing.no_company"), updateSummary);
 }
@@ -588,42 +600,59 @@ async function readModelStream(response, append) {
   }
 }
 
-function usageRows(usage, escape, operator = false) {
+export function usageRows(usage, escape, operator = false) {
   if (!usage.length) return `<li class="muted">${msg("usage.empty")}</li>`;
-  return usage.map((entry) => {
-    const details = [date(entry.created_at), usageLabels[entry.status] ?? entry.status];
+  return usage.map(entry => {
     const unit = usageUnits[entry.unit] ?? entry.unit;
     const profile = entry.gateway_profile;
-    if (entry.id) details.push(msg("usage.id", { id: entry.id }));
-    if (entry.provider_request_id) details.push(msg("usage.response_id", { id: entry.provider_request_id }));
-    if (entry.review_reason) details.push(reviewReasons[entry.review_reason] ?? entry.review_reason);
-    if (profile?.provider_id) details.push(msg("usage.provider", { name: profile.provider_id }));
-    if (profile?.upstream_model || entry.provider_model) {
-      details.push(msg("usage.model", { model: profile?.upstream_model ?? entry.provider_model, version: profile?.model_version ? ` · ${profile.model_version}` : "" }));
-    }
-    if (profile?.processing_region) details.push(msg("usage.region", { region: profile.processing_region }));
-    if (profile?.rate_version) details.push(msg("usage.rate_version", { version: profile.rate_version }));
-    if (profile?.unit_price != null) details.push(msg("usage.price", { price: amount(profile.unit_price, entry.currency), unit }));
-    if (entry.input_tokens != null && entry.output_tokens != null) {
-      details.push(msg("usage.tokens", { input: entry.input_tokens, output: entry.output_tokens }));
-    }
-    if (entry.unit === "IMAGE" && entry.units != null) details.push(msg("usage.images", { count: entry.units }));
-    if (entry.billable_units != null) details.push(msg("usage.billed", { quantity: entry.billable_units, unit }));
-    if (entry.amount != null) details.push(msg("usage.charges", { amount: amount(entry.amount, entry.currency) }));
+    // Drop display-only trailing zeroes without converting a decimal amount to a float.
+    const charge = value => amount(String(value).replace(/(\.\d{2,}?)0+$/, "$1"), entry.currency);
+    const fields = [];
+    const add = (label, value) => {
+      if (value != null && value !== "") fields.push(pair(label, value, escape));
+    };
+    const input = entry.input_tokens;
+    const output = entry.output_tokens;
+    if (input != null) add(msg("unit.input_token"), decimal(input));
+    if (output != null) add(msg("unit.output_token"), decimal(output));
+    if (entry.unit === "IMAGE" && entry.units != null) add(msg("usage.field.images"), decimal(entry.units));
+    if (profile?.unit_price != null) add(msg("usage.field.price"), `${charge(profile.unit_price)} / ${unit}`);
+    add(msg("usage.field.model"), profile?.upstream_model ?? entry.provider_model);
+    add(msg("usage.field.version"), profile?.model_version);
+    add(msg("usage.field.provider"), profile?.provider_id);
+    add(msg("usage.field.region"), profile?.processing_region);
+    add(msg("usage.field.rate"), profile?.rate_version);
     if (entry.streamed) {
-      details.push(msg("usage.streaming"));
-      if (entry.upstream_headers_ms != null) details.push(msg("usage.headers_latency", { duration: entry.upstream_headers_ms }));
-      if (entry.first_content_ms != null) details.push(msg("usage.first_content", { duration: entry.first_content_ms }));
-      if (entry.elapsed_ms != null) details.push(msg("usage.latency", { duration: entry.elapsed_ms }));
+      if (entry.upstream_headers_ms != null) add(msg("usage.field.headers"), `${decimal(entry.upstream_headers_ms)} ms`);
+      if (entry.first_content_ms != null) add(msg("usage.field.first"), `${decimal(entry.first_content_ms)} ms`);
+      if (entry.elapsed_ms != null) add(msg("usage.field.elapsed"), `${decimal(entry.elapsed_ms)} ms`);
     }
-    if (operator && entry.provider_cost != null) details.push(msg("usage.cost", { cost: amount(entry.provider_cost, entry.provider_currency) }));
+    if (operator && entry.provider_cost != null) add(msg("usage.field.cost"), amount(entry.provider_cost, entry.provider_currency));
     if (operator && entry.unit === "IMAGE" && entry.provider_rate_per_image != null) {
-      details.push(msg("usage.image_rate", { rate: amount(entry.provider_rate_per_image, entry.provider_currency) }));
+      add(msg("usage.field.per_image"), amount(entry.provider_rate_per_image, entry.provider_currency));
     }
-    if (operator && entry.unit !== "IMAGE" && entry.provider_input_rate != null && entry.provider_output_rate != null) {
-      details.push(msg("usage.token_rate", { input: amount(entry.provider_input_rate, entry.provider_currency), output: amount(entry.provider_output_rate, entry.provider_currency) }));
+    if (operator && entry.unit !== "IMAGE") {
+      if (entry.provider_input_rate != null) add(msg("usage.field.input_rate"), amount(entry.provider_input_rate, entry.provider_currency));
+      if (entry.provider_output_rate != null) add(msg("usage.field.output_rate"), amount(entry.provider_output_rate, entry.provider_currency));
     }
-    return `<li>${escape(details.join(" · "))}</li>`;
+    const ids = (entry.id ? pair(msg("usage.field.id"), entry.id, escape) : "") +
+      (entry.provider_request_id ? pair(msg("usage.field.response"), entry.provider_request_id, escape) : "");
+    return `<li class="usage-entry">
+      <div class="usage-meta">
+        <strong data-state="${escape(entry.status)}">${escape(usageLabels[entry.status] ?? entry.status)}</strong>
+        ${entry.streamed ? `<span>${msg("usage.streaming")}</span>` : ""}
+        <time datetime="${escape(entry.created_at)}">${date(entry.created_at)}</time>
+      </div>
+      ${entry.review_reason ? `<p class="muted">${escape(reviewReasons[entry.review_reason] ?? entry.review_reason)}</p>` : ""}
+      ${entry.billable_units != null || entry.amount != null ? `<dl class="usage-totals">
+        ${entry.billable_units != null ? `<div><dt>${msg("usage.field.billable")}</dt>
+          <dd>${decimal(entry.billable_units)} ${escape(unit)}</dd></div>` : ""}
+        ${entry.amount != null ? `<div><dt>${msg("usage.field.amount")}</dt>
+          <dd>${charge(entry.amount)}</dd></div>` : ""}
+      </dl>` : ""}
+      ${fields.length ? `<dl class="field-list">${fields.join("")}</dl>` : ""}
+      ${ids ? `<dl class="usage-ids">${ids}</dl>` : ""}
+    </li>`;
   }).join("");
 }
 
@@ -1283,7 +1312,7 @@ async function renderOrder(ctx, id) {
     return [msg("order.guide.latest"), "history"];
   };
 
-  markup(panel, `<div class="stack">
+  markup(panel, `<div class="stack order-detail">
     <nav class="actions" aria-label="${msg("order.navigation")}">${ctx.role === "finance" ? "" :
       `<a href="#rfqs/${encodeURIComponent(order.rfq_id)}">${msg("order.related")}</a>`}
       ${supplier ? `<a class="secondary inspect-order" href="#monitor/${encodeURIComponent(order.id)}">${msg("monitor.inspect")}</a>` : ""}
@@ -1306,15 +1335,27 @@ async function renderOrder(ctx, id) {
       ${pair(msg("payment.status.refunded"), amount(bill.verified_refunded, bill.currency), escape)}${pair(msg("billing.payment_status"), status(bill.payment_status), escape)}</dl>
       ${(!ctx.mobile || supplier) && bill.billed_images != null ? `<dl data-image-statement>${imageBillDetails(bill)}</dl>` : ""}
       ${download(ctx.scoped(`${orderPath}/statement.csv`), `aix-statement-${order.id}.csv`, msg("billing.download"))}</section>
-    ${attachments.length ? `<section class="record stack"><h2>${msg("order.attachments")}</h2>${attachments.map((item) => `<p>${escape(labelRef(item.kind))} · ${escape(item.filename)}</p>
-      ${downloadAttachment(item, provision?.opening_attachment_id === item.id ? msg("order.download_proof") : msg("order.download_file", { name: labelRef(item.kind) }))}`).join("")}</section>` : ""}
+    ${attachments.length ? `<section class="record stack"><h2>${msg("order.attachments")}</h2>${attachments.map((item) => `<div class="attachment-row">
+      <div><strong>${escape(labelRef(item.kind))}</strong><span>${escape(item.filename)}</span></div>
+      ${downloadAttachment(item, provision?.opening_attachment_id === item.id ? msg("order.download_proof") : msg("order.download_file", { name: labelRef(item.kind) }))}</div>`).join("")}</section>` : ""}
     ${tokenOrder ? `<section class="record stack"><h2 data-step="usage" tabindex="-1">${msg("usage.title")}</h2>
       <p class="muted">${msg("usage.per_request", { note: imageOrder && !ctx.mobile ? msg("usage.image_summary") : msg("usage.summary") })}</p>
       <ul data-model-usage>${usageRows(usage, escape, operator)}</ul>${reconcile}</section>` : ""}
     ${afterSale.length ? `<details class="record"><summary data-step="support">${msg("order.after_sales")}</summary><div class="stack">${afterSale.join("")}</div></details>` : ""}
-    <details class="record"><summary data-step="history">${msg("order.progress")}</summary><ol>${timeline.map((event) => `<li>${escape(timelineLabels[event.action] ?? event.action)} · ${date(event.created_at)}${event.action === "order.delivered" && event.details?.summary ? `<p>${escape(event.details.summary)}</p>` :
-        event.action === "COMPUTE_CAPACITY_REVIEW" && capacityReviewReasons[event.details?.reason]
-          ? `<p>${escape(capacityReviewReasons[event.details.reason])}</p>` : ""}</li>`).join("")}</ol></details>
+    <details class="record"><summary data-step="history">${msg("order.progress")}</summary>
+      <ol class="event-timeline">${timeline.map((event, index) => {
+        const note = event.action === "order.delivered" ? event.details?.summary :
+          event.action === "COMPUTE_CAPACITY_REVIEW" ? capacityReviewReasons[event.details?.reason] : null;
+        const org = event.details?.organization_id;
+        const party = event.action === "contract.confirmed" && org && (
+          org === order.buyer_organization_id ? msg("event.buyer_confirmed")
+            : org === order.supplier_organization_id ? msg("event.supplier_confirmed") : null);
+        return `<li><div class="event-heading"><strong>${escape(party || timelineLabels[event.action] || event.action)}</strong>
+          ${index === timeline.length - 1 && timeline.length < 100 ? `<small>${msg("progress.latest")}</small>` : ""}</div>
+          <time datetime="${escape(event.created_at)}">${date(event.created_at)}</time>
+          ${note ? `<p>${escape(note)}</p>` : ""}</li>`;
+      }).join("")}</ol>
+    </details>
   </div>`);
   function updateGuide() {
     const [message, step] = nextStep();

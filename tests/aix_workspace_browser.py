@@ -236,7 +236,7 @@ def check_exclusive(page, entry, client, data, mode, output):
     home(page, mode)
     for route in ("rfqs", "messages"):
         page.goto(entry + "#" + route)
-        links = page.locator(f'[data-inquiries] a[href^="#{route}/"]')
+        links = page.locator(f'[data-inquiries] a:not(.inbox-system)[href^="#{route}/"]')
         expect(links).to_have_count(2)
         assert {a.get_attribute("href") for a in links.all()} == {
             f"#{route}/{item['rfq_id']}" for item in (data.trade, data.extra[mode])}

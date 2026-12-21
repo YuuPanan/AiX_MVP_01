@@ -165,7 +165,8 @@ def verify_procurement(page, browser, base, client, company, alternate, owner, r
             for code in ("USD", "CNY")] == [("15.00", "0.00", "15.00"), ("10.00", "3.25", "6.75")]
     for title in ("移动验收供应商 · USD", "移动验收供应商 · CNY", "历史成交价"):
         expect(panel.get_by_role("heading", name=title, exact=True)).to_be_visible()
-    expect(panel.get_by_text("净支出 6.75 CNY", exact=False).first).to_be_visible()
+    cny = panel.locator(".record").filter(has=page.get_by_role("heading", name="CNY", exact=True))
+    expect(cny.locator('dt:text-is("净支出") + dd')).to_have_text("6.75 CNY")
     with page.expect_download() as pending:
         button(page, "下载月度采购明细 CSV").click()
     csv_path = output / f"mobile-procurement-{month}.csv"
@@ -182,8 +183,9 @@ def verify_procurement(page, browser, base, client, company, alternate, owner, r
     panel.get_by_label("预算币种").select_option("CNY")
     panel.get_by_label("预算金额").fill("20.00")
     submit(page, "保存采购预算", path + "/budgets", method="PATCH")
-    expect(panel.get_by_text("预算 20.00 CNY · 余额 13.25 CNY", exact=True)).to_be_visible()
-    panel.get_by_text("预算 20.00 CNY · 余额 13.25 CNY", exact=True).scroll_into_view_if_needed()
+    expect(cny.locator('dt:text-is("预算") + dd')).to_have_text("20.00 CNY")
+    expect(cny.locator('dt:text-is("剩余预算") + dd')).to_have_text("13.25 CNY")
+    cny.scroll_into_view_if_needed()
     page.screenshot(path=output / "mobile-procurement.png")
     reader_context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
     try:

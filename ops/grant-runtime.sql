@@ -17,7 +17,7 @@ GRANT SELECT, INSERT, UPDATE ON
     compute_resources, compute_reservations, token_usage, procurement_budgets
 TO :"app_role";
 GRANT DELETE ON auth_sessions, memberships TO :"app_role";
-GRANT SELECT, INSERT ON attachments, audit_logs, rfq_messages, compute_provisions, compute_sla_events TO :"app_role";
+GRANT SELECT, INSERT ON attachments, audit_logs, rfq_messages, inbox_reads, compute_provisions, compute_sla_events TO :"app_role";
 GRANT SELECT ON alembic_version, pilot_intake TO :"app_role";
 GRANT UPDATE (paused, reason, updated_at) ON pilot_intake TO :"app_role";
 GRANT USAGE ON SEQUENCE audit_logs_id_seq, rfq_messages_id_seq TO :"app_role";

@@ -97,7 +97,13 @@ def analysis_contract(client, org, seller, buyer):
     print("PASS AC-01/02 UTC ranges, all orders counted once, statement totals and no inferred GPU usage")
 
 
-def inbox_contract(client, org, seller, buyer):
+def inbox_contract(client, org, seller, buyer, owner):
+    account = credentials()
+    invite = request(client, "POST", f"/organizations/{org}/invitations", owner, status=201,
+                     json={"email": account["email"], "role": "SUPPLIER"}).json()
+    request(client, "POST", "/auth/register", status=201,
+            json={**account, "intent": "join", "invitation_code": invite["invitation_code"]})
+    colleague = login(client, account)
     path = f"/organizations/{org}/supplier-inbox"
     request(client, "GET", path, buyer, status=404)
     request(client, "GET", path, seller, params={"category": "UNKNOWN"}, status=422)
@@ -105,28 +111,73 @@ def inbox_contract(client, org, seller, buyer):
     for i, rfq in enumerate(rfqs[:2]):
         for message in ("Earlier", f"QA thread {i}"):
             request(client, "POST", f"/rfqs/{rfq['id']}/messages", buyer, status=201, json={"body": message})
+
     def read(**params):
         return request(client, "GET", path, seller, params=params).json()
 
     all_rows = read(limit=100)["items"]
     buyers = read(category="BUYERS")["items"]
-    assert [row["body"] for row in buyers[:2]] == ["QA thread 1", "QA thread 0"]
-    assert [row["rfq_id"] for row in buyers[:2]] == [row["id"] for row in reversed(rfqs[:2])]
-    assert len(buyers) == len(rfqs) == 7
+    assert len(buyers) == 1 and buyers[0]["body"] == "QA thread 1"
+    assert buyers[0]["rfq_id"] == rfqs[1]["id"] and buyers[0]["unread_count"] == 4
     assert read(category="ORDERS")["items"] == buyers
-    system = read(category="SYSTEM")["items"]
-    assert system and all(row["event_id"] and row["rfq_id"] is None for row in system)
-    assert len(all_rows) == len({row["key"] for row in buyers + system}) == len(buyers) + len(system)
-    first = read(limit=2)
-    # A late message must not move a not-yet-read thread above the current cursor.
-    request(client, "POST", f"/rfqs/{rfqs[-1]['id']}/messages", buyer, status=201, json={"body": "New activity"})
-    rows = first["items"]
-    page = first
-    while page["next"]:
-        page = read(limit=2, **page["next"])
-        rows.extend(page["items"])
-    assert rows == all_rows and read()["items"][0]["body"] == "New activity"
-    print("PASS AC-05 same buyer, distinct RFQs, scoped SYSTEM notifications and stable pages under new messages")
+    system, = read(category="SYSTEM")["items"]
+    assert system["rfq_id"] is None and system["unread_count"] > 1
+    assert len({row["key"] for row in all_rows}) == len(all_rows) == 2
+    first = read(limit=1)
+    thread = f"/rfqs/{rfqs[0]['id']}/messages"
+    original = request(client, "GET", thread, seller).json()
+    assert [m["body"] for m in original["messages"]] == ["Earlier", "QA thread 0"]
+
+    def combined(**params):
+        return request(client, "GET", thread, seller, params={"combined": True, **params}).json()
+
+    page = combined(limit=2)
+    assert {c["rfq_id"] for c in page["contexts"]} == {r["id"] for r in rfqs}
+    assert [m["rfq_id"] for m in page["messages"]] == [rfqs[1]["id"]] * 2
+    older = combined(before_id=page["next_before_id"])
+    assert [m["rfq_id"] for m in older["messages"]] == [rfqs[0]["id"]] * 2
+    assert all(m["unread"] for m in older["messages"] + page["messages"])
+    request(client, "POST", thread, buyer, status=201, json={"body": "New activity"})
+    assert first["items"] + read(limit=1, **first["next"])["items"] == all_rows
+
+    def mark(auth, items, expected=204, kind="message"):
+        request(client, "POST", f"/organizations/{org}/inbox/read", auth, status=expected,
+                json={"kind": kind, "ids": [m["id"] for m in items]})
+
+    mark(buyer, page["messages"], 404)
+    mark(seller, page["messages"])
+    mark(seller, page["messages"])
+    assert read()["items"][0]["unread_count"] == 3
+    mark(seller, older["messages"])
+    assert read()["items"][0]["unread_count"] == 1
+    mark(seller, combined()["messages"][-1:])
+    assert read()["items"][0]["unread_count"] == 0
+    mine = request(client, "POST", thread, seller, status=201, json={"body": "Reply on 0"}).json()
+    assert read()["items"][0]["unread_count"] == 0
+    mark(seller, [mine], 404)
+    mark(colleague, [mine, page["messages"][0]], 404)
+    for invalid in ([], [0], [True], ["1"], [1] * 101):
+        request(client, "POST", f"/organizations/{org}/inbox/read", seller, status=422,
+                json={"kind": "message", "ids": invalid})
+    colleague_row, = request(client, "GET", path, colleague, params={"category": "BUYERS"}).json()["items"]
+    assert colleague_row["unread_count"] == 5
+    mark(colleague, page["messages"])
+    colleague_row, = request(client, "GET", path, colleague, params={"category": "BUYERS"}).json()["items"]
+    assert colleague_row["unread_count"] == 3
+    customer = rfqs[0]["buyer_organization_id"]
+    purchase = f"/organizations/{customer}/buyer-inbox"
+    row, = request(client, "GET", purchase, buyer, params={"category": "SUPPLIERS"}).json()["items"]
+    assert row["body"] == mine["body"] and row["unread_count"] == 1
+    request(client, "GET", purchase, seller, status=404)
+    notice_path = f"/organizations/{org}/inbox/system"
+    events = request(client, "GET", notice_path, seller).json()["items"]
+    assert events[0]["id"] == system["event_id"]
+    mark(seller, events[:1], kind="system")
+    assert read(category="SYSTEM")["items"][0]["unread_count"] == system["unread_count"] - 1
+    unseen, = request(client, "GET", path, colleague, params={"category": "SYSTEM"}).json()["items"]
+    assert unseen["unread_count"] == system["unread_count"]
+    assert read(category="BUYERS")["items"][0]["unread_count"] == 0
+    print("PASS AC-05 merged peer timeline, per-account badges, delayed and repeated reads, isolated history and system events")
 
 
 def workspace_contract(client, org, owner, seller, buyer):
@@ -158,7 +209,7 @@ def main():
         order = quote_contract(client, org, seller, buyer)
         monitor_contract(client, org, seller, buyer, customer, order)
         analysis_contract(client, org, seller, buyer)
-        inbox_contract(client, org, seller, buyer)
+        inbox_contract(client, org, seller, buyer, owner)
         workspace_contract(client, org, owner, seller, buyer)
 
 

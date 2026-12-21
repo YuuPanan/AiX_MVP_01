@@ -1,7 +1,7 @@
 import { msg, errorText, markup, setLabel, setText, dateText, decimal, amount } from "./i18n.js";
 import { bindEstimate, fixedDigits, marketComparison, mobileMarket, mobileProduct, price, productSpecs, quoteCents, searchMarket, showCover } from "./mobile-trade.js";
 import { buyerName, quoteBreakdown, usageUnits as units } from "./orders.js";
-import { buyerAvatar, renderSupplierInbox } from "./notifications.js";
+import { buyerAvatar, markRead, renderInbox, watchMessages } from "./notifications.js";
 import { bindStatusFilters, statusFilters, supplierIcon } from "./supplier-ui.js";
 
 const marketplace = "aix_buyer_region_filtered_marketplace.svg";
@@ -251,18 +251,19 @@ async function renderProduct(ctx, id) {
   await renderTrust(ctx, panel, product.id);
 }
 
-async function renderRfqList(ctx, route) {
+async function renderRfqList(ctx, route, system = false) {
   const escape = ctx.escape;
   const messages = route === "messages";
   const quotes = route === "quotes";
-  const inbox = messages && ctx.role === "supplier";
+  const inbox = messages && ["supplier", "buyer"].includes(ctx.role);
   const requests = !messages && !quotes && ctx.role === "supplier";
-  const title = inbox ? msg("nav.messages") : messages ? msg("rfq.messages") : quotes ? msg("supplier.quotes") :
+  const title = system ? msg("notification.system") : inbox ? msg("nav.messages") : messages ? msg("rfq.messages") : quotes ? msg("supplier.quotes") :
     ctx.role === "supplier" ? msg("nav.incoming_rfqs") : ctx.role === "buyer" ? msg("nav.purchase_rfqs") : msg("rfq.list");
   const states = quotes ? { QUOTED: msg("rfq.status.quoted"), ACCEPTED: msg("rfq.status.accepted") } : { "": msg("rfq.all"), ...rfqStates };
   const { panel, svg, header } = await ctx.mount(messages ? threadListScreen : rfqListScreen, {
     title, top: messages ? 134 : 114, crop: messages ? 76 : 55,
-    back: !messages && ctx.role === "supplier" ? "#supply" : undefined, backLabel: msg("supplier.back"),
+    back: system ? "#messages" : !messages && ctx.role === "supplier" ? "#supply" : undefined,
+    backLabel: system ? msg("message.back") : msg("supplier.back"),
     remove: messages ? [
       "Message Filters", "Conversation Nova AI", "Conversation Pixel Lab",
       "Conversation Sora Compute", "Conversation Global Media", "Conversation Beijing Robotics",
@@ -271,7 +272,7 @@ async function renderRfqList(ctx, route) {
   boardLabel(svg, messages ? "Messages" : "Quote Requests", title);
   if (messages) svg.querySelector('[id="Header"] text:first-child')?.remove();
   else svg.querySelector('path[d="M128 268 L118 278 L128 288"]')?.remove();
-  if (inbox) return renderSupplierInbox(ctx, panel, header);
+  if (inbox) return renderInbox(ctx, panel, header, system);
   markup(panel, `
     ${messages ? "" : `<form data-state-filter class="stack">
       ${requests ? statusFilters(msg("rfq.status"), states, ["", "SUBMITTED", "QUOTED"]) : `
@@ -590,37 +591,58 @@ async function renderThread(ctx, id) {
     artwork.replaceChildren(title);
   }
   header.classList.add("thread-header");
-  const supplier = ctx.role === "supplier";
-  if (!supplier) markup(header, `<a class="secondary" href="#rfqs/${itemId(id)}">${msg("rfq.view")}</a>`, "beforeend");
-  const [thread, rfq] = await Promise.all([ctx.api(ctx.scoped(path)), ctx.api(ctx.scoped(rfqPath))]);
-  const side = ctx.role === "operator" ? "OPERATOR" : rfq.buyer_organization_id === ctx.organizationId ? "BUYER"
-    : rfq.supplier_organization_id === ctx.organizationId ? "SUPPLIER" : null;
+  const combined = ctx.role === "supplier" || ctx.role === "buyer";
+  const selling = ctx.role === "supplier";
+  const loadThread = before_id => ctx.api(ctx.scoped(path, { before_id, combined: combined || undefined }));
+  if (!combined) markup(header, `<a class="secondary" href="#rfqs/${itemId(id)}">${msg("rfq.view")}</a>`, "beforeend");
+  const thread = await loadThread();
+  const side = ctx.role === "operator" ? "OPERATOR" : combined ? ctx.role.toUpperCase() : null;
   const partyNames = { BUYER: msg("message.buyer"), SUPPLIER: msg("message.supplier"), OPERATOR: msg("role.operator") };
   let { messages, next_before_id: before, can_send: canSend } = thread;
+  let replyId = id;
+  let contexts = thread.contexts;
   let context;
-  if (supplier) {
-    const info = thread.supplier_thread;
-    const heading = header.querySelector("h1, .wide-title");
-    const name = info?.buyer_name || (thread.personal_buyer ? msg("workspace.personal_buyer") : msg("message.buyer"));
-    heading.removeAttribute("aria-hidden");
-    markup(heading, `<span class="chat-person">${buyerAvatar(info?.buyer_name, escape)}
-      <span>${escape(name)}<small>${msg("message.buyer")}</small></span></span>`);
-    context = `<div class="chat-context">
-      ${supplierIcon("product")}
-      <div><strong>${escape(info?.product_name ?? msg("rfq.view"))}</strong>
-        <small>${msg("message.summary", { id: rfq.id.slice(0, 8).toUpperCase(), status: rfqStates[rfq.state] ?? rfq.state })}</small>
-        <div><a href="#rfqs/${itemId(id)}">${msg("rfq.view")}</a>
-          ${info?.order_id ? `<a href="#orders/${itemId(info.order_id)}">${msg("order.reference", { id: info.order_id.slice(0,8).toUpperCase() })}</a>` : ""}</div>
+  const reference = row => row.order_id ? msg("order.reference", { id: row.order_id.slice(0, 8).toUpperCase() })
+    : msg("rfq.reference", { id: row.rfq_id.slice(0, 8).toUpperCase() });
+  function showContext() {
+    const current = contexts.find(row => row.rfq_id === replyId);
+    const box = panel.querySelector(".chat-context");
+    markup(box, `<div class="chat-target">
+      ${contexts.length > 1 ? `<label>${msg("inbox.reply_to")}
+        <select data-reply-context>${contexts.map(row =>
+          `<option value="${escape(row.rfq_id)}"${row.rfq_id === replyId ? " selected" : ""}>${reference(row)} · ${escape(row.product_name)}</option>`).join("")}</select>
+      </label>` : `<strong>${escape(current.product_name)}</strong>`}
+      <div class="chat-links">
+        <a href="#rfqs/${itemId(replyId)}">${msg("rfq.reference", { id: replyId.slice(0, 8).toUpperCase() })}</a>
+        ${current.order_id ? `<a href="#orders/${itemId(current.order_id)}">${reference(current)}</a>` : ""}
+        <span>${escape(rfqStates[current.state] ?? current.state)}</span>
       </div>
-    </div>`;
+    </div>`);
+    const select = box.querySelector("select");
+    if (select) select.onchange = () => {
+      replyId = select.value;
+      showContext();
+      box.querySelector("select").focus({ preventScroll: true });
+    };
+  }
+  if (combined) {
+    const heading = header.querySelector("h1, .wide-title");
+    const name = thread.peer_name || msg("workspace.personal_buyer");
+    heading.removeAttribute("aria-hidden");
+    markup(heading, `<span class="chat-person">${buyerAvatar(thread.peer_name, escape)}
+      <span>${escape(name)}<small>${selling ? msg("message.buyer") : msg("message.supplier")}</small></span></span>`);
+    context = '<div class="chat-context"></div>';
+  } else {
+    const rfq = await ctx.api(ctx.scoped(rfqPath));
+    context = `<p class="muted">${msg("message.summary", { id: rfq.id.slice(0, 8).toUpperCase(), status: rfqStates[rfq.state] ?? rfq.state })}</p>`;
   }
   markup(panel, `<div class="stack conversation">
-    ${context ?? `<p class="muted">${msg("message.summary", { id: rfq.id.slice(0, 8).toUpperCase(), status: rfqStates[rfq.state] ?? rfq.state })}</p>`}
+    ${context}
     <form data-older hidden><button type="submit" class="secondary">${msg("message.earlier")}</button></form>
     <section data-transcript class="stack" aria-label="${msg("message.transcript")}"></section>
     <form class="stack" data-message>
-      <label><span${supplier ? ' class="sr-only"' : ""}>${msg("nav.messages")}</span><textarea name="body" maxlength="2000" placeholder="${supplier ? msg("supplier_ui.compose") : msg("message.hint")}" required></textarea></label>
-      <button type="submit" class="primary">${supplier ? `${supplierIcon("send")}<span class="sr-only">${msg("message.send")}</span>` : msg("message.send")}</button>
+      <label><span${combined ? ' class="sr-only"' : ""}>${msg("nav.messages")}</span><textarea name="body" maxlength="2000" placeholder="${combined ? msg("supplier_ui.compose") : msg("message.hint")}" required></textarea></label>
+      <button type="submit" class="primary">${combined ? `${supplierIcon("send")}<span class="sr-only">${msg("message.send")}</span>` : msg("message.send")}</button>
     </form>
     <p class="muted" data-read-only>${msg("message.readonly")}</p>
     <form data-refresh-thread><button type="submit" class="secondary">${msg("message.refresh")}</button></form>
@@ -629,22 +651,27 @@ async function renderThread(ctx, id) {
   const paginate = panel.querySelector("[data-older]");
   const form = panel.querySelector("[data-message]");
   const refresh = panel.querySelector("[data-refresh-thread]");
-  if (supplier) {
+  if (combined) {
     header.append(refresh);
     markup(refresh.querySelector("button"), `${supplierIcon("history")}<span class="sr-only">${msg("message.refresh")}</span>`);
   }
   function showLatest() {
-    if (supplier) transcript.lastElementChild?.scrollIntoView({ block: "nearest" });
+    if (combined) transcript.scrollTop = transcript.scrollHeight;
     else refresh.scrollIntoView({ block: "nearest" });
   }
   // A slow refresh must not replace messages sent or paged in the meantime.
+  let stamp = 0;
+  let busy = false;
   function bindThread(control, action) {
     ctx.bind(control, async (fields) => {
+      stamp++;
+      busy = true;
       const others = [paginate, form, refresh].filter((other) => other !== control);
       for (const other of others) other.querySelector("button").disabled = true;
       try {
         await action(fields);
       } finally {
+        busy = false;
         for (const other of others) other.querySelector("button").disabled = false;
       }
     });
@@ -655,43 +682,82 @@ async function renderThread(ctx, id) {
     return message.sender_name;
   }
   function show() {
-    markup(transcript, messages.map((message) => `<article class="record${side && side === message.sender_side ? " from-current-party" : ""}">
-      <div class="row"><h2>${escape(sender(message))}</h2><span>${escape(partyNames[message.sender_side])}</span>
-        <time>${escape(time(message.created_at))}</time></div>
-      <p>${escape(message.body).replace(/\r?\n/g, "<br>")}</p>
-    </article>`).join("") || `<p>${msg("message.empty")}</p>`);
+    const byId = new Map(contexts?.map(row => [row.rfq_id, row]));
+    markup(transcript, messages.map(message => {
+      const source = byId.get(message.rfq_id);
+      return `<article class="record${side && side === message.sender_side ? " from-current-party" : ""}" data-message-id="${message.id}">
+        <div class="row"><h2>${escape(sender(message))}</h2><span>${escape(partyNames[message.sender_side])}</span>
+          <time>${escape(time(message.created_at))}</time></div>
+        <p>${escape(message.body).replace(/\r?\n/g, "<br>")}</p>
+        ${source && contexts.length > 1 ? `<a class="message-ref" href="#${source.order_id ? "orders/" + itemId(source.order_id) : "rfqs/" + itemId(source.rfq_id)}">
+          ${reference(source)} · ${escape(source.product_name)}</a>` : ""}
+      </article>`;
+    }).join("") || `<p>${msg("message.empty")}</p>`);
     paginate.hidden = !before;
     form.hidden = !canSend;
     panel.querySelector("[data-read-only]").hidden = canSend;
   }
+
+  if (combined) showContext();
   show();
   if (messages.length) showLatest();
+  if (combined) void markRead(ctx, "message", messages);
   bindThread(paginate, async () => {
-    const older = await ctx.api(ctx.scoped(path, { before_id: before }));
+    const older = await loadThread(before);
+    const height = transcript.scrollHeight;
     messages = [...older.messages, ...messages];
     before = older.next_before_id;
     canSend = older.can_send;
     show();
+    if (combined) {
+      transcript.scrollTop += transcript.scrollHeight - height;
+      await markRead(ctx, "message", older.messages);
+    }
   });
   bindThread(form, async (fields) => {
     if (!fields.body.trim()) throw new Error(msg("message.required"));
-    if (!fields.body.trim()) throw new Error(msg("message.required"));
-    const message = await post(ctx, ctx.scoped(path), { body: fields.body.trim() });
-    messages.push(message);
+    const target = replyId;
+    const message = await post(ctx, ctx.scoped(`/rfqs/${itemId(target)}/messages`), { body: fields.body.trim() });
+    messages.push({ ...message, rfq_id: target });
     if (form.elements.body.value === fields.body) form.reset();
     show();
     ctx.notify(msg("message.sent"));
-    if (supplier) showLatest();
+    if (combined) showLatest();
     else form.scrollIntoView({ block: "nearest" });
   });
-  bindThread(refresh, async () => {
-    const latest = await ctx.api(ctx.scoped(path));
-    const overlap = messages.findIndex((message) => message.id === latest.messages[0]?.id);
-    if (overlap === -1) before = latest.next_before_id;
-    messages = overlap === -1 ? latest.messages : [...messages.slice(0, overlap), ...latest.messages];
-    canSend = latest.can_send;
-    show();
-    showLatest();
+
+  let polling = false;
+  async function update(quiet = false) {
+    const sentAt = stamp;
+    const latest = await loadThread();
+    if (!ctx.current() || (quiet && (busy || stamp !== sentAt || document.hidden))) return;
+    const overlap = messages.findIndex(message => message.id === latest.messages[0]?.id);
+    const merged = overlap === -1 ? latest.messages : [...messages.slice(0, overlap), ...latest.messages];
+    const changed = combined && JSON.stringify(latest.contexts) !== JSON.stringify(contexts);
+    if (changed) {
+      contexts = latest.contexts;
+      showContext();
+    }
+    if (!quiet || changed || merged.length !== messages.length || merged.at(-1)?.id !== messages.at(-1)?.id) {
+      if (overlap === -1) before = latest.next_before_id;
+      messages = merged;
+      canSend = latest.can_send;
+      show();
+      showLatest();
+    }
+    if (combined) await markRead(ctx, "message", latest.messages);
+  }
+  bindThread(refresh, () => update());
+  if (combined) watchMessages(ctx, async () => {
+    if (polling || busy || transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop > 36) return;
+    polling = true;
+    try {
+      await update(true);
+    } catch (error) {
+      if (ctx.current() && [403, 404].includes(error.status)) void ctx.refresh();
+    } finally {
+      polling = false;
+    }
   });
 }
 
@@ -702,6 +768,7 @@ export function renderTrade(ctx, page, id) {
   }
   if (page === "market") return renderMarket(ctx);
   if (page === "product") return renderProduct(ctx, id);
+  if (page === "messages" && id === "system" && ["supplier", "buyer"].includes(ctx.role)) return renderRfqList(ctx, page, true);
   if (page === "messages" && id) return renderThread(ctx, id);
   if (id && (page === "rfqs" || page === "quotes")) return renderRfq(ctx, id, page);
   return renderRfqList(ctx, page);

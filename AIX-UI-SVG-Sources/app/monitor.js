@@ -1,9 +1,10 @@
 import { msg, errorText, markup, setText } from "./i18n.js";
-import { amount, buyerName, date, followOrders, orderStates, orderStatus, orderUsage, reservationLabels, short, status, supplierOrderCard, syncTime, timelineLabels } from "./orders.js";
+import { amount, buyerName, date, followOrders, orderStates, orderStatus, orderUsage, reservationLabels, short, status, supplierOrderCard, syncTime, timelineLabels, usageRows } from "./orders.js";
 
 const artwork = "prototype_screens/prototype_supplier_05_05_order_monitor.svg";
 const pageSize = 25;
 const slaLabels = { OUTAGE: msg("monitor.outage"), RECOVERY: msg("monitor.restored"), SLA_BREACH: msg("monitor.breach") };
+const confirmations = { BUYER: msg("event.buyer_confirmed"), SUPPLIER: msg("event.supplier_confirmed") };
 const stateColors = { FULFILLING: "#FF641A", DELIVERED: "#FF641A", ACCEPTED: "#2FB25B",
   COMPLETED: "#2FB25B", CANCELLED: "#888884", DISPUTED: "#A3361D" };
 function shorten(text, limit) {
@@ -146,7 +147,9 @@ function drawMonitor(ctx, panel, order) {
       <h2>${msg("monitor.health")}</h2>
       <p class="muted">${msg("monitor.unconnected")}</p>
       <h3>${msg("monitor.events")}</h3>
-      ${sla.length ? `<ul>${sla.map((event) => `<li>${escape(slaLabels[event.kind] ?? event.kind)} · ${escape(date(event.occurred_at))}</li>`).join("")}</ul>`
+      ${sla.length ? `<ol class="event-timeline" reversed>${sla.map((event) => `<li>
+        <strong>${escape(slaLabels[event.kind] ?? event.kind)}</strong>
+        <time datetime="${escape(event.occurred_at)}">${escape(date(event.occurred_at))}</time></li>`).join("")}</ol>`
         : `<p class="muted">${msg("monitor.no_sla")}</p>`}
     </section>` : ""}
     <section class="monitor-billing"><h2>${msg("nav.sales_billing")}</h2>
@@ -179,10 +182,18 @@ function drawMonitor(ctx, panel, order) {
         ${provisioning?.opened_at ? field(msg("monitor.provisioned_at"), date(provisioning.opened_at)) : ""}
       </dl>` : `<p class="muted">${msg("monitor.no_reservation")}</p>`}
     </section>` : ""}
+    ${order.market === "TOKEN_API" ? `<details class="panel monitor-usage">
+      <summary>${msg("usage.title")}</summary>
+      <p class="muted">${msg("usage.per_request", { note: msg("usage.summary") })}</p>
+      <ul data-model-usage></ul>
+    </details>` : ""}
     <section class="panel"><h2>${msg("monitor.recent")}</h2>
-      ${events.length ? `<ol>${events.map((event) => `<li>
-        ${escape(timelineLabels[event.action] ?? (event.action === "COMPUTE_SLA_EVENT" ? slaLabels[event.event_kind] : null) ?? msg("monitor.updated"))}
-        ${event.to_state ? `<strong>${escape(status(event.to_state))}</strong>` : ""}
+      ${events.length ? `<ol class="event-timeline" reversed>${events.map((event, index) => `<li>
+        <div class="event-heading"><strong>
+        ${escape((event.action === "contract.confirmed" ? confirmations[event.event_kind] : null)
+          ?? timelineLabels[event.action] ?? (event.action === "COMPUTE_SLA_EVENT" ? slaLabels[event.event_kind] : null) ?? msg("monitor.updated"))}</strong>
+        ${event.to_state ? `<span>${escape(status(event.to_state))}</span>` : ""}
+        ${index === 0 ? `<small>${msg("progress.latest")}</small>` : ""}</div>
         <time class="muted" datetime="${escape(event.created_at)}">${escape(date(event.created_at))}</time>
       </li>`).join("")}</ol>` : `<p class="muted">${msg("monitor.no_activity")}</p>`}
     </section>
@@ -194,8 +205,30 @@ async function renderDetail(ctx, path, id) {
   const url = `${path}/${encodeURIComponent(id)}`;
   let order = await ctx.api(url);
   const panel = await monitorBoard(ctx, order);
-  drawMonitor(ctx, panel, order);
-  async function refresh() {
+  async function loadUsage() {
+    const list = panel.querySelector(".monitor-usage[open] [data-model-usage]");
+    if (!list || list.hasAttribute("aria-busy")) return;
+    list.setAttribute("aria-busy", "true");
+    if (!list.children.length) markup(list, `<li>${msg("monitor.loading")}</li>`);
+    try {
+      const rows = await ctx.api(ctx.scoped("/usage/records", { order_id: id, limit: 200 }));
+      if (ctx.current() && list.isConnected) markup(list, usageRows(rows, ctx.escape));
+    } catch (error) {
+      if (ctx.current() && list.isConnected) markup(list, `<li role="alert">${ctx.escape(errorText(error))}</li>`);
+    } finally {
+      list.removeAttribute("aria-busy");
+    }
+  }
+  function draw() {
+    const expanded = panel.querySelector(".monitor-usage")?.open;
+    drawMonitor(ctx, panel, order);
+    const usage = panel.querySelector(".monitor-usage");
+    if (!usage) return;
+    usage.addEventListener("toggle", loadUsage);
+    if (expanded) usage.open = true;
+  }
+  draw();
+  async function refresh(manual = false) {
     if (!ctx.current() || panel.getAttribute("aria-busy") === "true") return;
     panel.setAttribute("aria-busy", "true");
     try {
@@ -203,8 +236,9 @@ async function renderDetail(ctx, path, id) {
       if (!ctx.current()) return;
       if (JSON.stringify(next) !== JSON.stringify(order)) {
         order = next;
-        drawMonitor(ctx, panel, order);
+        draw();
       } else {
+        if (manual) await loadUsage();
         panel.querySelector("[data-sync-error]").hidden = true;
         syncTime(panel);
       }
@@ -219,7 +253,7 @@ async function renderDetail(ctx, path, id) {
     }
   }
   panel.addEventListener("click", event => {
-    if (event.target.closest("[data-refresh]")) void refresh();
+    if (event.target.closest("[data-refresh]")) void refresh(true);
   });
   followOrders(ctx, panel, refresh);
 }
