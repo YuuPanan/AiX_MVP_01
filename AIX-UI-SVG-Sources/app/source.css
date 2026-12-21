@@ -43,11 +43,9 @@ button:disabled { cursor: wait; opacity: .6; }
 .workspace [data-language] { margin-left: 8px; }
 .auth-heading { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .workspace-links a:is(:hover, [aria-current]) { color: var(--accent-ink); }
-.wordmark { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; font-size: 1.45rem; font-weight: 850; letter-spacing: -.055em; }
-.wordmark::before {
-  content: ""; width: 1.15em; height: 1.05em; background: var(--accent); margin-right: .32em;
-  clip-path: polygon(0 100%, 40% 0, 62% 0, 100% 100%, 76% 100%, 51% 31%, 41% 57%, 52% 57%, 60% 77%, 33% 77%, 24% 100%);
-}
+.wordmark { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; font: 700 28px/1 Arial,sans-serif; letter-spacing: -.04em; }
+.workspace .wordmark { color: #111; }
+.wordmark span { color: var(--accent); }
 #notice { flex: none; max-height: 22vh; max-height: 22dvh; overflow-y: auto; margin-block: 0; }
 #content { flex: 1; min-height: 0; background: var(--paper); }
 .view, .board { height: 100%; }
@@ -131,7 +129,6 @@ body[data-page="auth"] :is(#content, #notice) { width: 100%; }
     padding: 7% 9% 12%; min-height: 100%;
     background: linear-gradient(180deg, #0c172655, transparent 38%, #08101cf5), url("/mobile/assets/list.jpg") center / cover;
   }
-  .auth-cover .wordmark { font-size: 1.85rem; }
   .auth-cover strong { font-size: clamp(1.6rem, 2.75vw, 3rem); }
   .auth-cover p { font-size: 1rem; margin-top: 14px; }
   .auth-form h1 { font-size: 2rem; }

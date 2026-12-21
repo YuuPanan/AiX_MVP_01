@@ -130,8 +130,16 @@ def home(page, mode):
         expect(page.locator("[data-search]")).to_be_visible()
 
 
+def check_wordmark(mark):
+    expect(mark).to_have_text("AIX")
+    expect(mark.locator("span")).to_have_text("X")
+    expect(mark.locator("span")).to_have_css("color", "rgb(255, 100, 26)")
+    assert mark.evaluate("el => getComputedStyle(el, '::before').content") == "none"
+
+
 def sign_in(page, entry, account, mode, code=None):
     page.goto(entry + ("#register" if code else "#login"))
+    check_wordmark(page.locator(".auth-cover .wordmark"))
     if code:
         page.get_by_text("使用已有账号接受邀请", exact=True).click()
     form = page.locator('form[data-auth="accept-invitation"]' if code else 'form[data-auth="login"]')
@@ -145,6 +153,7 @@ def sign_in(page, entry, account, mode, code=None):
     with page.expect_response("**/api/v1/auth/login") as login_response:
         submit.click()
     home(page, mode)
+    check_wordmark(page.locator(".workspace .wordmark"))
     return {"Authorization": "Bearer " + login_response.value.json()["access_token"]}
 
 

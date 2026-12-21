@@ -5,9 +5,7 @@ body[data-mode="supplier"] {
   background: var(--paper); font-family: Inter, Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 body[data-mode="supplier"] .workspace { background: var(--paper); }
-[data-mode="supplier"] .wordmark { font: 700 28px/1 Arial,sans-serif; letter-spacing: -.04em; color: #111; }
-[data-mode="supplier"] .wordmark::before { display: none; }
-[data-mode="supplier"] .wordmark span, .profile-cover span { color: var(--accent); }
+.profile-cover span { color: var(--accent); }
 [data-mode="supplier"] .nav-icon { flex: none; }
 [data-mode="supplier"] :is(.primary,.secondary) { border-radius: 14px; font-size: .9rem; }
 [data-mode="supplier"] .primary { background: #111; border-color: #111; color: white; }
