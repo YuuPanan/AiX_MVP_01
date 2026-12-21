@@ -206,11 +206,20 @@ class RFQDeclineInput(BaseModel):
     reason: Notes
 
 
+class QuoteFee(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: ShortText
+    purpose: Reference
+    amount: Fees
+
+
 class QuoteInput(BaseModel):
     unit_price: UnitPrice
     expires_at: AwareDatetime
     terms: Notes
-    tax_and_fees: Fees = Decimal("0.00")
+    tax_and_fees: Fees = ZERO
+    fee_items: list[QuoteFee] | None = None
 
 
 class QuoteView(BaseModel):
@@ -240,6 +249,10 @@ class OrderView(BaseModel):
     currency: str
     amount: Decimal
     created_at: datetime
+
+
+class OrderListItem(OrderView):
+    payment_pending_verification: bool
 
 
 class ContractInput(BaseModel):
@@ -385,6 +398,13 @@ class ImageStatementView(StatementView):
 
 
 BillingStatement = ImageStatementView | StatementView
+
+
+class StatementListItem(StatementView):
+    # Omit unset fields so legacy statement records still match the machine CSV exactly.
+    billed_images: int | None = None
+    image_usage_amount: Decimal | None = None
+    buyer_account_type: str | None = None
 
 
 class ComputeReservationSummary(BaseModel):
@@ -552,7 +572,8 @@ def quote_view(quote: Quote) -> QuoteView:
 
 
 def transaction_snapshot(product: Product, supplier: Supplier, buyer: Organization, seller: Organization,
-                         rfq: RFQ, payload: QuoteInput, evidence: SupplierEvidence) -> dict:
+                         rfq: RFQ, payload: QuoteInput, evidence: SupplierEvidence,
+                         subtotal: Decimal, fees: Decimal) -> dict:
     snapshot = {
         "product_id": product.id,
         "product_version": product.version,
@@ -566,7 +587,7 @@ def transaction_snapshot(product: Product, supplier: Supplier, buyer: Organizati
         "unit_price": str(payload.unit_price),
         "quantity": str(rfq.quantity),
         "currency": product.currency,
-        "tax_and_fees": str(payload.tax_and_fees),
+        "tax_and_fees": str(fees),
         "buyer_organization_id": buyer.id,
         "buyer_organization_name": buyer.name,
         "buyer_account_type": "PERSONAL" if buyer.personal_owner_id is not None else "COMPANY",
@@ -578,6 +599,13 @@ def transaction_snapshot(product: Product, supplier: Supplier, buyer: Organizati
         "requirements": rfq.requirements,
         "terms": payload.terms,
     }
+    # A missing key identifies a legacy aggregate. An empty list means explicitly no extra fees.
+    if payload.fee_items is not None:
+        snapshot["subtotal"] = str(subtotal)
+        snapshot["fee_items"] = [
+            {"name": row.name, "purpose": row.purpose, "amount": format(row.amount, ".2f")}
+            for row in payload.fee_items
+        ]
     if rfq.compute_schedule is not None:
         snapshot["compute_schedule"] = rfq.compute_schedule
     return snapshot
@@ -721,11 +749,16 @@ def issue_quote(rfq_id: str, payload: QuoteInput, db: DB, user: CurrentUser):
     with localcontext() as context:
         context.prec = 34
         subtotal = (payload.unit_price * rfq.quantity).quantize(CENT, rounding=ROUND_HALF_UP)
-    amount = subtotal + payload.tax_and_fees
+        fees = payload.tax_and_fees
+        if payload.fee_items is not None:
+            fees = sum((row.amount for row in payload.fee_items), ZERO).quantize(CENT)
+            if "tax_and_fees" in payload.model_fields_set and fees != payload.tax_and_fees:
+                raise HTTPException(422, "Quote fee total does not match the itemized fees")
+        amount = subtotal + fees
     if not Decimal("0") < amount < Decimal("1e21"):
         raise HTTPException(422, "Quote total is outside supported currency precision")
     quote = Quote(rfq_id=rfq.id, amount=amount, expires_at=payload.expires_at,
-                  snapshot=transaction_snapshot(product, supplier, buyer, seller, rfq, payload, evidence))
+                  snapshot=transaction_snapshot(product, supplier, buyer, seller, rfq, payload, evidence, subtotal, fees))
     rfq.state = "QUOTED"
     db.add(quote)
     db.flush()
@@ -850,16 +883,25 @@ def statement(
     return StatementView(**fields)
 
 
-@router.get("/orders", response_model=list[OrderView])
+def pending_receipt_amount():
+    # One pending receipt per order. Only its status is needed by the lists.
+    return select(PaymentReceipt.amount).where(
+        PaymentReceipt.order_id == Order.id, PaymentReceipt.state == "PENDING", Order.state == "PAYMENT_PENDING",
+    ).correlate(Order).scalar_subquery()
+
+
+@router.get("/orders", response_model=list[OrderListItem])
 def list_orders(db: DB, user: CurrentUser, organization_id: str | None = None, state: ShortText | None = None,
                 limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0)] = 0,
                 rfq_id: ShortText | None = None):
-    query = visible_to(select(Order), Order, user, organization_id)
+    query = visible_to(select(Order, pending_receipt_amount().is_not(None)), Order, user, organization_id)
     if rfq_id is not None:
         query = query.where(Order.rfq_id == rfq_id)
     if state is not None:
         query = query.where(Order.state == state)
-    return db.scalars(query.order_by(Order.created_at.desc(), Order.id).limit(limit).offset(offset)).all()
+    rows = db.execute(query.order_by(Order.created_at.desc(), Order.id).limit(limit).offset(offset))
+    return [{**OrderView.model_validate(order).model_dump(), "payment_pending_verification": pending}
+            for order, pending in rows]
 
 
 def compute_reservation_summary(db: Session, order: Order) -> ComputeReservationSummary | None:
@@ -1506,10 +1548,10 @@ def resolve_refund_capacity_review(order_id: str, refund_id: str, payload: Refun
     return refund
 
 
-@router.get("/billing/statements", response_model=list[BillingStatement])
+@router.get("/billing/statements", response_model=list[StatementListItem], response_model_exclude_unset=True)
 def billing_statements(db: DB, user: CurrentUser, organization_id: str | None = None,
                        limit: Annotated[int, Query(ge=1, le=100)] = 50,
-                       offset: Annotated[int, Query(ge=0)] = 0):
+                       offset: Annotated[int, Query(ge=0)] = 0, with_buyer_type: bool = False):
     if organization_id is not None and not user.is_operator:
         require_role(db, user, organization_id)
     page = visible_to(select(Order.id), Order, user, organization_id).order_by(
@@ -1531,5 +1573,10 @@ def billing_statements(db: DB, user: CurrentUser, organization_id: str | None = 
         _, _, _, refunds, _ = entries.setdefault(order.id, (order, payment, pending, [], totals))
         if refund is not None:
             refunds.append(refund)
-    return [statement(order, payment, refunds, pending, image_usage=totals)
-            for order, payment, pending, refunds, totals in entries.values()]
+    result = []
+    for order, payment, pending, refunds, totals in entries.values():
+        row = statement(order, payment, refunds, pending, image_usage=totals).model_dump()
+        if with_buyer_type:
+            row["buyer_account_type"] = order.snapshot.get("buyer_account_type")
+        result.append(row)
+    return result

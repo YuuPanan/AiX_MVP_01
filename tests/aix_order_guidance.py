@@ -17,8 +17,10 @@ def check(browser):
     page.route("**/*", lambda route: route.abort())
     page.route("http://127.0.0.1/", lambda route: route.fulfill(
         content_type="text/html", body='<main class="board-body"></main>'))
-    page.route("http://127.0.0.1/orders.js", lambda route: route.fulfill(
-        content_type="text/javascript", path=app / "orders.js"))
+    for module in ("orders.js", "i18n.js", "zh-CN.json", "en.json"):
+        page.route(f"http://127.0.0.1/{module}", lambda route: route.fulfill(
+            content_type="application/json" if route.request.url.endswith(".json") else "text/javascript",
+            path=app / route.request.url.rsplit("/", 1)[-1]))
     page.goto("http://127.0.0.1/")
     page.add_style_tag(path=app / "source.css")
     page.evaluate("""async art => {

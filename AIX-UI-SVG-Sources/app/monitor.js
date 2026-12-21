@@ -1,8 +1,9 @@
-import { amount, date, orderStates, reservationLabels, short, status, timelineLabels } from "./orders.js";
+import { msg, errorText, markup, setText } from "./i18n.js";
+import { amount, buyerName, date, followOrders, orderStates, orderStatus, orderUsage, reservationLabels, short, status, supplierOrderCard, syncTime, timelineLabels } from "./orders.js";
 
 const artwork = "prototype_screens/prototype_supplier_05_05_order_monitor.svg";
 const pageSize = 25;
-const slaLabels = { OUTAGE: "故障", RECOVERY: "已恢复", SLA_BREACH: "SLA 违约" };
+const slaLabels = { OUTAGE: msg("monitor.outage"), RECOVERY: msg("monitor.restored"), SLA_BREACH: msg("monitor.breach") };
 const stateColors = { FULFILLING: "#FF641A", DELIVERED: "#FF641A", ACCEPTED: "#2FB25B",
   COMPLETED: "#2FB25B", CANCELLED: "#888884", DISPUTED: "#A3361D" };
 function shorten(text, limit) {
@@ -11,49 +12,52 @@ function shorten(text, limit) {
 }
 
 async function monitorBoard(ctx, order) {
+  const fromOrders = order && ctx.supplierView.fromOrder === order.id;
+  const title = order ? msg("monitor.inspect") : msg("nav.fulfillment");
   const { svg, panel } = await ctx.mount(artwork, {
-    title: "履约监控", top: order ? 278 : 127, crop: 62, remove: ["Bottom Navigation"],
-    back: order ? "#monitor" : "#supply", backLabel: order ? "返回履约监控列表" : "返回供应工作台",
+    title, top: order ? 278 : 127, crop: 62, remove: ["Bottom Navigation"],
+    back: fromOrders ? "#orders" : order ? "#monitor" : "#supply",
+    backLabel: fromOrders ? msg("monitor.back_orders") : order ? msg("monitor.back") : msg("supplier.back"),
   });
   const source = svg.getElementById("05 Order Monitor Content");
   source.querySelector('text[x="22"][y="134"]')?.remove();
   const write = (y, value) => {
     const label = source.querySelector(`text[y="${y}"]`);
-    label.textContent = value;
+    setText(label, value);
     return label;
   };
-  write(132, "履约监控");
+  write(132, title);
   for (const element of [...source.children]) {
     if (Number(element.getAttribute("y")) >= (order ? 304 : 156) || (!order && element.localName === "circle")) element.remove();
   }
   if (order) {
-    write(184, `订单 ${short(order.id)}`);
+    write(184, msg("order.reference", { id: short(order.id) }));
     const name = write(216, shorten(order.product_name, 19));
     for (let limit = 18; limit > 0 && name.getComputedTextLength() > 206; limit--) {
       name.textContent = shorten(order.product_name, limit);
     }
-    write(244, `${shorten(order.buyer_name, 15)} · ${status(order.state)}`);
+    write(244, `${order.buyer_account_type === "PERSONAL" ? buyerName(order) : shorten(order.buyer_name, 15)} · ${orderStatus(order)}`);
     source.querySelector('circle[cy="215"]').setAttribute("fill", stateColors[order.state] ?? "#FF641A");
   }
   return panel;
 }
 
 async function renderList(ctx, path) {
+  ctx.supplierView.fromOrder = null;
   const panel = await monitorBoard(ctx);
   const { escape } = ctx;
-  panel.insertAdjacentHTML("beforeend", `<div class="stack">
-    <label>订单状态<select name="state"><option value="">全部状态</option>${
-      orderStates.map((state) => `<option value="${state}">${escape(status(state))}</option>`).join("")
-    }</select></label>
-    <div class="actions"><button type="button" class="secondary" data-refresh>刷新状态</button></div>
+  markup(panel, `<div class="stack">
+    <div class="monitor-controls"><label class="order-filter">${msg("order.status_label")}<select name="state"><option value="">${msg("order.all_states")}</option>${orderStates.map((state) => `<option value="${state}">${escape(status(state))}</option>`).join("")}</select></label>
+    <button type="button" class="secondary" data-refresh>${msg("monitor.refresh")}</button></div>
+    <small data-synced></small>
     <p role="status" data-status class="muted"></p>
     <p role="alert" class="notice" data-error hidden></p>
-    <section class="stack" aria-label="供应订单" data-list></section>
+    <section class="stack" aria-label="${msg("nav.supplier_orders")}" data-list></section>
     <div class="actions" data-pager hidden>
-      <button class="secondary" type="button" data-prev>上一页</button>
-      <button class="secondary" type="button" data-next>下一页</button>
+      <button class="secondary" type="button" data-prev>${msg("common.previous")}</button>
+      <button class="secondary" type="button" data-next>${msg("common.next")}</button>
     </div>
-  </div>`);
+  </div>`, "beforeend");
   const state = panel.querySelector("select");
   const refresh = panel.querySelector("[data-refresh]");
   const summary = panel.querySelector("[data-status]");
@@ -62,41 +66,43 @@ async function renderList(ctx, path) {
   const pager = panel.querySelector("[data-pager]");
   const previous = panel.querySelector("[data-prev]");
   const next = panel.querySelector("[data-next]");
-  let offset = 0;
+  const query = ctx.supplierView.monitor ??= { offset: 0, state: "" };
+  state.value = query.state;
+  let offset = query.offset;
   let sequence = 0;
 
-  async function load(newOffset = offset) {
+  let previousCards;
+  async function load(newOffset = offset, background = false) {
     const current = ++sequence;
     const paging = newOffset !== offset;
-    offset = newOffset;
+    query.offset = offset = newOffset;
+    query.state = state.value;
     const params = new URLSearchParams({ limit: pageSize + 1, offset });
     if (state.value) params.set("state", state.value);
     error.hidden = true;
-    summary.textContent = "正在读取订单…";
+    if (!background) setText(summary, msg("monitor.loading"));
     list.setAttribute("aria-busy", "true");
     refresh.disabled = previous.disabled = next.disabled = true;
     try {
       const rows = await ctx.api(`${path}?${params}`);
       if (current !== sequence) return;
       const orders = rows.slice(0, pageSize);
-      list.innerHTML = orders.map((order) => `<article class="record stack">
-        <h2>${escape(order.product_name)}</h2>
-        <p><strong>${escape(status(order.state))}</strong> · ${escape(order.buyer_name)}</p>
-        <p class="muted">订单 ${escape(short(order.id))} · ${escape(date(order.created_at))}</p>
-        <a class="secondary" href="#monitor/${encodeURIComponent(order.id)}">查看履约进度</a>
-        ${order.state === "FULFILLING" ? `<a class="primary" href="#orders/${encodeURIComponent(order.id)}">处理履约</a>` : ""}
-      </article>`).join("");
-      summary.textContent = orders.length ? `第 ${offset / pageSize + 1} 页 · 本页 ${orders.length} 笔订单` : "本页暂无符合条件的供应订单。";
+      const cards = orders.map(order => supplierOrderCard(order, escape, true)).join("");
+      if (!background || previousCards !== cards) markup(list, cards);
+      previousCards = cards;
+      syncTime(panel);
+      setText(summary, orders.length ? msg("monitor.page", { page: offset / pageSize + 1, count: orders.length }) : msg("monitor.empty"));
       pager.hidden = !offset && rows.length <= pageSize;
       previous.disabled = !offset;
       next.disabled = rows.length <= pageSize;
       if (paging) summary.scrollIntoView({ block: "start" });
     } catch (failure) {
       if (current !== sequence) return;
+      previousCards = null;
       list.replaceChildren();
       pager.hidden = true;
       summary.textContent = "";
-      error.textContent = failure.message;
+      setText(error, errorText(failure));
       error.hidden = false;
     } finally {
       if (current === sequence) {
@@ -110,57 +116,112 @@ async function renderList(ctx, path) {
   refresh.addEventListener("click", () => { void load(); });
   previous.addEventListener("click", () => { void load(offset - pageSize); });
   next.addEventListener("click", () => { void load(offset + pageSize); });
-  await load(0);
+  list.addEventListener("click", event => {
+    const link = event.target.closest(".inspect-order");
+    if (link) query.selected = link.closest("article").dataset.orderId;
+  });
+  await load();
+  if (query.selected) {
+    list.querySelector(`[data-order-id="${CSS.escape(query.selected)}"]`)?.scrollIntoView({ block: "nearest" });
+    query.selected = null;
+  }
+  followOrders(ctx, panel, () => load(offset, true));
+}
+
+function drawMonitor(ctx, panel, order) {
+  const { escape } = ctx;
+  const { events, provisioning, reservation, compute_schedule: planned, sla_events: sla, statement } = order;
+  const field = (label, value) => `<dt>${label}</dt><dd>${escape(value)}</dd>`;
+  markup(panel, `<div class="stack monitor-detail">
+    <section class="monitor-current" data-monitor-id="${escape(order.id)}" aria-label="${msg("monitor.current")}">
+      <div class="monitor-identity">
+        <small>${msg("monitor.reference")} <code>${escape(order.id)}</code></small>
+        <h2>${escape(order.product_name)}</h2>
+        <p>${msg("monitor.buyer", { buyer: buyerName(order), id: short(order.id) })}</p>
+        <p role="status"><i data-state="${escape(order.state)}" aria-hidden="true"></i>${escape(orderStatus(order))}</p>
+      </div>
+      ${orderUsage(order, escape)}
+    </section>
+    ${order.market === "COMPUTE" ? `<section class="panel monitor-health">
+      <h2>${msg("monitor.health")}</h2>
+      <p class="muted">${msg("monitor.unconnected")}</p>
+      <h3>${msg("monitor.events")}</h3>
+      ${sla.length ? `<ul>${sla.map((event) => `<li>${escape(slaLabels[event.kind] ?? event.kind)} · ${escape(date(event.occurred_at))}</li>`).join("")}</ul>`
+        : `<p class="muted">${msg("monitor.no_sla")}</p>`}
+    </section>` : ""}
+    <section class="monitor-billing"><h2>${msg("nav.sales_billing")}</h2>
+      <dl>
+        ${field(msg("billing.total"), amount(statement.amount, statement.currency))}
+        ${field(msg("billing.verified_payments"), amount(statement.verified_paid, statement.currency))}
+        ${field(msg("billing.payment_status"), status(statement.payment_status))}
+        ${field(msg("billing.verified_refunds"), amount(statement.verified_refunded, statement.currency))}
+      </dl>
+    </section>
+    <div class="actions monitor-contact"><a class="primary" href="#messages/${encodeURIComponent(order.rfq_id)}">${msg("monitor.contact")}</a></div>
+    <div class="monitor-tools">
+      <small data-synced></small>
+      <button type="button" class="secondary" data-refresh>${msg("monitor.refresh")}</button>
+      <a class="secondary" href="#orders/${encodeURIComponent(order.id)}">${msg("monitor.details")}</a>
+      <p role="alert" hidden data-sync-error></p>
+    </div>
+    ${order.market === "COMPUTE" ? `<section class="panel monitor-resources">
+      <h2>${msg("monitor.resources")}</h2>
+      ${!provisioning && !reservation && planned ? `<dl>
+        ${field(msg("product.count"), planned.gpu_count)}
+        ${field(msg("monitor.planned"), msg("time.range", { start: date(planned.starts_at), end: date(planned.ends_at) }))}
+      </dl>` : ""}
+      ${reservation || provisioning ? `<dl>
+        ${reservation ? field(msg("monitor.reservation"), reservationLabels[reservation.status] ?? reservation.status) : ""}
+        ${field(msg("product.count"), provisioning?.gpu_count ?? reservation.gpu_count)}
+        ${field(msg("monitor.period"), msg("time.range", { start: date(provisioning?.starts_at ?? reservation.starts_at), end: date(provisioning?.ends_at ?? reservation.ends_at) }))}
+        ${reservation?.status === "HELD" ? field(msg("monitor.held_until"), date(reservation.expires_at)) : ""}
+        ${provisioning ? field(msg("unit.instance"), provisioning.instance_reference) : ""}
+        ${provisioning?.opened_at ? field(msg("monitor.provisioned_at"), date(provisioning.opened_at)) : ""}
+      </dl>` : `<p class="muted">${msg("monitor.no_reservation")}</p>`}
+    </section>` : ""}
+    <section class="panel"><h2>${msg("monitor.recent")}</h2>
+      ${events.length ? `<ol>${events.map((event) => `<li>
+        ${escape(timelineLabels[event.action] ?? (event.action === "COMPUTE_SLA_EVENT" ? slaLabels[event.event_kind] : null) ?? msg("monitor.updated"))}
+        ${event.to_state ? `<strong>${escape(status(event.to_state))}</strong>` : ""}
+        <time class="muted" datetime="${escape(event.created_at)}">${escape(date(event.created_at))}</time>
+      </li>`).join("")}</ol>` : `<p class="muted">${msg("monitor.no_activity")}</p>`}
+    </section>
+  </div>`);
+  syncTime(panel);
 }
 
 async function renderDetail(ctx, path, id) {
-  const order = await ctx.api(`${path}/${encodeURIComponent(id)}`);
+  const url = `${path}/${encodeURIComponent(id)}`;
+  let order = await ctx.api(url);
   const panel = await monitorBoard(ctx, order);
-  const { escape } = ctx;
-  const { events, provisioning, reservation, sla_events: sla, statement } = order;
-  const field = (label, value) => `<dt>${label}</dt><dd>${escape(value)}</dd>`;
-  panel.insertAdjacentHTML("beforeend", `<div class="stack">
-    <section class="panel" aria-label="当前订单状态">
-      <h2>${escape(order.product_name)}</h2>
-      <p class="muted">采购方 ${escape(order.buyer_name)} · 订单 ${escape(short(order.id))}</p>
-      <p role="status"><strong>${escape(status(order.state))}</strong></p>
-      <div class="actions">
-        <button type="button" class="secondary" data-refresh>刷新状态</button>
-        <a class="secondary" href="#orders/${encodeURIComponent(order.id)}">查看订单详情</a>
-      </div>
-    </section>
-    ${order.market === "COMPUTE" ? `<section class="panel">
-      <h2>资源与 SLA</h2>
-      ${reservation || provisioning ? `<dl>
-        ${reservation ? field("算力预留", reservationLabels[reservation.status] ?? reservation.status) : ""}
-        ${field("GPU 数量", provisioning?.gpu_count ?? reservation.gpu_count)}
-        ${field("服务时间", `${date(provisioning?.starts_at ?? reservation.starts_at)} 至 ${date(provisioning?.ends_at ?? reservation.ends_at)}`)}
-        ${reservation?.status === "HELD" ? field("预留有效期", date(reservation.expires_at)) : ""}
-        ${provisioning ? field("实例", provisioning.instance_reference) : ""}
-        ${provisioning?.opened_at ? field("实际开通时间", date(provisioning.opened_at)) : ""}
-      </dl>` : '<p class="muted">暂无预留或开通记录。</p>'}
-      <h3>SLA 事件</h3>
-      ${sla.length ? `<ul>${sla.map((event) => `<li>${escape(slaLabels[event.kind] ?? event.kind)} · ${escape(date(event.occurred_at))}</li>`).join("")}</ul>`
-        : '<p class="muted">暂无 SLA 事件。</p>'}
-    </section>` : ""}
-    <section class="panel"><h2>供应账单</h2>
-      <dl>
-        ${field("订单金额", amount(statement.amount, statement.currency))}
-        ${field("付款状态", status(statement.payment_status))}
-        ${field("已核验收款", amount(statement.verified_paid, statement.currency))}
-        ${field("已核验退款", amount(statement.verified_refunded, statement.currency))}
-      </dl>
-    </section>
-    <div class="actions"><a class="primary" href="#messages/${encodeURIComponent(order.rfq_id)}">联系买家</a></div>
-    <section class="panel"><h2>最近订单动态</h2>
-      ${events.length ? `<ol>${events.map((event) => `<li>
-        ${escape(timelineLabels[event.action] ?? (event.action === "COMPUTE_SLA_EVENT" ? slaLabels[event.event_kind] : null) ?? "订单记录已更新")}
-        ${event.to_state ? `<strong>${escape(status(event.to_state))}</strong>` : ""}
-        <time class="muted" datetime="${escape(event.created_at)}">${escape(date(event.created_at))}</time>
-      </li>`).join("")}</ol>` : '<p class="muted">暂无订单动态。</p>'}
-    </section>
-  </div>`);
-  panel.querySelector("[data-refresh]").addEventListener("click", () => { void ctx.refresh(); });
+  drawMonitor(ctx, panel, order);
+  async function refresh() {
+    if (!ctx.current() || panel.getAttribute("aria-busy") === "true") return;
+    panel.setAttribute("aria-busy", "true");
+    try {
+      const next = await ctx.api(url);
+      if (!ctx.current()) return;
+      if (JSON.stringify(next) !== JSON.stringify(order)) {
+        order = next;
+        drawMonitor(ctx, panel, order);
+      } else {
+        panel.querySelector("[data-sync-error]").hidden = true;
+        syncTime(panel);
+      }
+    } catch (error) {
+      if (!ctx.current()) return;
+      if ([403, 404].includes(error.status)) return ctx.refresh();
+      const alert = panel.querySelector("[data-sync-error]");
+      setText(alert, errorText(error));
+      alert.hidden = false;
+    } finally {
+      panel.removeAttribute("aria-busy");
+    }
+  }
+  panel.addEventListener("click", event => {
+    if (event.target.closest("[data-refresh]")) void refresh();
+  });
+  followOrders(ctx, panel, refresh);
 }
 
 export async function renderMonitor(ctx, id) {

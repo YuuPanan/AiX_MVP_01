@@ -138,6 +138,11 @@ def accepted(client, path, buyer, subject, title, account_type):
     statements = request(client, "GET", "/billing/statements", buyer, params=scope).json()
     statement, = [record for record in statements if record["order_id"] == order["id"]]
     assert statement == detail["statement"] and statement["buyer_title"] == title
+    display = request(client, "GET", "/billing/statements", buyer, params={**scope, "with_buyer_type": True}).json()
+    row, = [record for record in display if record["order_id"] == order["id"]]
+    assert row.pop("buyer_account_type") == account_type and row == statement
+    thread = request(client, "GET", f"/rfqs/{order['rfq_id']}/messages", buyer, params=scope).json()
+    assert thread["personal_buyer"] == (account_type == "PERSONAL")
     return order
 
 

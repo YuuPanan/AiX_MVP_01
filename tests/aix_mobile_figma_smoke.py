@@ -128,6 +128,8 @@ async def fixture(part:str, request:Request):
     if part==f"organizations/{current[account]['organization_id']}/supplier-overview":
         return {"active_orders":0,"pending_quotes":0,"completed_orders":0,"published_products":0,
                 "as_of":"2026-12-20T12:00:00Z","resources":[]}
+    if part==f"organizations/{current[account]['organization_id']}/supplier-analytics":
+        return {"start":"2026-11-21","as_of":"2026-12-20T12:00:00Z","series":[]}
     if part in ("orders", f"organizations/{qa_id}/supplier-orders"): return []
     if part==f"organizations/{qa_id}/supplier-notifications":
         return {"items":[],"next_before_id":None}
@@ -235,7 +237,13 @@ try:
         expect(page.locator("[data-quote-estimate]")).to_have_text("100.8 USD")
         page.locator("textarea[name=requirements]").fill("QA only")
         page.get_by_role("button",name="提交询价").click()
-        expect(page.get_by_text("QA mock rejection")).to_be_visible()
+        expect(page.get_by_role("alert")).to_have_text("请求失败（422）")
+        expect(page.get_by_text("QA mock rejection")).to_have_count(0)
+        page.locator("button[data-language]").click()
+        expect(page.get_by_role("alert")).to_have_text("Request failed (422)")
+        expect(page.locator("textarea[name=requirements]")).to_have_value("QA only")
+        page.locator("button[data-language]").click()
+        assert len(calls)==1
         page.get_by_role("button",name="提交询价").click()
         expect(page).to_have_url(origin+f"/mobile/#rfqs/{rfq_id}")
         actual=calls[-1]
@@ -251,7 +259,8 @@ try:
             if active == "supply":
                 expect(tab.locator(".workspace .wordmark")).to_have_attribute("href", "#supply")
             expect(selected).to_have_count(1)
-            parent = {"quotes": "rfqs", "monitor": "orders"}.get(active, active)
+            mobile_supplier = "/mobile/" in tab.url and tab.locator("body").get_attribute("data-mode") == "supplier"
+            parent = active if mobile_supplier else {"quotes": "rfqs", "monitor": "orders"}.get(active, active)
             expect(selected).to_have_attribute("href", "#" + parent)
             profile = tab.locator('.workspace a[href="#profile"]')
             expect(profile).to_have_accessible_name("个人")
@@ -263,7 +272,8 @@ try:
             assert nav.locator("a").evaluate_all("""links => links.every(link => {
                 const icon = link.querySelector('svg.nav-icon');
                 return icon && icon.getAttribute('aria-hidden') === 'true' &&
-                    icon.getBoundingClientRect().width === 18 && getComputedStyle(icon).stroke === getComputedStyle(link).color;
+                    (icon.querySelector("use") ? icon.getBoundingClientRect().width === 21 && icon.getBBox().width > 0 :
+                      icon.getBoundingClientRect().width === 18 && getComputedStyle(icon).stroke === getComputedStyle(link).color);
             })""")
             assert tab.locator('#content svg g[id="Status_Bar"], #content svg g[id="Status Bar"]').count() == 0
             return nav
@@ -394,16 +404,23 @@ try:
             expect(tab.locator("[data-invitation]")).to_be_empty()
             tab.locator("[data-workspace]").select_option(qa_id + ":supplier")
             nav = check_nav(tab, "supply")
+            expect(tab.locator(".analysis-totals")).to_contain_text("此时段无新建订单（0 笔）")
+            tab.locator("[data-metric=usage]").click()
+            expect(tab.locator(".analysis-totals")).to_contain_text("暂无已确认用量")
             shortcuts = tab.locator(".supplier-shortcuts").get_by_role("link")
-            expect(shortcuts).to_have_text(["商品与资质", "收到的询价", "报价", "供应订单", "履约", "供应账单"])
+            expect(shortcuts).to_have_text(["收到的询价", "供应订单", "商品与资质", "经营分析"])
             assert shortcuts.evaluate_all("links => links.map(link => link.hash)") == [
-                "#supply/products", "#rfqs", "#quotes", "#orders", "#monitor", "#wallet",
+                "#rfqs", "#orders", "#supply/products", "#supply/analytics",
             ]
-            expect(nav.locator("a")).to_have_text(["工作台", "询价报价", "订单履约", "供应账单"])
+            assert tab.locator(".dashboard-links a").evaluate_all("links => links.map(link => link.hash)") == [
+                "#quotes", "#monitor", "#wallet",
+            ]
+            expect(nav.locator("a")).to_have_text(["首页", "监控", "通知", "消息", "个人"] if mobile else
+                                                ["工作台", "询价报价", "订单履约", "供应账单"])
             for shortcut in shortcuts.all():
                 expect(shortcut).to_be_visible()
             check_phone_layout(tab, source=not mobile)
-            shortcuts.and_(tab.locator('a[href="#monitor"]')).click()
+            tab.locator('.dashboard-links a[href="#monitor"]').click()
             expect(tab.get_by_text("本页暂无符合条件的供应订单。", exact=True)).to_be_visible()
             check_nav(tab, "monitor")
             tab.locator('.workspace a[href="#notifications"]').click()

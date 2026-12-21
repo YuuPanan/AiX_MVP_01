@@ -1,4 +1,8 @@
-import { bindEstimate, marketComparison, mobileMarket, mobileProduct, price, productSpecs, quoteCents, searchMarket, showCover } from "./mobile-trade.js";
+import { msg, errorText, markup, setLabel, setText, dateText, decimal, amount } from "./i18n.js";
+import { bindEstimate, fixedDigits, marketComparison, mobileMarket, mobileProduct, price, productSpecs, quoteCents, searchMarket, showCover } from "./mobile-trade.js";
+import { buyerName, quoteBreakdown, usageUnits as units } from "./orders.js";
+import { buyerAvatar, renderSupplierInbox } from "./notifications.js";
+import { bindStatusFilters, statusFilters, supplierIcon } from "./supplier-ui.js";
 
 const marketplace = "aix_buyer_region_filtered_marketplace.svg";
 const productScreen = "aix_product_details_reviews_unified.svg";
@@ -6,39 +10,29 @@ const rfqListScreen = "prototype_screens/prototype_quote_01_phone_01_quote_reque
 const rfqDetailScreen = "prototype_screens/prototype_quote_02_phone_02_review_quote.svg";
 const threadListScreen = "aix_supplier_messages_unified.svg";
 const threadScreen = "aix_supplier_buyer_chat_unified.svg";
-const rfqStates = { SUBMITTED: "待报价", QUOTED: "已报价", ACCEPTED: "已生成订单", REJECTED: "已拒绝" };
-const quoteStates = { SENT: "待确认", ACCEPTED: "已确认", DECLINED: "已关闭", EXPIRED: "已过期" };
-const units = {
-  GPU_HOUR: "GPU 小时", INSTANCE: "实例", RESERVATION: "预留周期", SERVICE: "服务",
-  INPUT_TOKEN: "输入 Token", OUTPUT_TOKEN: "输出 Token", TOKEN: "Token", REQUEST: "次调用",
-  IMAGE: "张图片", SECOND: "秒",
-};
+const rfqStates = { SUBMITTED: msg("rfq.status.submitted"), QUOTED: msg("rfq.status.quoted"), ACCEPTED: msg("rfq.status.accepted"), REJECTED: msg("rfq.status.declined") };
+const quoteStates = { SENT: msg("quote.status.sent"), ACCEPTED: msg("quote.status.accepted"), DECLINED: msg("quote.status.closed"), EXPIRED: msg("quote.status.expired") };
 const discrete = new Set(["TOKEN", "INPUT_TOKEN", "OUTPUT_TOKEN", "IMAGE", "REQUEST", "INSTANCE"]);
-const displayTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
-const trustTime = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "UTC", year: "numeric", month: "short", day: "numeric",
-  hour: "2-digit", minute: "2-digit", timeZoneName: "short",
-});
 const trustMetricLabels = {
-  token_attempts: "调用尝试", token_successes: "成功调用", token_errors: "调用错误",
-  token_timeouts: "调用超时", token_unknown: "未决调用", token_success_rate: "调用成功率",
-  token_success_p95_ms: "成功调用 P95 耗时（毫秒）",
-  token_interruptions: "流式中断", token_stream_headers_p95_ms: "流式响应头 P95（毫秒）",
-  token_stream_first_content_p95_ms: "流式首段文本 P95（毫秒）",
-  compute_opening_orders: "纳入开通统计的订单", compute_opened_orders: "已登记开通订单",
-  compute_opening_rate: "开通登记率", compute_accepted_orders: "已验收订单", compute_capacity_reviews: "容量复核",
-  compute_outages: "服务中断", compute_sla_breaches: "SLA 未达标", compute_recoveries: "服务恢复",
+  token_attempts: msg("trust.metric.token_attempts"), token_successes: msg("trust.metric.token_successes"), token_errors: msg("trust.metric.token_errors"),
+  token_timeouts: msg("trust.metric.token_timeouts"), token_unknown: msg("trust.metric.token_unknown"), token_success_rate: msg("trust.metric.token_success_rate"),
+  token_success_p95_ms: msg("trust.metric.token_success_p95_ms"),
+  token_interruptions: msg("trust.metric.token_interruptions"), token_stream_headers_p95_ms: msg("trust.metric.token_stream_headers_p95_ms"),
+  token_stream_first_content_p95_ms: msg("trust.metric.token_stream_first_content_p95_ms"),
+  compute_opening_orders: msg("trust.metric.compute_opening_orders"), compute_opened_orders: msg("trust.metric.compute_opened_orders"),
+  compute_opening_rate: msg("trust.metric.compute_opening_rate"), compute_accepted_orders: msg("trust.metric.compute_accepted_orders"), compute_capacity_reviews: msg("trust.metric.compute_capacity_reviews"),
+  compute_outages: msg("trust.metric.compute_outages"), compute_sla_breaches: msg("trust.metric.compute_sla_breaches"), compute_recoveries: msg("trust.metric.compute_recoveries"),
 };
 const trustEvidenceKinds = {
-  TOKEN_AUTHORIZATION: "模型调用与分销授权", COMPUTE_RIGHTS: "算力资源权属", BENCHMARK: "算力基准",
-  GPU_POOL_OWNERSHIP: "GPU 资源池权属", GPU_POOL_BENCHMARK: "GPU 资源池基准",
+  TOKEN_AUTHORIZATION: msg("trust.authorization"), COMPUTE_RIGHTS: msg("trust.ownership"), BENCHMARK: msg("trust.benchmark"),
+  GPU_POOL_OWNERSHIP: msg("trust.pool_ownership"), GPU_POOL_BENCHMARK: msg("trust.pool_benchmark"),
 };
-const trustEvidenceStates = { ACTIVE: "有效", EXPIRED: "已过期", REVOKED: "已撤销" };
-const trustSampleUnits = { gateway_attempt: "次网关尝试", order_and_event: "条订单或事件" };
+const trustEvidenceStates = { ACTIVE: msg("trust.active"), EXPIRED: msg("quote.status.expired"), REVOKED: msg("evidence.revoked") };
+const trustSampleUnits = { gateway_attempt: msg("trust.sample_attempts"), order_and_event: msg("trust.sample_orders") };
 const pageSize = 25;
 const itemId = encodeURIComponent;
-const time = (value) => displayTime.format(new Date(value));
-const money = (value, currency) => `${price(value)} ${currency}`;
+const time = (value) => dateText(value);
+const money = (value, currency) => amount(price(value), currency);
 const post = (ctx, path, body) => ctx.api(path, { method: "POST", body });
 
 function localTime(hoursAhead) {
@@ -48,7 +42,7 @@ function localTime(hoursAhead) {
 
 function isoTime(value) {
   const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) throw new Error("请选择有效的日期和时间。");
+  if (!Number.isFinite(date.getTime())) throw new Error(msg("error.date_time"));
   return date.toISOString();
 }
 
@@ -63,10 +57,10 @@ async function optionalProduct(ctx, id) {
 
 function pager(offset, count) {
   if (!offset && count <= pageSize) return "";
-  return `<form class="row" aria-label="分页" data-pager>
-    <button type="submit" class="secondary" name="offset" value="${offset - pageSize}" ${offset ? "" : "disabled"}>上一页</button>
-    <span>第 ${1 + offset / pageSize} 页</span>
-    <button type="submit" class="secondary" name="offset" value="${offset + pageSize}" ${count <= pageSize ? "disabled" : ""}>下一页</button>
+  return `<form class="row" aria-label="${msg("common.pagination")}" data-pager>
+    <button type="submit" class="secondary" name="offset" value="${offset - pageSize}" ${offset ? "" : "disabled"}>${msg("common.previous")}</button>
+    <span>${msg("common.page", { page: 1 + offset / pageSize })}</span>
+    <button type="submit" class="secondary" name="offset" value="${offset + pageSize}" ${count <= pageSize ? "disabled" : ""}>${msg("common.next")}</button>
   </form>`;
 }
 
@@ -100,27 +94,27 @@ function marketArtwork(svg) {
 
 function boardLabel(svg, original, label) {
   const node = Array.from(svg.querySelectorAll("text")).find((text) => text.textContent === original);
-  if (node) node.textContent = label;
+  if (node) setText(node, label);
 }
 
 async function renderMarket(ctx) {
   const escape = ctx.escape;
   const { header, panel, svg } = await ctx.mount(marketplace, {
-    title: "采购市场", top: 101,
+    title: msg("market.heading"), top: 101,
     remove: ["Search_Field", "Region_Context", "Product_US_Compute_Hub"],
   });
-  boardLabel(svg, "Compute Marketplace", "采购市场");
+  boardLabel(svg, "Compute Marketplace", msg("market.heading"));
   const illustration = marketArtwork(svg);
-  panel.insertAdjacentHTML("beforeend", `<form data-search class="stack">
+  markup(panel, `<form data-search class="stack">
     <div class="market-search">
-      <label><span class="sr-only">搜索商品、型号或供应商</span><input type="search" name="q" maxlength="120" enterkeyhint="search" placeholder="搜索商品、型号或供应商"></label>
-      <button class="primary" type="submit">搜索</button>
+      <label><span class="sr-only">${msg("market.search_hint")}</span><input type="search" name="q" maxlength="120" enterkeyhint="search" placeholder="${msg("market.search_hint")}"></label>
+      <button class="primary" type="submit">${msg("market.search")}</button>
     </div>
-    <label><span class="sr-only">商品市场</span><select name="market"><option value="COMPUTE">GPU 算力</option><option value="TOKEN_API">模型 API</option></select></label>
-    <details><summary><span>地区和规格</span> · 价格筛选</summary></details>
+    <label><span class="sr-only">${msg("market.selector")}</span><select name="market"><option value="COMPUTE">${msg("market.gpu")}</option><option value="TOKEN_API">${msg("market.model_api")}</option></select></label>
+    <details><summary><span>${msg("market.filters")}</span> ${msg("market.filter_price")}</summary></details>
   </form>
-  <section aria-label="商品比较" data-compare hidden></section>
-  <section data-products class="stack" aria-label="搜索结果"></section>`);
+  <section aria-label="${msg("market.compare")}" data-compare hidden></section>
+  <section data-products class="stack" aria-label="${msg("market.search_results")}"></section>`, "beforeend");
   const comparison = marketComparison(ctx, panel);
   const search = panel.querySelector("[data-search]");
   const results = panel.querySelector("[data-products]");
@@ -129,7 +123,7 @@ async function renderMarket(ctx) {
   const expand = document.createElement("button");
   expand.type = "button";
   expand.className = "secondary";
-  expand.setAttribute("aria-label", "地区和规格筛选");
+  setLabel(expand, "aria-label", msg("market.filter_label"));
   expand.innerHTML = '<svg viewBox="339 61 24 24" width="24" height="24" aria-hidden="true"></svg>';
   expand.firstElementChild.append(svg.querySelector('[id="Header"] g'));
   expand.setAttribute("aria-expanded", "false");
@@ -141,7 +135,7 @@ async function renderMarket(ctx) {
   });
   header.append(expand);
   return searchMarket(ctx, search, results, (items, offset, changePage) => {
-    results.innerHTML = `<p role="status" class="muted">${items.length ? `本页 ${Math.min(items.length, pageSize)} 件商品` : "暂无匹配商品。"}</p>
+    markup(results, `<p role="status" class="muted">${items.length ? msg("market.results", { count: Math.min(items.length, pageSize) }) : msg("market.no_match")}</p>
       ${items.slice(0, pageSize).map((product) => `<article class="record product-card">
         <div class="row" data-product-item>
           <div><h3>${escape(product.name)}</h3>
@@ -152,9 +146,9 @@ async function renderMarket(ctx) {
         <p class="muted">${escape(product.service_region)} · ${escape(product.supplier_name)}</p>
         <div class="actions">
           <button type="button" class="secondary" data-compare-id="${escape(product.id)}"></button>
-          <a class="primary" href="#product/${itemId(product.id)}" aria-label="查看详情：${escape(product.name)}">查看详情</a>
+          <a class="primary" href="#product/${itemId(product.id)}" aria-label="${msg("market.product_link", { name: product.name })}">${msg("market.details")}</a>
         </div>
-      </article>`).join("")}${pager(offset, items.length)}`;
+      </article>`).join("")}${pager(offset, items.length)}`);
     results.querySelectorAll("[data-product-item]").forEach((card, i) => {
       const placeholder = illustration.cloneNode(true);
       card.prepend(placeholder);
@@ -168,9 +162,9 @@ async function renderMarket(ctx) {
 function productSpec(product) {
   const spec = product.specification;
   return product.market === "COMPUTE" ? [
-    ["GPU 型号", spec.gpu_model], ["GPU 规格", `${spec.gpu_count} 卡 · ${spec.vram_gb} GB / 卡`],
-    ["物理部署地区", spec.physical_region],
-  ] : [[spec.api_type === "IMAGE" ? "图片模型" : "模型", spec.model], ["模型版本", spec.model_version]];
+    [msg("product.gpu_model"), spec.gpu_model], [msg("product.gpu_specs"), msg("product.gpu_summary", { count: spec.gpu_count, memory: spec.vram_gb })],
+    [msg("product.physical_region"), spec.physical_region],
+  ] : [[spec.api_type === "IMAGE" ? msg("product.image_model") : msg("product.model"), spec.model], [msg("product.version"), spec.model_version]];
 }
 
 async function renderTrust(ctx, panel, productId) {
@@ -178,31 +172,31 @@ async function renderTrust(ctx, panel, productId) {
   try {
     const trust = await ctx.api(`/products/${itemId(productId)}/trust`);
     const escape = ctx.escape;
-    const stamp = (value) => value ? trustTime.format(new Date(value)) : "—";
-    body.innerHTML = `
-      <p><strong>${trust.status === "Observed" ? "已有观测记录" : "Insufficient Data"}</strong> · 样本 ${escape(trust.sample_count)} ${escape(trustSampleUnits[trust.sample_unit] ?? "")}</p>
-      <p class="muted">商品版本 ${escape(trust.product_version)} · 近 ${escape(trust.window.days)} 天<br>
-        ${escape(stamp(trust.window.start))} 至 ${escape(stamp(trust.window.end))}</p>
-      <p class="muted">最近记录更新 ${escape(stamp(trust.updated_at))}</p>
-      <section><h3>核验证据</h3>
+    const stamp = (value) => value ? dateText(value, "utc") : "—";
+    markup(body, `
+      <p><strong>${trust.status === "Observed" ? msg("trust.observed") : msg("trust.insufficient")}</strong> ${msg("trust.sample", { count: trust.sample_count, unit: trustSampleUnits[trust.sample_unit] ?? "" })}</p>
+      <p class="muted">${msg("trust.product_window", { version: trust.product_version, days: trust.window.days })}<br>
+        ${msg("time.range", { start: stamp(trust.window.start), end: stamp(trust.window.end) })}</p>
+      <p class="muted">${msg("trust.updated", { time: stamp(trust.updated_at) })}</p>
+      <section><h3>${msg("trust.evidence")}</h3>
         ${trust.evidence.map((item) => `<p>${escape(trustEvidenceKinds[item.kind] ?? item.kind)} · ${escape(trustEvidenceStates[item.status])}<br>
-          <small>核验 ${escape(stamp(item.reviewed_at))} · 有效至 ${escape(stamp(item.valid_until))}</small></p>`).join("") || '<p class="muted">暂无可公开的核验证据。</p>'}
+          <small>${msg("trust.verification", { reviewed: stamp(item.reviewed_at), expiry: stamp(item.valid_until) })}</small></p>`).join("") || `<p class="muted">${msg("trust.empty")}</p>`}
       </section>
-      <section><h3>服务指标</h3><dl>${trust.metrics.map((metric) => {
+      <section><h3>${msg("trust.metrics")}</h3><dl>${trust.metrics.map((metric) => {
         const unit = metric.key.endsWith("_rate") ? "%" : "";
-        const value = metric.value == null ? "Insufficient Data" : `${metric.value}${unit}`;
+        const value = metric.value == null ? msg("trust.insufficient") : `${metric.value}${unit}`;
         return `<div><dt>${escape(trustMetricLabels[metric.key] ?? metric.key)}</dt>
-          <dd>${escape(value)} · 样本 ${escape(metric.sample_count)}<br><small>${escape(metric.definition)}</small></dd></div>`;
-      }).join("")}</dl></section>`;
+          <dd>${msg("trust.metric_sample", { value, count: metric.sample_count })}<br><small>${msg("trust.definition." + metric.key)}</small></dd></div>`;
+      }).join("")}</dl></section>`);
   } catch {
-    body.innerHTML = '<p role="alert">暂时无法读取服务指标，请刷新商品详情后重试。</p>';
+    markup(body, `<p role="alert">${msg("trust.failed")}</p>`);
   }
 }
 
 async function renderProduct(ctx, id) {
   const escape = ctx.escape;
   const { panel, svg } = await ctx.mount(productScreen, {
-    title: "商品详情", top: 258, back: "#market", backLabel: "返回采购市场",
+    title: msg("product.details"), top: 258, back: "#market", backLabel: msg("product.back"),
     remove: ["Product Summary", "Service Facts", "Tabs", "Reviews Summary", "Buyer Review", "Sticky Actions"],
   });
   svg.setAttribute("viewBox", "24 108 342 142");
@@ -210,33 +204,33 @@ async function renderProduct(ctx, id) {
   svg.setAttribute("height", "142");
   const product = await ctx.api(`/products/${itemId(id)}`);
   const profile = await ctx.api(`/suppliers/${itemId(product.supplier_id)}/public-profile`);
-  const spec = [...productSpec(product), ["服务地区", product.service_region]];
+  const spec = [...productSpec(product), [msg("product.region"), product.service_region]];
   const scheduled = product.market === "COMPUTE" && product.unit === "GPU_HOUR";
   const step = discrete.has(product.unit) ? "1" : "0.001";
   const blocked = product.paused_at || product.status === "DRAFT"
-    ? "商品当前不可交易，请返回市场刷新目录。" : ctx.purchaseBlocked;
-  panel.insertAdjacentHTML("beforeend", `<section class="stack product-detail">
-    <figure class="product-hero"><img src="/mobile/assets/product.jpg" alt="商品示意图"></figure>
+    ? msg("error.listing_unavailable") : ctx.purchaseBlocked;
+  markup(panel, `<section class="stack product-detail">
+    <figure class="product-hero"><img src="/mobile/assets/product.jpg" alt="${msg("product.illustration")}"></figure>
     <h2>${escape(product.name)}</h2>
     <p class="product-cost"><strong>${escape(money(product.unit_price, product.currency))}</strong> / ${escape(units[product.unit] ?? product.unit)}</p>
-    <p>${escape(profile.name)}${profile.verified ? " · 授权已核验" : ""}</p>
+    <p>${escape(profile.name)}${profile.verified ? ` ${msg("product.authorized")}` : ""}</p>
     <dl>${spec.map(([label, value]) => `<div><dt>${label}</dt><dd>${escape(value ?? "—")}</dd></div>`).join("")}</dl>
-    ${!blocked ? `<details class="inquiry-details"><summary>发起询价</summary><form class="stack" data-rfq>
-      <p data-procurement-subject>采购主体：${escape(ctx.organizationName)}</p>
+    ${!blocked ? `<details class="inquiry-details"><summary>${msg("rfq.create")}</summary><form class="stack" data-rfq>
+      <p data-procurement-subject>${msg("rfq.buyer", { name: ctx.organizationName })}</p>
       ${scheduled ? `
-        <label>GPU 数量<input type="number" name="gpu_count" min="1" max="10000" value="${escape(product.specification.gpu_count)}" required></label>
-        <label>租用时长（小时）<input type="number" name="duration_hours" min="1" max="2160" value="24" required></label>
-        <label>开始时间（本地）<input type="datetime-local" name="starts_at" value="${localTime(48)}" required></label>
-      ` : `<label>采购数量（${escape(units[product.unit] ?? product.unit)}）<input type="number" name="quantity" min="${step}" step="${step}" required></label>`}
-      <aside class="figma-estimate"><div><strong>预计费用</strong><output data-quote-estimate>待填写</output></div>
-        <p>目录价未含税费，以确认的报价为准。</p></aside>
-      <label>采购要求<textarea name="requirements" maxlength="3000" ${scheduled ? "" : "required"}></textarea></label>
-      <button type="submit" class="primary">提交询价</button>
-    </form></details>` : '<button type="button" class="primary" data-blocked-inquiry>发起询价</button>'}
-    <details class="record" data-trust><summary>服务指标与 Trust 档案</summary>
-      <div class="stack" data-trust-content><p role="status">正在读取服务档案…</p></div>
+        <label>${msg("product.count")}<input type="number" name="gpu_count" min="1" max="10000" value="${escape(product.specification.gpu_count)}" required></label>
+        <label>${msg("rfq.hours")}<input type="number" name="duration_hours" min="1" max="2160" value="24" required></label>
+        <label>${msg("rfq.local_start")}<input type="datetime-local" name="starts_at" value="${localTime(48)}" required></label>
+      ` : `<label>${msg("rfq.quantity_label", { unit: units[product.unit] ?? product.unit })}<input type="number" name="quantity" min="${step}" step="${step}" required></label>`}
+      <aside class="figma-estimate"><div><strong>${msg("rfq.estimate")}</strong><output data-quote-estimate>${msg("estimate.incomplete")}</output></div>
+        <p>${msg("rfq.tax_hint")}</p></aside>
+      <label>${msg("rfq.requirements")}<textarea name="requirements" maxlength="3000" ${scheduled ? "" : "required"}></textarea></label>
+      <button type="submit" class="primary">${msg("rfq.send")}</button>
+    </form></details>` : `<button type="button" class="primary" data-blocked-inquiry>${msg("rfq.create")}</button>`}
+    <details class="record" data-trust><summary>${msg("trust.profile")}</summary>
+      <div class="stack" data-trust-content><p role="status">${msg("trust.loading")}</p></div>
     </details>
-  </section>`);
+  </section>`, "beforeend");
 
   const hero = panel.querySelector(".product-hero");
   hero.prepend(svg);
@@ -261,12 +255,14 @@ async function renderRfqList(ctx, route) {
   const escape = ctx.escape;
   const messages = route === "messages";
   const quotes = route === "quotes";
-  const title = messages ? "询价沟通" : quotes ? "报价" :
-    ctx.role === "supplier" ? "收到的询价" : ctx.role === "buyer" ? "采购询价" : "询价列表";
-  const states = quotes ? { QUOTED: "已报价", ACCEPTED: "已生成订单" } : { "": "全部", ...rfqStates };
+  const inbox = messages && ctx.role === "supplier";
+  const requests = !messages && !quotes && ctx.role === "supplier";
+  const title = inbox ? msg("nav.messages") : messages ? msg("rfq.messages") : quotes ? msg("supplier.quotes") :
+    ctx.role === "supplier" ? msg("nav.incoming_rfqs") : ctx.role === "buyer" ? msg("nav.purchase_rfqs") : msg("rfq.list");
+  const states = quotes ? { QUOTED: msg("rfq.status.quoted"), ACCEPTED: msg("rfq.status.accepted") } : { "": msg("rfq.all"), ...rfqStates };
   const { panel, svg, header } = await ctx.mount(messages ? threadListScreen : rfqListScreen, {
     title, top: messages ? 134 : 114, crop: messages ? 76 : 55,
-    back: !messages && ctx.role === "supplier" ? "#supply" : undefined, backLabel: "返回供应工作台",
+    back: !messages && ctx.role === "supplier" ? "#supply" : undefined, backLabel: msg("supplier.back"),
     remove: messages ? [
       "Message Filters", "Conversation Nova AI", "Conversation Pixel Lab",
       "Conversation Sora Compute", "Conversation Global Media", "Conversation Beijing Robotics",
@@ -275,23 +271,25 @@ async function renderRfqList(ctx, route) {
   boardLabel(svg, messages ? "Messages" : "Quote Requests", title);
   if (messages) svg.querySelector('[id="Header"] text:first-child')?.remove();
   else svg.querySelector('path[d="M128 268 L118 278 L128 288"]')?.remove();
-  panel.insertAdjacentHTML("beforeend", `
+  if (inbox) return renderSupplierInbox(ctx, panel, header);
+  markup(panel, `
     ${messages ? "" : `<form data-state-filter class="stack">
-      <label>${quotes ? "报价进度" : "询价状态"}<select name="state">${Object.entries(states).map(([value, label]) =>
-        `<option value="${value}">${label}</option>`).join("")}</select></label>
-      <button class="secondary" type="submit">筛选</button>
+      ${requests ? statusFilters(msg("rfq.status"), states, ["", "SUBMITTED", "QUOTED"]) : `
+        <label>${quotes ? msg("rfq.quote_status") : msg("rfq.status")}<select name="state">${Object.entries(states).map(([value, label]) =>
+          `<option value="${value}">${label}</option>`).join("")}</select></label>
+        <button class="secondary" type="submit">${msg("rfq.filter")}</button>`}
     </form>
     <dialog class="panel rfq-query" id="rfq-query" aria-labelledby="rfq-query-title">
-      <h2 id="rfq-query-title">按编号查询</h2>
+      <h2 id="rfq-query-title">${msg("rfq.lookup")}</h2>
       <form>
-        <label>询价编号<input type="text" role="searchbox" name="rfq_id" maxlength="80" placeholder="输入完整询价编号" autocomplete="off" enterkeyhint="search" required autofocus></label>
+        <label>${msg("rfq.id")}<input type="text" role="searchbox" name="rfq_id" maxlength="80" placeholder="${msg("rfq.id_hint")}" autocomplete="off" enterkeyhint="search" required autofocus></label>
         <div class="actions rfq-query-actions">
-          <button class="secondary" type="button" data-cancel-query>取消</button>
-          <button class="primary" type="submit">查询</button>
+          <button class="secondary" type="button" data-cancel-query>${msg("cover.cancel")}</button>
+          <button class="primary" type="submit">${msg("rfq.query")}</button>
         </div>
       </form>
     </dialog>`}
-    <section class="stack" data-inquiries aria-label="${messages ? "询价对话列表" : quotes ? "报价记录" : "询价记录"}"></section>`);
+    <section class="stack" data-inquiries aria-label="${messages ? msg("rfq.conversations") : quotes ? msg("nav.quote_history") : msg("rfq.history")}"></section>`, "beforeend");
   const results = panel.querySelector("[data-inquiries]");
   let activeState = "";
   let activeRfqId = "";
@@ -314,18 +312,32 @@ async function renderRfqList(ctx, route) {
     const products = await Promise.all([...new Set(items.map((rfq) => rfq.product_id))].map(async (id) => [id, await optionalProduct(ctx, id)]));
     if (!ctx.current() || version !== loadVersion) return;
     const byId = new Map(products);
+
     activeState = state;
     activeRfqId = rfqId;
-    results.innerHTML = `${items.map((rfq) => {
+    markup(results, `${items.map((rfq) => {
       const product = byId.get(rfq.product_id);
+      if (ctx.role === "supplier") {
+        const unit = units[product?.unit] ?? (rfq.compute_schedule ? msg("unit.gpu_hour") : "");
+        return `<article class="record request-card">
+          <a href="#${route}/${itemId(rfq.id)}">
+            ${supplierIcon("quote")}
+            <div><h2>${escape(product?.name ?? msg("rfq.reference", { id: rfq.id.slice(0, 8) }))}</h2>
+              <span>${rfq.compute_schedule ? msg("rfq.schedule", { count: rfq.compute_schedule.gpu_count, hours: rfq.compute_schedule.duration_hours })
+                : `${decimal(price(rfq.quantity))} ${escape(unit)}`}</span>
+              <small>${escape(rfq.id.slice(0, 8).toUpperCase())} · ${time(rfq.created_at)}</small>
+            </div>
+            <span class="status-pill" data-state="${escape(rfq.state)}">${escape(rfqStates[rfq.state] ?? rfq.state)}</span>
+          </a></article>`;
+      }
       return `<article class="record stack">
-        <h2>${escape(product?.name ?? `询价 ${rfq.id.slice(0, 8)}`)}</h2>
+        <h2>${escape(product?.name ?? msg("rfq.reference", { id: rfq.id.slice(0, 8) }))}</h2>
         <p>${escape(rfqStates[rfq.state] ?? rfq.state)} · ${escape(time(rfq.created_at))}</p>
-        ${messages ? "" : `<p class="muted">${escape(rfq.quantity)} ${escape(units[product?.unit] ?? (rfq.compute_schedule ? "GPU 小时" : ""))}</p>`}
-        <a class="secondary" href="#${route}/${itemId(rfq.id)}">${messages ? "查看对话" : quotes ? "查看报价" : "查看询价"}</a>
+        ${messages ? "" : `<p class="muted">${decimal(rfq.quantity)} ${escape(units[product?.unit] ?? (rfq.compute_schedule ? msg("unit.gpu_hour") : ""))}</p>`}
+        <a class="secondary" href="#${route}/${itemId(rfq.id)}">${messages ? msg("rfq.view_thread") : quotes ? msg("rfq.view_quote") : msg("rfq.view")}</a>
       </article>`;
-    }).join("") || `<p>${messages ? "暂无询价对话。" : quotes ? "暂无符合条件的报价。" : "暂无符合条件的询价。"}</p>`}
-    ${rfqId ? "" : pager(offset, count)}`;
+    }).join("") || `<p>${messages ? msg("rfq.no_messages") : quotes ? msg("rfq.no_quotes") : msg("rfq.empty")}</p>`}
+    ${rfqId ? "" : pager(offset, count)}`);
     if (!rfqId) bindPager(ctx, results, (next) => load(activeState, next));
   }
   const form = panel.querySelector("[data-state-filter]");
@@ -336,7 +348,7 @@ async function renderRfqList(ctx, route) {
     const trigger = document.createElement("button");
     trigger.type = "button";
     trigger.className = "secondary rfq-filter-trigger";
-    trigger.setAttribute("aria-label", "精确筛选询价");
+    setLabel(trigger, "aria-label", msg("rfq.find"));
     trigger.setAttribute("aria-controls", dialog.id);
     trigger.setAttribute("aria-haspopup", "dialog");
     trigger.innerHTML = '<img src="/mobile/assets/search.svg" width="18" height="18" alt="">';
@@ -352,9 +364,10 @@ async function renderRfqList(ctx, route) {
     });
     dialog.addEventListener("close", () => trigger.focus());
     ctx.bind(form, ({ state }) => load(state));
+    if (requests) bindStatusFilters(form, () => form.requestSubmit());
     ctx.bind(query, async ({ rfq_id }) => {
       const id = rfq_id.trim();
-      if (!id) throw new Error("请输入完整询价编号。");
+      if (!id) throw new Error(msg("rfq.id_required"));
       cancel.disabled = true;
       try {
         await load(form.elements.state.value, 0, id);
@@ -369,14 +382,30 @@ async function renderRfqList(ctx, route) {
 
 function rfqSummary(ctx, rfq, product, quotes) {
   const escape = ctx.escape;
-  const name = product?.name ?? quotes[0]?.snapshot.name ?? `询价 ${rfq.id.slice(0, 8)}`;
+  const name = product?.name ?? quotes[0]?.snapshot.name ?? msg("rfq.reference", { id: rfq.id.slice(0, 8) });
   const schedule = rfq.compute_schedule;
+  if (ctx.role === "supplier") {
+    const unit = units[product?.unit ?? quotes[0]?.snapshot.unit] ?? (schedule ? msg("unit.gpu_hour") : "");
+    return `<section class="request-summary">
+      <div class="request-title">${supplierIcon("request")}<div>
+        <h2>${escape(name)}</h2><p>${msg("rfq.quantity", { quantity: decimal(price(rfq.quantity)), unit })}</p>
+        <strong>${escape(rfqStates[rfq.state] ?? rfq.state)}</strong>
+      </div></div>
+      <h3>${msg("rfq.requirements")}</h3>
+      <div class="request-requirements">
+        ${schedule ? `<p>${msg("rfq.schedule", { count: schedule.gpu_count, hours: schedule.duration_hours })}<br>
+          ${msg("time.range", { start: time(schedule.starts_at), end: time(schedule.ends_at) })}</p>` : ""}
+        ${rfq.requirements ? `<p>${escape(rfq.requirements)}</p>` : ""}
+        <small>${msg("rfq.id")} <code>${escape(rfq.id)}</code></small>
+      </div>
+    </section>`;
+  }
   return `<section class="record stack">
     <h2>${escape(name)}</h2><p>${escape(rfqStates[rfq.state] ?? rfq.state)}</p>
-    <p class="muted">询价编号 <code>${escape(rfq.id)}</code></p>
-    <p>采购数量 ${escape(rfq.quantity)} ${escape(units[product?.unit ?? quotes[0]?.snapshot.unit] ?? (schedule ? "GPU 小时" : ""))}</p>
-    ${schedule ? `<p>${escape(schedule.gpu_count)} 张 GPU · ${escape(schedule.duration_hours)} 小时<br>
-      ${escape(time(schedule.starts_at))} 至 ${escape(time(schedule.ends_at))}</p>` : ""}
+    <p class="muted">${msg("rfq.id")} <code>${escape(rfq.id)}</code></p>
+    <p>${msg("rfq.quantity", { quantity: decimal(rfq.quantity), unit: units[product?.unit ?? quotes[0]?.snapshot.unit] ?? (schedule ? msg("unit.gpu_hour") : "") })}</p>
+    ${schedule ? `<p>${msg("rfq.schedule", { count: schedule.gpu_count, hours: schedule.duration_hours })}<br>
+      ${msg("time.range", { start: time(schedule.starts_at), end: time(schedule.ends_at) })}</p>` : ""}
     ${rfq.requirements ? `<p>${escape(rfq.requirements)}</p>` : ""}
   </section>`;
 }
@@ -385,10 +414,10 @@ async function renderRfq(ctx, id, route) {
   const escape = ctx.escape;
   const path = `/rfqs/${itemId(id)}`;
   const { panel, svg } = await ctx.mount(rfqDetailScreen, {
-    title: "询价与报价", top: 114, crop: 55, back: `#${route}`, backLabel: route === "quotes" ? "返回报价" : "返回询价",
+    title: ctx.role === "supplier" ? msg("supplier_ui.review") : msg("rfq.heading"), top: 114, crop: 55, back: `#${route}`, backLabel: route === "quotes" ? msg("quote.back") : msg("quote.back_rfqs"),
   });
   svg.querySelector('path[d="M656 268 L646 278 L656 288"]')?.remove();
-  boardLabel(svg, "Review Quote Request", "询价与报价");
+  boardLabel(svg, "Review Quote Request", msg("rfq.heading"));
   const rfq = await ctx.api(ctx.scoped(path));
   const [quotes, product] = await Promise.all([ctx.api(ctx.scoped(`${path}/quotes`)), optionalProduct(ctx, rfq.product_id)]);
   const canQuote = ctx.role === "operator" || (ctx.role === "supplier" && ctx.organizationId === rfq.supplier_organization_id);
@@ -398,49 +427,58 @@ async function renderRfq(ctx, id, route) {
     const related = await ctx.api(ctx.scoped("/orders", { rfq_id: rfq.id, limit: 1 }));
     matchingOrder = related.find((order) => order.rfq_id === rfq.id);
   }
-  panel.insertAdjacentHTML("beforeend", `<div class="stack">
-    <div class="row"><a href="#messages/${itemId(id)}">进入询价对话</a>
-      <button type="button" class="secondary" data-refresh-quotes>刷新报价</button></div>
+  markup(panel, `<div class="stack${ctx.role === "supplier" ? " quote-review" : ""}">
+    <div class="row"><a href="#messages/${itemId(id)}">${msg("quote.conversation")}</a>
+      <button type="button" class="secondary" data-refresh-quotes>${msg("quote.refresh")}</button></div>
     ${rfqSummary(ctx, rfq, product, quotes)}
-    <section class="stack" aria-label="供应商报价">
-      <h2>供应商报价</h2>
+    <section class="stack quote-history" aria-label="${msg("quote.supplier")}"${ctx.role === "supplier" && !quotes.length && product && rfq.state === "SUBMITTED" ? " hidden" : ""}>
+      <h2>${msg("quote.supplier")}</h2>
       ${quotes.map((quote) => {
         let unavailable = "";
         if (rfq.state === "QUOTED" && quote.state === "SENT") {
-          if (!product) unavailable = "商品当前不可交易，这份报价无法接受。";
-          else if (product.version !== quote.snapshot.product_version) unavailable = "商品版本已变更，请联系供应商重新报价。";
-          else if (Date.parse(quote.expires_at) <= Date.now()) unavailable = "报价已过期，请联系供应商重新报价。";
+          if (!product) unavailable = msg("quote.unavailable");
+          else if (product.version !== quote.snapshot.product_version) unavailable = msg("error.product_changed");
+          else if (Date.parse(quote.expires_at) <= Date.now()) unavailable = msg("quote.expired");
         }
         return `<article class="record stack">
         <h3>${escape(money(quote.amount, quote.snapshot.currency))}</h3>
         <p>${escape(money(quote.snapshot.unit_price, quote.snapshot.currency))} / ${escape(units[quote.snapshot.unit] ?? quote.snapshot.unit)}</p>
-        ${quote.snapshot.tax_and_fees != null ? `<p class="muted">总价含税费及其他费用 ${escape(money(quote.snapshot.tax_and_fees, quote.snapshot.currency))}</p>` : ""}
+        ${quoteBreakdown(quote.snapshot, quote.id, escape)}
         <p>${escape(quote.snapshot.terms)}</p>
-        <p>${escape(quoteStates[quote.state] ?? quote.state)} · ${escape(time(quote.expires_at))} 到期</p>
+        <p>${msg("quote.expiration", { status: quoteStates[quote.state] ?? quote.state, expiry: time(quote.expires_at) })}</p>
         ${unavailable ? `<p class="muted">${escape(unavailable)}</p>` : ""}
         ${canAccept && quote.state === "SENT" && !unavailable ? `<form data-accept-quote="${escape(quote.id)}">
-          ${quote.snapshot.buyer_organization_name ? `<p data-procurement-subject>采购主体：${escape(quote.snapshot.buyer_organization_name)}</p>` : ""}
-          <button type="submit" class="primary">确认报价并生成订单</button>
+          ${quote.snapshot.buyer_organization_name ? `<p data-procurement-subject>${msg("rfq.buyer", { name: buyerName(quote.snapshot) })}</p>` : ""}
+          <button type="submit" class="primary">${msg("quote.accept")}</button>
         </form>` : ""}
       </article>`;
-      }).join("") || (canQuote ? "<p>尚未发送报价。</p>" : "<p>暂未收到供应商报价。</p>")}
-      ${rfq.state === "ACCEPTED" ? `<a href="#orders${matchingOrder ? "/" + itemId(matchingOrder.id) : ""}" class="secondary">查看订单</a>` : ""}
+      }).join("") || (canQuote ? `<p>${msg("quote.none_sent")}</p>` : `<p>${msg("quote.pending")}</p>`)}
+      ${rfq.state === "ACCEPTED" ? `<a href="#orders${matchingOrder ? "/" + itemId(matchingOrder.id) : ""}" class="secondary">${msg("quote.order")}</a>` : ""}
     </section>
-    ${canQuote && product && ["SUBMITTED", "QUOTED"].includes(rfq.state) ? `<section class="record stack"><h2>回复报价</h2>
+    ${canQuote && product && ["SUBMITTED", "QUOTED"].includes(rfq.state) ? `<section class="record stack quote-editor"><h2>${msg("quote.prepare")}</h2>
       <form class="stack" data-quote>
-        <label>单价（${escape(product.currency)}）<input name="unit_price" type="number" min="0.00000001" step="any" value="${escape(product.unit_price)}" required></label>
-        <label>税费及其他费用<input name="tax_and_fees" type="number" min="0" step="0.01" value="0.00" required></label>
-        <aside class="figma-estimate"><div><strong>本次报价总额</strong><output data-quote-total></output></div>
-          <p>单价 × ${escape(rfq.quantity)} ${escape(units[product.unit] ?? product.unit)}，小计四舍五入到分后加上税费及其他费用。</p></aside>
-        <label>报价有效期（本地）<input name="expires_at" type="datetime-local" value="${localTime(24)}" required></label>
-        <label>交付条款<textarea name="terms" maxlength="3000" required></textarea></label>
-        <button type="submit" class="primary">发送报价</button>
+        <label>${msg("quote.price", { currency: product.currency })}<input name="unit_price" type="number" min="0.00000001" step="any" value="${escape(product.unit_price)}" required></label>
+        <div class="fee-editor">
+          <div class="row between"><strong>${msg("supplier_ui.breakdown")}</strong>
+            <button type="button" class="secondary" data-add-fee>＋ ${msg("quote.add_fee")}</button></div>
+          <div class="base-charge"><div><b>${escape(product.name)}</b><small data-line-purpose></small></div><strong data-base-charge></strong></div>
+          <div class="stack" data-fee-rows role="group" aria-label="${msg("quote.fees")}"></div>
+          <small data-no-fees>${msg("quote.no_fees")}</small>
+        </div>
+        <aside class="figma-estimate fee-estimate">
+          <div><span>${msg("quote.subtotal")}</span><span data-subtotal></span></div>
+          <div><span>${msg("quote.fee_sum")}</span><span data-fee-sum></span></div>
+          <div><strong>${msg("quote.total")}</strong><output data-quote-total></output></div>
+          <p>${msg("quote.explanation", { quantity: decimal(rfq.quantity), unit: units[product.unit] ?? product.unit })}</p></aside>
+        <label>${msg("quote.deadline")}<input name="expires_at" type="datetime-local" value="${localTime(24)}" required></label>
+        <label>${msg("quote.terms")}<textarea name="terms" maxlength="3000" required></textarea></label>
+        <button type="submit" class="primary">${msg("quote.send")}</button>
       </form></section>` : ""}
-    ${canQuote && rfq.state === "SUBMITTED" ? `<details><summary>无法承接</summary><form data-decline class="stack">
-      <label>拒绝原因<textarea name="reason" maxlength="3000" required></textarea></label>
-      <button type="submit" class="secondary">拒绝询价</button>
+    ${canQuote && rfq.state === "SUBMITTED" ? `<details><summary>${msg("quote.unable")}</summary><form data-decline class="stack">
+      <label>${msg("quote.decline_reason")}<textarea name="reason" maxlength="3000" required></textarea></label>
+      <button type="submit" class="secondary">${msg("quote.decline")}</button>
     </form></details>` : ""}
-  </div>`);
+  </div>`, "beforeend");
   const refreshQuotes = () => {
     ctx.notify("");
     return ctx.refresh();
@@ -449,48 +487,86 @@ async function renderRfq(ctx, id, route) {
   const quote = panel.querySelector("[data-quote]");
   if (quote) {
     const total = quote.querySelector("[data-quote-total]");
+    const rows = quote.querySelector("[data-fee-rows]");
+    const add = quote.querySelector("[data-add-fee]");
+    const items = () => [...rows.children].map(row => ({
+      name: row.querySelector("[name=fee_name]").value.trim(),
+      purpose: row.querySelector("[name=fee_purpose]").value.trim(),
+      amount: row.querySelector("[name=fee_amount]").value,
+    }));
+    const display = cents => cents == null ? "—" :
+      amount(String(cents / 100n) + "." + String(cents % 100n).padStart(2, "0"), product.currency);
     const preview = () => {
       const unit = quote.elements.unit_price.value;
-      const fees = quote.elements.tax_and_fees.value;
-      if (!/^\d{1,12}(\.\d{1,8})?$/.test(unit) || !/^\d{1,21}(\.\d{1,2})?$/.test(fees)) {
-        total.value = "请核对单价与税费";
+      const fees = items();
+      const subtotal = /^\d{1,12}(\.\d{1,8})?$/.test(unit) ? quoteCents(unit, rfq.quantity) : null;
+      const sum = fees.every(row => /^\d{1,21}(\.\d{1,2})?$/.test(row.amount))
+        ? fees.reduce((value, row) => value + fixedDigits(row.amount, 2), 0n) : null;
+      quote.querySelector("[data-no-fees]").hidden = fees.length > 0;
+      setText(quote.querySelector("[data-line-purpose]"), subtotal == null ? msg("quote.check_price") :
+        `${money(unit, product.currency)} × ${decimal(price(rfq.quantity))} ${units[product.unit] ?? product.unit}`);
+      setText(quote.querySelector("[data-base-charge]"), display(subtotal));
+      setText(quote.querySelector("[data-subtotal]"), display(subtotal));
+      setText(quote.querySelector("[data-fee-sum]"), display(sum));
+      if (subtotal == null || sum == null) {
+        setText(total, msg("quote.check_price"));
         return false;
       }
-      const cents = quoteCents(unit, rfq.quantity, fees);
+      const cents = subtotal + sum;
       if (cents <= 0n || cents >= 10n ** 23n) {
-        total.value = "总额超出有效范围";
+        setText(total, msg("quote.out_of_range"));
         return false;
       }
-      total.value = `${(cents / 100n).toLocaleString("zh-CN")}.${String(cents % 100n).padStart(2, "0")} ${product.currency}`;
+      setText(total, display(cents));
       return true;
+    };
+    add.onclick = () => {
+      markup(rows, `<div class="fee-row" data-fee-row>
+        <label>${msg("quote.fee_name")}<input name="fee_name" maxlength="160" required></label>
+        <label>${msg("quote.fee_purpose")}<input name="fee_purpose" maxlength="500" required></label>
+        <label>${msg("quote.fee_amount", { currency: product.currency })}
+          <input name="fee_amount" inputmode="decimal" type="number" min="0" step="0.01" required></label>
+        <button type="button" class="secondary" data-remove-fee>${msg("quote.remove_fee")}</button>
+      </div>`, "beforeend");
+      const row = rows.lastElementChild;
+      row.querySelector("[data-remove-fee]").onclick = () => {
+        quote.dispatchEvent(new Event("input"));
+        row.remove();
+        preview();
+        add.focus();
+      };
+      row.querySelector("input").focus();
+      preview();
     };
     quote.addEventListener("input", preview);
     preview();
-    ctx.bind(quote, async ({unit_price, tax_and_fees, expires_at, terms}) => {
-      if (!preview()) throw new Error("请核对总额。单价最多 8 位小数，税费最多 2 位小数。");
-      await post(ctx, `${path}/quotes`, { unit_price, tax_and_fees, expires_at: isoTime(expires_at), terms: terms.trim() });
-      ctx.notify("报价已发送。");
+    ctx.bind(quote, async ({unit_price, expires_at, terms}) => {
+      if (!preview()) throw new Error(msg("quote.invalid_total"));
+      const fee_items = items();
+      if (fee_items.some(row => !row.name || !row.purpose)) throw new Error(msg("quote.fee_required"));
+      await post(ctx, `${path}/quotes`, { unit_price, fee_items, expires_at: isoTime(expires_at), terms: terms.trim() });
+      ctx.notify(msg("quote.sent"));
       await ctx.refresh();
     });
   }
   const decline = panel.querySelector("[data-decline]");
   if (decline) ctx.bind(decline, async (fields) => {
     await post(ctx, `${path}/decline`, { reason: fields.reason.trim() });
-    ctx.notify("询价已拒绝。");
+    ctx.notify(msg("quote.declined"));
     await ctx.refresh();
   });
   for (const form of panel.querySelectorAll("[data-accept-quote]")) {
     ctx.bind(form, async () => {
-      if (ctx.purchaseBlocked) return ctx.showPurchaseIssue(ctx.purchaseBlocked, "暂无法确认报价");
+      if (ctx.purchaseBlocked) return ctx.showPurchaseIssue(ctx.purchaseBlocked, msg("quote.cannot_accept"));
       let order;
       try {
         order = await post(ctx, `/quotes/${itemId(form.dataset.acceptQuote)}/accept`);
       } catch (error) {
         if (![403, 404, 409, 503].includes(error.status)) throw error;
-        ctx.showNotice("暂无法确认报价", error.message, "刷新报价", refreshQuotes);
+        ctx.showNotice(msg("quote.cannot_accept"), errorText(error), msg("quote.refresh"), refreshQuotes);
         return;
       }
-      ctx.notify("报价已确认，等待运营归档合同。");
+      ctx.notify(msg("quote.accepted"));
       ctx.route(`orders/${itemId(order.id)}`);
     });
   }
@@ -501,40 +577,66 @@ async function renderThread(ctx, id) {
   const rfqPath = `/rfqs/${itemId(id)}`;
   const path = `${rfqPath}/messages`;
   const { panel, svg, header } = await ctx.mount(threadScreen, {
-    title: "询价对话", top: 99, crop: 36, back: "#messages", backLabel: "返回沟通",
+    title: msg("message.title"), top: 99, crop: 36, back: "#messages", backLabel: msg("message.back"),
     remove: ["Order Context", "Messages", "Quick Actions", "Message Composer"],
   });
   const artwork = svg.getElementById("Chat Header");
   if (artwork) {
     const title = artwork.querySelector("text");
-    title.textContent = "询价对话";
+    setText(title, msg("message.title"));
     title.setAttribute("x", "54");
     title.setAttribute("y", "72");
     title.setAttribute("font-size", "19");
     artwork.replaceChildren(title);
   }
   header.classList.add("thread-header");
-  header.insertAdjacentHTML("beforeend", `<a class="secondary" href="#rfqs/${itemId(id)}">查看询价</a>`);
+  const supplier = ctx.role === "supplier";
+  if (!supplier) markup(header, `<a class="secondary" href="#rfqs/${itemId(id)}">${msg("rfq.view")}</a>`, "beforeend");
   const [thread, rfq] = await Promise.all([ctx.api(ctx.scoped(path)), ctx.api(ctx.scoped(rfqPath))]);
   const side = ctx.role === "operator" ? "OPERATOR" : rfq.buyer_organization_id === ctx.organizationId ? "BUYER"
     : rfq.supplier_organization_id === ctx.organizationId ? "SUPPLIER" : null;
-  const partyNames = { BUYER: "采购方", SUPPLIER: "供应方", OPERATOR: "运营" };
+  const partyNames = { BUYER: msg("message.buyer"), SUPPLIER: msg("message.supplier"), OPERATOR: msg("role.operator") };
   let { messages, next_before_id: before, can_send: canSend } = thread;
-  panel.insertAdjacentHTML("beforeend", `<div class="stack conversation">
-    <p class="muted">询价 ${escape(rfq.id.slice(0, 8).toUpperCase())} · ${escape(rfqStates[rfq.state] ?? rfq.state)}</p>
-    <form data-older hidden><button type="submit" class="secondary">加载较早消息</button></form>
-    <section data-transcript class="stack" aria-label="对话记录"></section>
+  let context;
+  if (supplier) {
+    const info = thread.supplier_thread;
+    const heading = header.querySelector("h1, .wide-title");
+    const name = info?.buyer_name || (thread.personal_buyer ? msg("workspace.personal_buyer") : msg("message.buyer"));
+    heading.removeAttribute("aria-hidden");
+    markup(heading, `<span class="chat-person">${buyerAvatar(info?.buyer_name, escape)}
+      <span>${escape(name)}<small>${msg("message.buyer")}</small></span></span>`);
+    context = `<div class="chat-context">
+      ${supplierIcon("product")}
+      <div><strong>${escape(info?.product_name ?? msg("rfq.view"))}</strong>
+        <small>${msg("message.summary", { id: rfq.id.slice(0, 8).toUpperCase(), status: rfqStates[rfq.state] ?? rfq.state })}</small>
+        <div><a href="#rfqs/${itemId(id)}">${msg("rfq.view")}</a>
+          ${info?.order_id ? `<a href="#orders/${itemId(info.order_id)}">${msg("order.reference", { id: info.order_id.slice(0,8).toUpperCase() })}</a>` : ""}</div>
+      </div>
+    </div>`;
+  }
+  markup(panel, `<div class="stack conversation">
+    ${context ?? `<p class="muted">${msg("message.summary", { id: rfq.id.slice(0, 8).toUpperCase(), status: rfqStates[rfq.state] ?? rfq.state })}</p>`}
+    <form data-older hidden><button type="submit" class="secondary">${msg("message.earlier")}</button></form>
+    <section data-transcript class="stack" aria-label="${msg("message.transcript")}"></section>
     <form class="stack" data-message>
-      <label>消息<textarea name="body" maxlength="2000" placeholder="输入询价相关问题或交付要求" required></textarea></label>
-      <button type="submit" class="primary">发送消息</button>
+      <label><span${supplier ? ' class="sr-only"' : ""}>${msg("nav.messages")}</span><textarea name="body" maxlength="2000" placeholder="${supplier ? msg("supplier_ui.compose") : msg("message.hint")}" required></textarea></label>
+      <button type="submit" class="primary">${supplier ? `${supplierIcon("send")}<span class="sr-only">${msg("message.send")}</span>` : msg("message.send")}</button>
     </form>
-    <p class="muted" data-read-only>此账号可查看对话。</p>
-    <form data-refresh-thread><button type="submit" class="secondary">刷新对话</button></form>
-  </div>`);
+    <p class="muted" data-read-only>${msg("message.readonly")}</p>
+    <form data-refresh-thread><button type="submit" class="secondary">${msg("message.refresh")}</button></form>
+  </div>`, "beforeend");
   const transcript = panel.querySelector("[data-transcript]");
   const paginate = panel.querySelector("[data-older]");
   const form = panel.querySelector("[data-message]");
   const refresh = panel.querySelector("[data-refresh-thread]");
+  if (supplier) {
+    header.append(refresh);
+    markup(refresh.querySelector("button"), `${supplierIcon("history")}<span class="sr-only">${msg("message.refresh")}</span>`);
+  }
+  function showLatest() {
+    if (supplier) transcript.lastElementChild?.scrollIntoView({ block: "nearest" });
+    else refresh.scrollIntoView({ block: "nearest" });
+  }
   // A slow refresh must not replace messages sent or paged in the meantime.
   function bindThread(control, action) {
     ctx.bind(control, async (fields) => {
@@ -547,18 +649,23 @@ async function renderThread(ctx, id) {
       }
     });
   }
+  function sender(message) {
+    if (message.sender_side === "OPERATOR") return msg("role.operator");
+    if (message.sender_side === "BUYER" && thread.personal_buyer) return msg("workspace.personal_buyer");
+    return message.sender_name;
+  }
   function show() {
-    transcript.innerHTML = messages.map((message) => `<article class="record${side && side === message.sender_side ? " from-current-party" : ""}">
-      <div class="row"><h2>${escape(message.sender_name)}</h2><span>${escape(partyNames[message.sender_side])}</span>
+    markup(transcript, messages.map((message) => `<article class="record${side && side === message.sender_side ? " from-current-party" : ""}">
+      <div class="row"><h2>${escape(sender(message))}</h2><span>${escape(partyNames[message.sender_side])}</span>
         <time>${escape(time(message.created_at))}</time></div>
       <p>${escape(message.body).replace(/\r?\n/g, "<br>")}</p>
-    </article>`).join("") || "<p>暂无消息。</p>";
+    </article>`).join("") || `<p>${msg("message.empty")}</p>`);
     paginate.hidden = !before;
     form.hidden = !canSend;
     panel.querySelector("[data-read-only]").hidden = canSend;
   }
   show();
-  if (messages.length) refresh.scrollIntoView({ block: "nearest" });
+  if (messages.length) showLatest();
   bindThread(paginate, async () => {
     const older = await ctx.api(ctx.scoped(path, { before_id: before }));
     messages = [...older.messages, ...messages];
@@ -567,14 +674,15 @@ async function renderThread(ctx, id) {
     show();
   });
   bindThread(form, async (fields) => {
-    if (!fields.body.trim()) throw new Error("请输入消息内容。");
-    if (!fields.body.trim()) throw new Error("请输入消息内容。");
+    if (!fields.body.trim()) throw new Error(msg("message.required"));
+    if (!fields.body.trim()) throw new Error(msg("message.required"));
     const message = await post(ctx, ctx.scoped(path), { body: fields.body.trim() });
     messages.push(message);
     if (form.elements.body.value === fields.body) form.reset();
     show();
-    ctx.notify("询价消息已发送。");
-    form.scrollIntoView({ block: "nearest" });
+    ctx.notify(msg("message.sent"));
+    if (supplier) showLatest();
+    else form.scrollIntoView({ block: "nearest" });
   });
   bindThread(refresh, async () => {
     const latest = await ctx.api(ctx.scoped(path));
@@ -583,7 +691,7 @@ async function renderThread(ctx, id) {
     messages = overlap === -1 ? latest.messages : [...messages.slice(0, overlap), ...latest.messages];
     canSend = latest.can_send;
     show();
-    refresh.scrollIntoView({ block: "nearest" });
+    showLatest();
   });
 }
 

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .catalog import Product
 from .db import Base, DB, utcnow
 from .identity import CurrentUser, Organization, require_role
-from .procurement import BUYERS, SELLERS, get_rfq
+from .procurement import BUYERS, SELLERS, Order, get_rfq
 
 router = APIRouter(tags=["RFQ messages"])
 SenderSide = Literal["BUYER", "SUPPLIER", "OPERATOR"]
@@ -50,13 +50,21 @@ class MessageView(BaseModel):
     created_at: datetime
 
 
+class SupplierThread(BaseModel):
+    buyer_name: str | None
+    product_name: str
+    order_id: str | None
+
+
 class MessagePage(BaseModel):
     messages: list[MessageView]
     next_before_id: int | None
     can_send: bool
+    personal_buyer: bool
+    supplier_thread: SupplierThread | None = None
 
 
-@router.get("/rfqs/{rfq_id}/messages", response_model=MessagePage)
+@router.get("/rfqs/{rfq_id}/messages", response_model=MessagePage, response_model_exclude_unset=True)
 def list_messages(
     rfq_id: str, db: DB, user: CurrentUser,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
@@ -69,11 +77,20 @@ def list_messages(
         query = query.where(RFQMessage.id < before_id)
     rows = db.scalars(query.order_by(RFQMessage.id.desc()).limit(limit + 1)).all()
     page = rows[:limit]
-    return MessagePage(
+    buyer = db.get(Organization, rfq.buyer_organization_id)
+    result = MessagePage(
         messages=[MessageView.model_validate(row) for row in reversed(page)],
         next_before_id=page[-1].id if len(rows) > limit else None,
         can_send=user.is_operator or user.workspace in ("buyer", "supplier"),
+        personal_buyer=buyer.personal_owner_id is not None,
     )
+    if user.workspace == "supplier" and user.organization_id == rfq.supplier_organization_id:
+        result.supplier_thread = SupplierThread(
+            buyer_name=None if result.personal_buyer else buyer.name,
+            product_name=db.scalar(select(Product.name).where(Product.id == rfq.product_id)),
+            order_id=db.scalar(select(Order.id).where(Order.rfq_id == rfq.id)),
+        )
+    return result
 
 
 @router.post("/rfqs/{rfq_id}/messages", response_model=MessageView, status_code=201)

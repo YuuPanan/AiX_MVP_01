@@ -8,15 +8,18 @@ from uuid import uuid4
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import attachments, catalog, covers, fulfillment, identity, messages, operations, procurement, purchasing, supplier_monitor, token, token_image, trust
+from . import attachments, catalog, covers, fulfillment, identity, messages, operations, procurement, purchasing, supplier_analytics, supplier_monitor, token, token_image, trust
 from .audit import request_context
 from .db import DB, database_url, engine, utcnow, verify_runtime_role
+from .error_codes import error_code
 from .portal import install_portal
 
 
@@ -82,7 +85,8 @@ def create_app() -> FastAPI:
             if getattr(app.state, "pilot_ready", False):
                 response = await call_next(request)
             else:
-                response = JSONResponse({"detail": "Pilot startup checks have not completed"}, status_code=503)
+                response = JSONResponse({"detail": "Pilot startup checks have not completed"}, status_code=503,
+                                        headers={"X-AIX-Error-Code": "error.unavailable"})
             status = response.status_code
             response.headers["X-Request-ID"] = request_id
             if "authorization" in request.headers or request.method not in {"GET", "HEAD", "OPTIONS"}:
@@ -135,16 +139,23 @@ def create_app() -> FastAPI:
         counts = dict(db.execute(select(queue.c.kind, func.count()).group_by(queue.c.kind)).tuples().all())
         return {"schema_revision": app.state.schema_revision, "exception_counts": counts}
 
+    @app.exception_handler(StarletteHTTPException)
+    async def api_error(request: Request, error: StarletteHTTPException):
+        response = await http_exception_handler(request, error)
+        if request.url.path.startswith(f"{API_PREFIX}/"):
+            response.headers["X-AIX-Error-Code"] = error_code(error.status_code, error.detail)
+        return response
+
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, error: RequestValidationError):
         errors = [
             {"loc": issue["loc"], "type": issue["type"], "msg": issue["msg"]}
             for issue in error.errors()
         ]
-        return JSONResponse(status_code=422, content={"detail": errors})
+        return JSONResponse(status_code=422, content={"detail": errors}, headers={"X-AIX-Error-Code": "error.validation"})
 
     for module in (identity, catalog, procurement, purchasing, fulfillment, token, token_image, messages,
-                   attachments, covers, operations, supplier_monitor, trust):
+                   attachments, covers, operations, supplier_analytics, supplier_monitor, trust):
         app.include_router(module.router, prefix=API_PREFIX)
     return app
 

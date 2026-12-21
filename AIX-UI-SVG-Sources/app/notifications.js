@@ -1,67 +1,159 @@
+import { msg, errorText, markup, setText, dateText, relativeTime } from "./i18n.js";
+import { supplierIcon } from "./supplier-ui.js";
+
 const artwork = "prototype_screens/prototype_supplier_09_09_notifications.svg";
-const categories = { ALL: "全部", ORDERS: "订单", QUOTES: "询报价", SYSTEM: "系统" };
+const categories = { ALL: msg("rfq.all"), ORDERS: msg("nav.orders"), QUOTES: msg("notification.quotes"), SYSTEM: msg("notification.system") };
 const actionLabels = {
-  "order.created": "订单已生成",
-  "contract.archived": "合同已归档",
-  "contract.confirmed": "交易方已确认合同",
-  "payment.awaiting_verification": "等待付款核验",
-  "payment.verified": "付款已核验",
-  "fulfillment.started": "履约已开始",
-  COMPUTE_PROVISIONED: "算力开通已登记",
-  "order.delivered": "交付证据已提交",
-  "delivery.accepted": "买家已验收",
-  "order.completed": "订单已完成",
-  "dispute.opened": "争议已发起",
-  "dispute.resolved": "争议已处理",
-  "refund.requested": "退款已申请",
-  "refund.reviewed": "退款已审核",
-  "refund.verified": "退款已核验",
-  "rfq.submitted": "收到新询价",
-  "rfq.declined": "询价已拒绝",
-  "quote.sent": "报价已发出",
-  "quote.accepted": "报价已确认",
-  COMPUTE_RESERVATION_HELD: "算力容量已预留",
-  COMPUTE_RESERVATION_CONFIRMED: "算力预留已确认",
-  COMPUTE_RESERVATION_RELEASED: "算力容量已释放",
-  TOKEN_CALL_REVIEW_REQUIRED: "模型用量待复核",
-  TOKEN_CALL_RECONCILED: "模型用量已复核",
-  COMPUTE_CAPACITY_REVIEW: "算力容量待复核",
-  COMPUTE_CAPACITY_REVIEW_RESOLVED: "算力容量已复核",
-  GPU_REFUND_REVIEW: "退款后 GPU 处置待复核",
-  GPU_REFUND_REVIEW_RESOLVED: "退款后 GPU 处置已复核",
+  "order.created": msg("event.order_created"),
+  "contract.archived": msg("event.contract_archived"),
+  "contract.confirmed": msg("event.contract_confirmed"),
+  "payment.awaiting_verification": msg("event.payment_pending"),
+  "payment.verified": msg("event.payment_verified"),
+  "fulfillment.started": msg("event.fulfillment_started"),
+  COMPUTE_PROVISIONED: msg("event.provisioned"),
+  "order.delivered": msg("event.delivered"),
+  "delivery.accepted": msg("event.delivery_accepted"),
+  "order.completed": msg("event.completed"),
+  "dispute.opened": msg("event.dispute_opened"),
+  "dispute.resolved": msg("event.dispute_resolved"),
+  "refund.requested": msg("event.refund_requested"),
+  "refund.reviewed": msg("event.refund_reviewed"),
+  "refund.verified": msg("event.refund_verified"),
+  "rfq.submitted": msg("event.rfq_submitted"),
+  "rfq.declined": msg("event.rfq_declined"),
+  "quote.sent": msg("event.quote_sent"),
+  "quote.accepted": msg("event.quote_accepted"),
+  COMPUTE_RESERVATION_HELD: msg("event.held"),
+  COMPUTE_RESERVATION_CONFIRMED: msg("event.confirmed"),
+  COMPUTE_RESERVATION_RELEASED: msg("event.released"),
+  TOKEN_CALL_REVIEW_REQUIRED: msg("event.usage_review"),
+  TOKEN_CALL_RECONCILED: msg("event.usage_reviewed"),
+  COMPUTE_CAPACITY_REVIEW: msg("event.capacity_review"),
+  COMPUTE_CAPACITY_REVIEW_RESOLVED: msg("event.capacity_reviewed"),
+  GPU_REFUND_REVIEW: msg("event.gpu_review"),
+  GPU_REFUND_REVIEW_RESOLVED: msg("event.gpu_reviewed"),
 };
-const slaLabels = { OUTAGE: "算力服务中断", RECOVERY: "算力服务已恢复", SLA_BREACH: "算力 SLA 未达标" };
+const slaLabels = { OUTAGE: msg("event.outage"), RECOVERY: msg("event.recovery"), SLA_BREACH: msg("event.breach") };
 const eventDetails = {
-  TIMEOUT: "响应超时", INVALID_RESPONSE: "响应异常", UPSTREAM_ERROR: "上游错误",
-  INTERRUPTED: "上游流中断", CLIENT_DISCONNECT: "客户端停止接收",
-  RECORDED: "用量已确认", NO_CHARGE: "核对无费用",
-  RESERVATION_MISSING: "缺少预留", RESERVATION_EXPIRED: "预留已过期",
-  RESOURCE_UNAVAILABLE: "资源不可用", CAPACITY_UNAVAILABLE: "容量不足",
+  TIMEOUT: msg("event.timeout"), INVALID_RESPONSE: msg("event.invalid_response"), UPSTREAM_ERROR: msg("event.upstream_error"),
+  INTERRUPTED: msg("event.interrupted"), CLIENT_DISCONNECT: msg("event.disconnect"),
+  RECORDED: msg("event.recorded"), NO_CHARGE: msg("event.no_charge"),
+  RESERVATION_MISSING: msg("event.missing_reservation"), RESERVATION_EXPIRED: msg("event.expired_reservation"),
+  RESOURCE_UNAVAILABLE: msg("event.unavailable"), CAPACITY_UNAVAILABLE: msg("event.insufficient"),
 };
 const resolutionLabels = {
-  FULFILLING: "恢复履约", DELIVERED: "待验收", ACCEPTED: "已验收", CANCELLED: "订单已取消",
+  FULFILLING: msg("event.resume"), DELIVERED: msg("order.status.delivered"), ACCEPTED: msg("order.status.accepted"), CANCELLED: msg("event.canceled"),
 };
 const categoryMarks = { ORDERS: "▣", QUOTES: "✓", SYSTEM: "!" };
-const relativeTime = new Intl.RelativeTimeFormat("zh-CN", { numeric: "always" });
-const absoluteTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
-
 function displayTime(date) {
   const minutes = Math.floor((Date.now() - date.getTime()) / 60_000);
-  if (minutes < 0) return absoluteTime.format(date);
-  if (minutes === 0) return "刚刚";
-  if (minutes < 60) return relativeTime.format(-minutes, "minute");
-  if (minutes < 1440) return relativeTime.format(-Math.floor(minutes / 60), "hour");
-  if (minutes < 10080) return relativeTime.format(-Math.floor(minutes / 1440), "day");
-  return absoluteTime.format(date);
+  if (minutes < 0) return dateText(date);
+  if (minutes === 0) return msg("notification.now");
+  if (minutes < 60) return relativeTime(-minutes, "minute");
+  if (minutes < 1440) return relativeTime(-Math.floor(minutes / 60), "hour");
+  if (minutes < 10080) return relativeTime(-Math.floor(minutes / 1440), "day");
+  return dateText(date);
+}
+
+function eventTitle({ action, event_kind, category }) {
+  return action === "COMPUTE_SLA_EVENT" ? slaLabels[event_kind] ?? msg("notification.service")
+    : actionLabels[action] ?? categories[category] ?? categories.SYSTEM;
+}
+
+export function buyerAvatar(name, escape) {
+  const letters = name ? name.trim().split(/\s+/).slice(0, 2).map(word => Array.from(word)[0]).join("").toUpperCase()
+    : msg("inbox.personal");
+  const tone = name ? name.codePointAt(0) % 4 : 0;
+  return `<span class="inbox-mark" data-tone="${tone}" aria-hidden="true">${escape(letters)}</span>`;
+}
+
+function inboxRow(item, escape) {
+  const system = item.event_id != null;
+  const title = system ? categories.SYSTEM : item.buyer_name || msg("workspace.personal_buyer");
+  const avatar = system ? `<span class="inbox-mark" aria-hidden="true">${supplierIcon("notifications")}</span>` :
+    buyerAvatar(item.buyer_name, escape);
+  const body = system ? eventTitle(item) : item.body || msg("message.empty");
+  const link = system ? `#notifications/${encodeURIComponent(item.event_id)}` : `#messages/${encodeURIComponent(item.rfq_id)}`;
+  const reference = item.order_id ? msg("order.reference", { id: item.order_id.slice(0, 8).toUpperCase() })
+    : msg("rfq.reference", { id: item.rfq_id.slice(0, 8).toUpperCase() });
+  return `<a class="inbox-row${system ? " inbox-system" : ""}" href="${link}" data-thread-key="${escape(item.key)}">
+    ${avatar}
+    <span class="inbox-content">
+      <span class="inbox-heading"><strong>${escape(title)}</strong>
+        <time datetime="${escape(item.updated_at)}" title="${dateText(item.updated_at)}">${displayTime(new Date(item.updated_at))}</time></span>
+      <span class="inbox-body">${escape(body)}</span>
+      <small>${reference} · ${escape(item.product_name)}</small>
+    </span></a>`;
+}
+
+export async function renderSupplierInbox(ctx, panel, header) {
+  const filters = { ALL: categories.ALL, BUYERS: msg("inbox.buyers"), ORDERS: categories.ORDERS, SYSTEM: categories.SYSTEM };
+  const state = ctx.supplierView;
+  state.inbox ??= "ALL";
+  state.inboxEvent = null;
+  markup(panel, `<section class="panel supplier-inbox">
+    <div class="inbox-controls">
+      <div class="notice-filters" role="group" aria-label="${msg("inbox.filters")}">
+        ${Object.entries(filters).map(([key, label]) => `<button type="button" class="notice-filter" data-inbox-filter="${key}">${label}</button>`).join("")}
+      </div>
+
+    </div>
+    <div data-inquiries><div data-inbox-list></div></div>
+    <div data-inbox-status role="status"></div>
+    <button class="secondary" type="button" data-more hidden>${msg("inbox.more")}</button>
+  </section>`);
+  markup(header, `<button class="secondary inbox-refresh" type="button" aria-label="${msg("dashboard.refresh")}" title="${msg("dashboard.refresh")}" data-refresh>${supplierIcon("history")}</button>`, "beforeend");
+  const list = panel.querySelector("[data-inbox-list]");
+  const status = panel.querySelector("[data-inbox-status]");
+  const more = panel.querySelector("[data-more]");
+  const tabs = panel.querySelectorAll("[data-inbox-filter]");
+  const path = `/organizations/${encodeURIComponent(ctx.organizationId)}/supplier-inbox`;
+  let sequence = 0;
+  let cursor;
+
+  async function load(append = false) {
+    const request = ++sequence;
+    if (!append) {
+      cursor = null;
+      list.replaceChildren();
+    }
+    for (const tab of tabs) tab.setAttribute("aria-pressed", String(tab.dataset.inboxFilter === state.inbox));
+    more.hidden = true;
+    setText(status, msg("common.loading"));
+    try {
+      const params = new URLSearchParams({ category: state.inbox, ...cursor });
+      const page = await ctx.api(`${path}?${params}`);
+      if (!ctx.current() || request !== sequence) return;
+      markup(list, page.items.map(item => inboxRow(item, ctx.escape)).join(""), "beforeend");
+      cursor = page.next;
+      more.hidden = !cursor;
+      setText(status, list.childElementCount ? "" : msg("message.empty"));
+    } catch (error) {
+      if (!ctx.current() || request !== sequence) return;
+      markup(status, `<p role="alert">${ctx.escape(errorText(error))}</p>
+        <button class="secondary" type="button" data-retry>${msg("workspace.retry")}</button>`);
+      status.querySelector("button").onclick = () => load(append);
+    }
+  }
+  for (const tab of tabs) tab.onclick = () => {
+    state.inbox = tab.dataset.inboxFilter;
+    void load();
+  };
+  list.addEventListener("click", event => {
+    const notice = event.target.closest(".inbox-system");
+    if (notice) state.inboxEvent = notice.hash.split("/")[1];
+  });
+  more.onclick = () => load(true);
+  header.querySelector("[data-refresh]").onclick = () => load();
+  await load();
 }
 
 function eventRow(item, escape, showTrace = true) {
   const { action, category, target_type, target_id, product_name, created_at, event_kind, to_state } = item;
-  const title = action === "COMPUTE_SLA_EVENT"
-    ? slaLabels[event_kind] ?? "算力服务事件"
-    : actionLabels[action] ?? categories[category];
+  const title = eventTitle(item);
   const quote = target_type === "rfq";
-  const reference = `${quote ? "询价" : "订单"} ${target_id.slice(0, 8).toUpperCase()}`;
+  const id = target_id.slice(0, 8).toUpperCase();
+  const reference = quote ? msg("rfq.reference", { id }) : msg("order.reference", { id });
   const resolution = ["dispute.resolved", "refund.verified"].includes(action) && resolutionLabels[to_state];
   const detail = [product_name, reference, resolution, eventDetails[event_kind]].filter(Boolean).join(" · ");
   const mark = action === "payment.verified" ? "$" : categoryMarks[category];
@@ -70,55 +162,58 @@ function eventRow(item, escape, showTrace = true) {
     <span class="notice-icon" aria-hidden="true">${mark}</span>
     <div class="notice-message">
       <h2>${escape(title)}</h2>
-      <time class="notice-time muted" datetime="${escape(created_at)}" title="${escape(absoluteTime.format(date))}">${escape(displayTime(date))}</time>
+      <time class="notice-time muted" datetime="${escape(created_at)}" title="${escape(dateText(date))}">${escape(displayTime(date))}</time>
       <p class="muted">${escape(detail)}</p>
     </div>
-  </a>${showTrace ? `<a class="notice-trace-link muted" href="#notifications/${encodeURIComponent(item.id)}">追踪事件 #${escape(item.id)}</a>` : ""}</li>`;
+  </a>${showTrace ? `<a class="notice-trace-link muted" href="#notifications/${encodeURIComponent(item.id)}">${msg("notification.trace", { id: item.id })}</a>` : ""}</li>`;
 }
 
 export async function renderNotifications(ctx, id) {
+  const fromInbox = id && id === ctx.supplierView.inboxEvent;
+  if (!id) ctx.supplierView.inboxEvent = null;
   const { panel, svg } = await ctx.mount(artwork, {
-    title: "通知", top: 130, remove: ["Bottom Navigation", "Notice 01", "Notice 02", "Notice 03", "Notice 04"],
-    back: id ? "#notifications" : "#supply", backLabel: id ? "返回通知" : "返回供应工作台",
+    title: msg("nav.notifications"), top: 130, remove: ["Bottom Navigation", "Notice 01", "Notice 02", "Notice 03", "Notice 04"],
+    back: fromInbox ? "#messages" : id ? "#notifications" : "#supply",
+    backLabel: fromInbox ? msg("message.back") : id ? msg("notification.back") : msg("supplier.back"),
   });
   svg.querySelector('text[x="22"][y="134"]')?.remove();
   const heading = Array.from(svg.querySelectorAll("text")).find((text) => text.textContent === "Notifications");
-  if (heading) heading.textContent = "通知";
+  if (heading) setText(heading, msg("nav.notifications"));
 
   panel.classList.add("supplier-notifications");
   const path = `/organizations/${encodeURIComponent(ctx.organizationId)}/supplier-notifications`;
   if (id) {
-    panel.insertAdjacentHTML("beforeend", '<section class="record stack" data-notice-trace><h2>事件追踪</h2></section>');
+    markup(panel, `<section class="record stack" data-notice-trace><h2>${msg("notification.detail")}</h2></section>`, "beforeend");
     const trace = panel.querySelector("[data-notice-trace]");
     try {
       const item = await ctx.api(`${path}/${encodeURIComponent(id)}`);
       const escape = ctx.escape;
-      const recordedAt = new Date(item.created_at).toLocaleString("zh-CN", { timeZone: "UTC", timeZoneName: "short" });
-      trace.insertAdjacentHTML("beforeend", `
-        <dl><div><dt>事件编号</dt><dd>#${escape(item.id)}</dd></div>
-          <div><dt>记录时间</dt><dd><time datetime="${escape(item.created_at)}">${escape(recordedAt)}</time></dd></div>
-          ${item.request_id ? `<div><dt>请求标识</dt><dd>${escape(item.request_id)}</dd></div>` : ""}
-        </dl><ul class="notice-feed" aria-label="关联记录">${eventRow(item, escape, false)}</ul>`);
+      const recordedAt = dateText(item.created_at, "utc");
+      markup(trace, `
+        <dl><div><dt>${msg("notification.event_id")}</dt><dd>#${escape(item.id)}</dd></div>
+          <div><dt>${msg("notification.time")}</dt><dd><time datetime="${escape(item.created_at)}">${escape(recordedAt)}</time></dd></div>
+          ${item.request_id ? `<div><dt>${msg("notification.request_id")}</dt><dd>${escape(item.request_id)}</dd></div>` : ""}
+        </dl><ul class="notice-feed" aria-label="${msg("notification.related")}">${eventRow(item, escape, false)}</ul>`, "beforeend");
     } catch (failure) {
       if ([403, 404].includes(failure.status)) throw failure;
-      trace.insertAdjacentHTML("beforeend", `<p role="alert">${ctx.escape(failure.message)}</p>`);
+      markup(trace, `<p role="alert">${ctx.escape(errorText(failure))}</p>`, "beforeend");
     }
     return;
   }
 
-  panel.insertAdjacentHTML("beforeend", `
-    <div class="notice-filters" role="group" aria-label="通知分类">
+  markup(panel, `
+    <div class="notice-filters" role="group" aria-label="${msg("notification.categories")}">
       ${Object.entries(categories).map(([value, label]) => `<button type="button" class="notice-filter"
         data-category="${value}" aria-pressed="${value === "ALL"}" aria-controls="notice-feed">${label}</button>`).join("")}
     </div>
     <div class="row between">
       <p data-notice-status class="muted" role="status"></p>
-      <button type="button" class="secondary" data-refresh>刷新通知</button>
+      <button type="button" class="secondary" data-refresh>${msg("notification.refresh")}</button>
     </div>
     <p data-error class="form-error" role="alert" hidden></p>
-    <ul id="notice-feed" class="notice-feed" aria-label="通知列表"></ul>
-    <button type="button" class="secondary" data-more hidden>加载更多通知</button>
-  `);
+    <ul id="notice-feed" class="notice-feed" aria-label="${msg("notification.feed")}"></ul>
+    <button type="button" class="secondary" data-more hidden>${msg("notification.more")}</button>
+  `, "beforeend");
   const filters = Array.from(panel.querySelectorAll("[data-category]"));
   const status = panel.querySelector("[data-notice-status]");
   const refresh = panel.querySelector("[data-refresh]");
@@ -136,7 +231,7 @@ export async function renderNotifications(ctx, id) {
     if (append) query.set("before_id", beforeId);
     error.hidden = true;
     refresh.disabled = more.disabled = true;
-    status.textContent = "正在加载通知…";
+    setText(status, msg("notification.loading"));
     list.setAttribute("aria-busy", "true");
     if (!append) {
       list.replaceChildren();
@@ -146,10 +241,10 @@ export async function renderNotifications(ctx, id) {
     try {
       const { items, next_before_id: nextBeforeId } = await ctx.api(`${path}?${query}`);
       if (request !== requestNumber) return;
-      list.insertAdjacentHTML("beforeend", items.map((item) => eventRow(item, ctx.escape)).join(""));
+      markup(list, items.map((item) => eventRow(item, ctx.escape)).join(""), "beforeend");
       beforeId = nextBeforeId;
       more.hidden = beforeId === null;
-      status.textContent = list.children.length ? "" : "当前分类暂无通知。";
+      setText(status, list.children.length ? "" : msg("notification.empty"));
     } catch (failure) {
       if (request !== requestNumber) return;
       if (failure.status === 403 || failure.status === 404) {
@@ -158,7 +253,7 @@ export async function renderNotifications(ctx, id) {
         more.hidden = true;
       }
       (append ? more : list).before(error);
-      error.textContent = failure.message;
+      setText(error, errorText(failure));
       error.hidden = false;
       status.textContent = "";
     } finally {

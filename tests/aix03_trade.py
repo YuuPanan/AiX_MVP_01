@@ -61,6 +61,10 @@ def verify_statement(client, order, buyer, state, paid, *, pending="0"):
         Decimal(order["amount"]), Decimal(pending), Decimal(paid), Decimal("0.00"),
     )
     assert row["payment_status"] == ("PAID" if Decimal(paid) else "PENDING_VERIFICATION" if Decimal(pending) else "UNPAID")
+    if state == "PAYMENT_PENDING":
+        orders = request(client, "GET", "/orders", buyer, params={**params, "rfq_id": order["rfq_id"]}).json()
+        match, = [entry for entry in orders if entry["id"] == order["id"]]
+        assert match["payment_pending_verification"] == bool(Decimal(pending))
     return detail
 
 

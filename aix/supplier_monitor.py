@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import AwareDatetime, BaseModel, ConfigDict
-from sqlalchemy import case, func, literal, select, union_all
+from sqlalchemy import String, case, func, literal, select, tuple_, union_all
 
 from .audit import AuditLog
 from .catalog import Product, Supplier, published_products
@@ -13,8 +13,13 @@ from .db import DB, utcnow
 from .fulfillment import (
     Provision, ProvisionView, Reservation, ReservationView, Resource, SLAEvent, blocking_reservations, reservation_status,
 )
-from .identity import CurrentUser, require_role
-from .procurement import Order, Payment, RFQ, SELLERS, ShortText, StatementView, order_refunds, statement
+from .identity import CurrentUser, Organization, require_role
+from .messages import RFQMessage
+from .procurement import (
+    ComputeScheduleView, Order, Payment, RFQ, SELLERS, ShortText, StatementView, order_refunds,
+    pending_receipt_amount, statement,
+)
+from .token import Usage
 
 router = APIRouter(prefix="/organizations/{organization_id}", tags=["Supplier monitor"])
 Category = Literal["ORDERS", "QUOTES", "SYSTEM"]
@@ -124,13 +129,43 @@ def supplier_overview(organization_id: str, db: DB, user: CurrentUser) -> Suppli
                             published_products=len(published), resources=list(resources.values()))
 
 
+class ConfirmedUsage(BaseModel):
+    used: Decimal
+    quota: Decimal | None
+    unit: str
+    updated_at: AwareDatetime
+
+
+def confirmed_usage(db: DB, orders: list[Order]) -> dict[str, ConfirmedUsage]:
+    # Only the model gateway records measured units. Neither GPU reservations nor
+    # elapsed time are usage. Billable units are capped and discard overages.
+    eligible = {o.id: o for o in orders if o.market == "TOKEN_API" and o.state in (
+        "FULFILLING", "DELIVERED", "ACCEPTED", "COMPLETED", "DISPUTED",
+    )}
+    if not eligible:
+        return {}
+    rows = db.execute(select(Usage.order_id, Usage.unit, func.sum(Usage.units), func.max(Usage.settled_at))
+                      .where(Usage.order_id.in_(eligible), Usage.status == "RECORDED",
+                             Usage.units >= 0, Usage.settled_at.is_not(None))
+                      .group_by(Usage.order_id, Usage.unit))
+    return {
+        order_id: ConfirmedUsage(used=used, unit=unit, updated_at=updated,
+                                 quota=eligible[order_id].snapshot.get("quantity"))
+        for order_id, unit, used, updated in rows if unit == eligible[order_id].snapshot.get("unit")
+    }
+
+
 class SupplierOrder(BaseModel):
+    usage: ConfirmedUsage | None
+    provisioned: bool
     id: str
     rfq_id: str
     market: str
     state: str
     product_name: str
     buyer_name: str
+    buyer_account_type: str | None
+    payment_pending_verification: bool
     currency: str
     amount: Decimal
     created_at: AwareDatetime
@@ -153,6 +188,7 @@ class SLAActivity(BaseModel):
 
 
 class SupplierOrderMonitor(SupplierOrder):
+    compute_schedule: ComputeScheduleView | None
     reservation: ReservationView | None
     provisioning: ProvisionView | None
     statement: StatementView
@@ -172,11 +208,13 @@ class SupplierNotifications(BaseModel):
     next_before_id: int | None
 
 
-def supplier_order(order: Order) -> SupplierOrder:
+def supplier_order(order: Order, pending: bool, provisioned: bool, usage: ConfirmedUsage | None) -> SupplierOrder:
     return SupplierOrder(
+        usage=usage, provisioned=provisioned,
         id=order.id, rfq_id=order.rfq_id, market=order.market, state=order.state,
         product_name=order.snapshot.get("name") or order.id,
         buyer_name=order.snapshot.get("buyer_organization_name") or order.buyer_organization_id,
+        buyer_account_type=order.snapshot.get("buyer_account_type"), payment_pending_verification=pending,
         currency=order.currency, amount=order.amount, created_at=order.created_at,
     )
 
@@ -200,24 +238,27 @@ def list_supplier_orders(
     limit: PageLimit = 25, offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ):
     require_role(db, user, organization_id, *SELLERS)
-    query = select(Order).where(Order.supplier_organization_id == organization_id)
+    query = (select(Order, pending_receipt_amount().is_not(None), Provision.opened_at.is_not(None))
+             .outerjoin(Provision, Provision.order_id == Order.id)
+             .where(Order.supplier_organization_id == organization_id))
     if state is not None:
         query = query.where(Order.state == state)
-    rows = db.scalars(query.order_by(Order.created_at.desc(), Order.id).limit(limit).offset(offset))
-    return [supplier_order(order) for order in rows]
+    rows = db.execute(query.order_by(Order.created_at.desc(), Order.id).limit(limit).offset(offset)).all()
+    usage = confirmed_usage(db, [row[0] for row in rows])
+    return [supplier_order(order, pending, opened, usage.get(order.id)) for order, pending, opened in rows]
 
 
 @router.get("/supplier-orders/{order_id}", response_model=SupplierOrderMonitor)
 def read_supplier_order(organization_id: str, order_id: UUID, db: DB, user: CurrentUser) -> SupplierOrderMonitor:
     require_role(db, user, organization_id, *SELLERS)
-    row = db.execute(select(Order, Reservation, Provision, Payment)
+    row = db.execute(select(Order, Reservation, Provision, Payment, pending_receipt_amount())
                      .outerjoin(Reservation, Reservation.order_id == Order.id)
                      .outerjoin(Provision, Provision.order_id == Order.id)
                      .outerjoin(Payment, Payment.order_id == Order.id)
                      .where(Order.id == str(order_id), Order.supplier_organization_id == organization_id)).one_or_none()
     if row is None:
         raise HTTPException(404, "Supplier order not found")
-    order, reservation, provision, payment = row
+    order, reservation, provision, payment, pending = row
     events = db.execute(select(*event_columns()).where(
         AuditLog.entity_type == "order", AuditLog.entity_id == order.id,
         AuditLog.action.in_((*ORDER_ACTIONS, *SYSTEM_ACTIONS)),
@@ -225,12 +266,14 @@ def read_supplier_order(organization_id: str, order_id: UUID, db: DB, user: Curr
     sla_events = db.scalars(select(SLAEvent).where(SLAEvent.order_id == order.id)
                            .order_by(SLAEvent.occurred_at.desc(), SLAEvent.id).limit(25))
     return SupplierOrderMonitor(
-        **supplier_order(order).model_dump(),
+        **supplier_order(order, pending is not None, bool(provision and provision.opened_at),
+                         confirmed_usage(db, [order]).get(order.id)).model_dump(),
+        compute_schedule=order.snapshot.get("compute_schedule"),
         reservation=ReservationView.model_validate(reservation).model_copy(
             update={"status": reservation_status(reservation, utcnow())},
         ) if reservation else None,
         provisioning=ProvisionView.model_validate(provision, from_attributes=True) if provision else None,
-        statement=statement(order, payment, order_refunds(db, order.id)),
+        statement=statement(order, payment, order_refunds(db, order.id), pending),
         sla_events=[SLAActivity.model_validate(event) for event in sla_events],
         events=[SupplierEvent.model_validate(event) for event in events],
     )
@@ -285,3 +328,75 @@ def read_supplier_notification(
     if row is None:
         raise HTTPException(404, "Supplier notification not found")
     return SupplierNotification.model_validate(row)
+
+
+class InboxItem(BaseModel):
+    key: str
+    updated_at: AwareDatetime
+    product_name: str
+    order_id: str | None
+    rfq_id: str | None
+    buyer_name: str | None
+    body: str | None
+    event_id: int | None
+    action: str | None
+    event_kind: str | None
+
+
+class InboxCursor(BaseModel):
+    as_of: AwareDatetime
+    before_at: AwareDatetime
+    before_key: str
+
+
+class SupplierInbox(BaseModel):
+    items: list[InboxItem]
+    next: InboxCursor | None
+
+
+@router.get("/supplier-inbox")
+def supplier_inbox(organization_id: str, db: DB, user: CurrentUser,
+                   category: Literal["ALL", "BUYERS", "ORDERS", "SYSTEM"] = "ALL", limit: PageLimit = 25,
+                   as_of: AwareDatetime | None = None, before_at: AwareDatetime | None = None,
+                   before_key: ShortText | None = None) -> SupplierInbox:
+    require_role(db, user, organization_id, *SELLERS)
+    if (before_at is None) != (before_key is None):
+        raise HTTPException(422, "Incomplete inbox cursor")
+    now = utcnow()
+    cutoff = min(as_of, now) if as_of else now
+    queries = []
+    if category != "SYSTEM":
+        # One latest visible message per RFQ. A buyer can have multiple independent threads.
+        latest = (select(RFQMessage.id).where(RFQMessage.rfq_id == RFQ.id, RFQMessage.created_at <= cutoff)
+                  .order_by(RFQMessage.id.desc()).limit(1).correlate(RFQ).scalar_subquery())
+        threads = (select(
+            (literal("thread/") + RFQ.id).label("key"),
+            func.coalesce(RFQMessage.created_at, RFQ.created_at).label("updated_at"),
+            Product.name.label("product_name"), Order.id.label("order_id"), RFQ.id.label("rfq_id"),
+            case((Organization.personal_owner_id.is_(None), Organization.name)).label("buyer_name"),
+            RFQMessage.body, literal(None).label("event_id"), literal(None).label("action"),
+            literal(None).label("event_kind"),
+        ).select_from(RFQ).join(Organization, Organization.id == RFQ.buyer_organization_id)
+            .join(Product, Product.id == RFQ.product_id)
+            .outerjoin(RFQMessage, RFQMessage.id == latest)
+            .outerjoin(Order, (Order.rfq_id == RFQ.id) & (Order.created_at <= cutoff))
+            .where(RFQ.supplier_organization_id == organization_id, RFQ.created_at <= cutoff))
+        if category == "ORDERS":
+            threads = threads.where(Order.id.is_not(None))
+        queries.append(threads)
+    if category in ("ALL", "SYSTEM"):
+        event = notification_feed(organization_id, "SYSTEM").c
+        queries.append(select(
+            (literal("system/") + event.id.cast(String)).label("key"), event.created_at.label("updated_at"),
+            event.product_name, event.target_id.label("order_id"), literal(None).label("rfq_id"),
+            literal(None).label("buyer_name"), literal(None).label("body"), event.id.label("event_id"),
+            event.action, event.event_kind,
+        ).where(event.created_at <= cutoff))
+    feed = (union_all(*queries) if len(queries) > 1 else queries[0]).subquery()
+    query = select(feed)
+    if before_at is not None:
+        query = query.where(tuple_(feed.c.updated_at, feed.c.key) < tuple_(before_at, before_key))
+    rows = db.execute(query.order_by(feed.c.updated_at.desc(), feed.c.key.desc()).limit(limit + 1)).mappings().all()
+    items = [InboxItem.model_validate(row) for row in rows[:limit]]
+    cursor = InboxCursor(as_of=cutoff, before_at=items[-1].updated_at, before_key=items[-1].key) if len(rows) > limit else None
+    return SupplierInbox(items=items, next=cursor)

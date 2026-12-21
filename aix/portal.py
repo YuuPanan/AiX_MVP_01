@@ -6,10 +6,16 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
 DESIGN_DIR = Path(__file__).resolve().parent.parent / "AIX-UI-SVG-Sources"
-APP_ASSETS = dict.fromkeys(("main.js", "trade.js", "orders.js", "supplier.js", "monitor.js", "notifications.js"), "text/javascript")
+APP_ASSETS = dict.fromkeys(
+    ("main.js", "i18n.js", "trade.js", "orders.js", "supplier.js", "analytics.js", "monitor.js", "notifications.js"),
+    "text/javascript",
+)
 APP_ASSETS["source.css"] = "text/css"
 APP_ASSETS["mobile.css"] = "text/css"
+APP_ASSETS["supplier-ui.css"] = "text/css"
+APP_ASSETS["supplier-ui.js"] = "text/javascript"
 APP_ASSETS["mobile-trade.js"] = "text/javascript"
+APP_ASSETS["zh-CN.json"] = APP_ASSETS["en.json"] = "application/json"
 MOBILE_ARTWORK = {
     "list.jpg",
     "product.jpg",
@@ -35,6 +41,7 @@ ARTWORK = {
     "aix_notifications_icon_active.svg",
     "aix_product_details_reviews_unified.svg",
     "aix_supplier_messages_unified.svg",
+    "aix_supplier_icons.svg",
     "aix_supplier_buyer_chat_unified.svg",
     "aix_wallet_v2_01_home.svg",
     "aix_wallet_v2_03_contract_protection.svg",

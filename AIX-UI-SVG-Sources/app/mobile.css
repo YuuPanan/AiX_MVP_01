@@ -61,4 +61,8 @@ body.aix-mobile { background:#ebece9; }
 .figma-result .figma-cta {grid-column:1 / -1; justify-self:end; width:calc(50% - 4px);}
 .figma-compare-button {grid-area:1 / 1; align-self:end; width:calc(50% - 4px);}
 .figma-supplier-counts strong {display:block; font-size:24px; color:var(--figma-action); margin-top:4px;}
-
+html:lang(en) .aix-mobile .workspace-links .nav-icon { display:block; width:21px; height:21px; }
+html:lang(en) .aix-mobile .workspace-links span, .aix-mobile .workspace [data-language] span {
+  position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);
+}
+html:lang(en) .figma-nav a { text-align:center; }

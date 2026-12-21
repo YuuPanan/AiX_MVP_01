@@ -83,14 +83,16 @@ def check_event_trace(client, timeout_request, supplier_org, seller, buyer_org, 
     event, = [item for item in items if item["request_id"] == timeout_request]
     assert event["action"] == "TOKEN_CALL_REVIEW_REQUIRED" and event["event_kind"] == "TIMEOUT"
     assert request(client, "GET", f"{feed}/{event['id']}", seller).json() == event
-    request(client, "GET", f"{feed}/{event['id']}", buyer, status=404)
-    request(client, "GET", f"/organizations/{buyer_org}/supplier-notifications/{event['id']}", buyer, status=404)
+    foreign = request(client, "GET", f"{feed}/{event['id']}", buyer, status=404)
+    assert foreign.headers["X-AIX-Error-Code"] == "error.organization_access"
+    denied = request(client, "GET", f"/organizations/{buyer_org}/supplier-notifications/{event['id']}", buyer, status=403)
+    assert denied.headers["X-AIX-Error-Code"] == "error.forbidden_role"
     first = request(client, "GET", feed, seller, params={"category": "SYSTEM", "limit": 1}).json()
     second = request(client, "GET", feed, seller, params={
         "category": "SYSTEM", "limit": 1, "before_id": first["next_before_id"],
     }).json()
     assert first["items"][0]["id"] > second["items"][0]["id"]
-    print(f"PASS trace {event['id']}: matches request {timeout_request}, two cross-enterprise denials, stable pagination")
+    print(f"PASS trace {event['id']}: matches request {timeout_request}, organization and role denials, stable pagination")
 
 
 def check_compute(client, sku, buyer_company, buyer, seller, operator):

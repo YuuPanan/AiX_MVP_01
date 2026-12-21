@@ -113,12 +113,19 @@ def check_api(client, auth, data, mode):
     assert (csv["verified_paid"], csv["currency"], csv["order_state"]) == ("15.00", "USD", "COMPLETED")
 
 
+def menu_for(page, mode):
+    if mode == "supplier" and "/mobile/" in page.url:
+        return {"supply": "首页", "monitor": "监控", "notifications": "通知", "messages": "消息", "profile": "个人"}
+    return MENU[mode]
+
+
 def home(page, mode):
     page.wait_for_url("**/#" + HOME[mode])
     expect(page.locator("body")).to_have_attribute("data-mode", mode)
-    expect(page.locator(NAV)).to_have_text(list(MENU[mode].values()))
+    expected = menu_for(page, mode)
+    expect(page.locator(NAV)).to_have_text(list(expected.values()))
     expect(page.locator(NAV + "[aria-current=page]")).to_have_attribute("href", "#" + HOME[mode])
-    assert page.locator(NAV).evaluate_all("links => links.map(a => a.hash.slice(1))") == list(MENU[mode])
+    assert page.locator(NAV).evaluate_all("links => links.map(a => a.hash.slice(1))") == list(expected)
     if mode == "buyer":
         expect(page.locator("[data-search]")).to_be_visible()
 
@@ -164,17 +171,24 @@ def check_supplier_navigation(page, output):
     current = page.locator(NAV + "[aria-current=page]")
     page.locator('.supplier-shortcuts a[href="#supply/products"]').click()
     expect(page.locator('[aria-label="供应档案"]')).to_be_visible()
+    expect(page.locator('.catalog-link canvas').first).to_be_visible()
     expect(current).to_have_attribute("href", "#supply")
     for parent, child in (("rfqs", "quotes"), ("orders", "monitor")):
-        page.locator(f'{NAV}[href="#{parent}"]').click()
+        mobile = "/mobile/" in page.url
+        if mobile:
+            page.locator(f'{NAV}[href="#supply"]').click()
+            page.locator(f'.supplier-shortcuts a[href="#{parent}"]').click()
+        else:
+            page.locator(f'{NAV}[href="#{parent}"]').click()
+        destination = ("supply" if parent == "rfqs" else "monitor") if mobile else parent
         tabs = page.locator(".supplier-views")
         expect(tabs.locator("a[aria-current=page]")).to_have_attribute("href", "#" + parent)
         tabs.locator(f'a[href="#{child}"]').click()
         expect(tabs.locator("a[aria-current=page]")).to_have_attribute("href", "#" + child)
-        expect(current).to_have_attribute("href", "#" + parent)
+        expect(current).to_have_attribute("href", "#" + destination)
         page.reload()
         expect(tabs.locator("a[aria-current=page]")).to_have_attribute("href", "#" + child)
-        expect(current).to_have_attribute("href", "#" + parent)
+        expect(current).to_have_attribute("href", "#" + destination)
         expect(page.locator("[data-inquiries]" if child == "quotes" else "[data-list]")).to_be_visible()
         page.screenshot(path=output / f"supplier-{child}.png")
         page.go_back()
@@ -193,7 +207,8 @@ def check_exclusive(page, entry, client, data, mode, output):
         expect(page.locator(".fleet-inventory .rental-link")).to_have_count(2)
         expect(page.locator(".gpu-ring")).to_have_count(0)
         expect(page.locator(".supplier-shortcuts a")).to_have_text(
-            ["商品与资质", "收到的询价", "报价", "供应订单", "履约", "供应账单"])
+            ["收到的询价", "供应订单", "商品与资质", "经营分析"])
+        expect(page.locator(".dashboard-links a")).to_have_text(["报价", "履约", "供应账单"])
     if buying:
         if entry.endswith("/mobile/"):
             page.locator("[data-market=TOKEN_API]").click()
@@ -232,7 +247,7 @@ def check_exclusive(page, entry, client, data, mode, output):
         expect(page.locator(f'a[href="#quotes/{data.trade["rfq_id"]}"]')).to_be_visible()
         page.locator(f'a[href="#quotes/{data.trade["rfq_id"]}"]').click()
         expect(page.locator("[data-refresh-quotes]")).to_be_visible()
-        expect(page.locator(NAV + "[aria-current=page]")).to_have_attribute("href", "#rfqs")
+        expect(page.locator(NAV + "[aria-current=page]")).to_have_attribute("href", "#supply" if entry.endswith("/mobile/") else "#rfqs")
         expect(page.locator(".supplier-views")).to_have_count(0)
         page.goto(entry + "#monitor")
         progress = page.locator('[data-list] a[href^="#monitor/"]')
@@ -241,7 +256,7 @@ def check_exclusive(page, entry, client, data, mode, output):
             "#monitor/" + item["id"] for item in (data.trade, data.extra["supplier"])}
         progress.first.click()
         expect(page.get_by_label("返回履约监控列表")).to_be_visible()
-        expect(page.locator(NAV + "[aria-current=page]")).to_have_attribute("href", "#orders")
+        expect(page.locator(NAV + "[aria-current=page]")).to_have_attribute("href", "#monitor" if entry.endswith("/mobile/") else "#orders")
         expect(page.locator(".supplier-views")).to_have_count(0)
         page.goto(entry + "#notifications")
         events = page.locator(".notice-event")
@@ -362,7 +377,7 @@ def check_registration(page, entry, client, data, output):
         assert registration.value.status == 201
         mode = "buyer" if intent == "buyer" else "supplier"
         page.wait_for_url("**/#" + HOME[mode])
-        expect(page.locator(NAV)).to_have_text(list(MENU[mode].values()))
+        expect(page.locator(NAV)).to_have_text(list(menu_for(page, mode).values()))
         if intent == "join":
             home(page, "supplier")
             expect(page.locator("[data-active-orders]")).to_have_text("1")
@@ -428,7 +443,7 @@ def check_equipment(page, entry, account, output):
     expect(pool.locator(".rental-link")).to_have_count(3)
     pool.locator(".rental-link").first.click()
     page.wait_for_url("**/#monitor/*")
-    expect(page.locator(NAV + "[aria-current=page]")).to_have_attribute("href", "#orders")
+    expect(page.locator(NAV + "[aria-current=page]")).to_have_attribute("href", "#monitor" if entry.endswith("/mobile/") else "#orders")
     expect(page.locator("body")).to_contain_text("H100 算力池")
     page.go_back()
     home(page, "supplier")
@@ -439,6 +454,62 @@ def check_equipment(page, entry, account, output):
     expect(page.locator(".gpu-ring strong")).to_have_text("62.5%")
     sign_out(page)
     print(f"PASS {output.name} GPU inventory, rental schedule, monitor and refresh")
+
+
+def check_english(page, entry, account, data, output):
+    switch = page.locator("button[data-language]")
+    nav = page.locator('nav[aria-label="Main navigation"] > a')
+    page.goto(entry + "#login")
+    switch.click()
+    expect(page.locator("html")).to_have_attribute("lang", "en")
+    expect(page.locator(".auth-form h1")).to_have_text("Sign in to AIX")
+    page.screenshot(path=output / "english-login.png")
+    page.goto(entry + "#register/join")
+    expect(page.locator("form[data-auth=register] input[name=invitation_code]")).to_have_attribute(
+        "placeholder", "Enter your invitation code")
+    page.reload()
+    expect(page.get_by_text("Join an organization", exact=True).first).to_be_visible()
+
+    for supplier in (True, False):
+        page.goto(entry + "#login")
+        form = page.locator("form[data-auth=login]")
+        for field, value in (account if supplier else data.accounts["buyer"]).items():
+            form.locator(f"[name={field}]").fill(value)
+        form.locator("button[type=submit]").click()
+        if supplier:
+            expect(nav).to_have_text(["Home", "Monitor", "Notifications", "Messages", "Profile"]
+                                     if entry.endswith("/mobile/") else ["Dashboard", "Quotes", "Orders", "Billing"])
+            expect(page.locator(".gpu-ring strong")).to_have_text("62.5%")
+            expect(page.locator(".gpu-allocation dt")).to_have_text(["Rented", "Reserved", "Idle", "Unavailable"])
+            expect(page.locator(".equipment").first).to_contain_text("上海")
+            page.screenshot(path=output / "english-supplier.png")
+            page.goto(entry + "#market")
+            expect(page.locator("body")).to_have_attribute("data-page", "supply")
+            if entry.endswith("/mobile/"):
+                page.locator('.dashboard-links a[href="#wallet"]').click()
+            else:
+                nav.last.click()
+            expect(page.locator('[data-results] a[href^="#orders/"]')).to_have_count(6)
+        else:
+            expect(nav).to_have_text(["Market", "RFQs", "Orders", "Billing"])
+            expect(page.locator("[data-search]")).to_be_visible()
+            page.screenshot(path=output / "english-market.png")
+            page.goto(entry + "#orders/" + data.trade["id"])
+            expect(page.locator(".order-total")).to_contain_text("USD 15.00")
+            expect(page.locator(".order-summary")).to_contain_text("Completed")
+            page.screenshot(path=output / "english-order.png")
+        switch.click()
+        expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
+        expect(page.locator(NAV)).to_have_text(list(menu_for(page, "supplier" if supplier else "buyer").values()))
+        if supplier:
+            expect(page.locator("[data-page-count]")).to_have_text("6")
+        else:
+            check_detail(page, True)
+        sign_out(page)
+        if supplier:
+            switch.click()
+            expect(page.locator("html")).to_have_attribute("lang", "en")
+    print(f"PASS {output.name} English registration, language preference, supplier, buyer and billing")
 
 
 def run(client, browser, output):
@@ -463,6 +534,7 @@ def run(client, browser, output):
             check_registration(page, entry, client, data, directory)
             with patch("aix.supplier_monitor.utcnow", return_value=start):
                 check_equipment(page, entry, account, directory)
+                check_english(page, entry, account, data, directory)
             assert not errors, errors
         finally:
             context.close()
@@ -471,7 +543,7 @@ def run(client, browser, output):
     (output / "evidence.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def main():
+def main(scenario=run):
     parser = ArgumentParser(description=__doc__)
     for option in ("settings", "browser", "output-dir"):
         parser.add_argument(f"--{option}", type=lambda path: Path(path).resolve(), required=True)
@@ -496,7 +568,7 @@ def main():
               local_web() as client, sync_playwright() as playwright):
             browser = playwright.chromium.launch(executable_path=str(args.browser), args=["--disable-background-networking"])
             try:
-                run(client, browser, args.output_dir)
+                scenario(client, browser, args.output_dir)
             finally:
                 browser.close()
 
