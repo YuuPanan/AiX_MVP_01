@@ -195,29 +195,37 @@ def blocking_reservations(now: datetime):
     return or_(Reservation.status == "CONFIRMED", and_(Reservation.status == "HELD", Reservation.expires_at > now))
 
 
+def occupied_periods(db: Session, resource_ids, starts_at: datetime, ends_at: datetime,
+                     now: datetime, exclude_order_id: str | None = None):
+    # The same overlap rule serves public previews and writers holding the resource row lock.
+    def periods(model):
+        query = select(model.resource_id, model.starts_at, model.ends_at, model.gpu_count).where(
+            model.resource_id.in_(resource_ids), model.starts_at < ends_at, model.ends_at > starts_at,
+        )
+        if exclude_order_id is not None:
+            query = query.where(model.order_id != exclude_order_id)
+        return query
+
+    reserved = periods(Reservation).where(blocking_reservations(now))
+    return db.execute(union_all(periods(Provision), reserved))
+
+
+def free_cards(count: int, starts_at: datetime, ends_at: datetime, periods) -> int:
+    changes = []
+    for _, start, end, cards in periods:
+        changes.extend(((max(start, starts_at), cards), (min(end, ends_at), -cards)))
+    occupied = peak = 0
+    # At a shared boundary releases sort before additions.
+    for _, change in sorted(changes):
+        occupied += change
+        peak = max(peak, occupied)
+    return max(0, count - peak)
+
+
 def capacity_available(db: Session, resource: Resource, starts_at: datetime, ends_at: datetime,
                        gpu_count: int, now: datetime, *, exclude_order_id: str | None = None) -> bool:
-    # Both writers hold the resource row lock. Provisioned reservations are counted by the actual provision.
-    provisions = select(Provision.starts_at, Provision.ends_at, Provision.gpu_count).where(
-        Provision.resource_id == resource.id, Provision.starts_at < ends_at, Provision.ends_at > starts_at,
-    )
-    reservations = select(Reservation.starts_at, Reservation.ends_at, Reservation.gpu_count).where(
-        Reservation.resource_id == resource.id, Reservation.starts_at < ends_at, Reservation.ends_at > starts_at,
-        blocking_reservations(now),
-    )
-    if exclude_order_id is not None:
-        provisions = provisions.where(Provision.order_id != exclude_order_id)
-        reservations = reservations.where(Reservation.order_id != exclude_order_id)
-    overlapping = db.execute(union_all(provisions, reservations)).all()
-    changes = [(starts_at, gpu_count), (ends_at, -gpu_count)]
-    for start, end, count in overlapping:
-        changes.extend(((max(start, starts_at), count), (min(end, ends_at), -count)))
-    reserved = 0
-    for _, change in sorted(changes):
-        reserved += change
-        if reserved > resource.gpu_count:
-            return False
-    return True
+    periods = occupied_periods(db, [resource.id], starts_at, ends_at, now, exclude_order_id)
+    return free_cards(resource.gpu_count, starts_at, ends_at, periods) >= gpu_count
 
 
 def require_schedule_rights(db: Session, order: Order, ends_at: datetime, *, lock: bool = True) -> Product:

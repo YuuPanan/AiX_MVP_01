@@ -16,7 +16,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import attachments, catalog, covers, fulfillment, identity, messages, operations, procurement, purchasing, supplier_analytics, supplier_monitor, token, token_image, trust
+from . import attachments, catalog, covers, fulfillment, identity, market, messages, operations, procurement, purchasing, supplier_analytics, supplier_monitor, token, token_image, trust
 from .audit import request_context
 from .db import DB, database_url, engine, utcnow, verify_runtime_role
 from .error_codes import error_code
@@ -155,7 +155,7 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=422, content={"detail": errors}, headers={"X-AIX-Error-Code": "error.validation"})
 
     for module in (identity, catalog, procurement, purchasing, fulfillment, token, token_image, messages,
-                   attachments, covers, operations, supplier_analytics, supplier_monitor, trust):
+                   attachments, covers, market, operations, supplier_analytics, supplier_monitor, trust):
         app.include_router(module.router, prefix=API_PREFIX)
     return app
 

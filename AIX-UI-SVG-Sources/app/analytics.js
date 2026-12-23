@@ -3,21 +3,28 @@ import { usageUnits } from "./orders.js";
 import { trend } from "./supplier-ui.js";
 
 const metrics = { revenue: msg("analytics.revenue"), orders: msg("analytics.orders"), usage: msg("analytics.usage") };
+const measures = {
+  orders: { orders:msg("analytics.count_label"), order_amount:msg("analytics.amount") },
+  usage: { usage:msg("analytics.measured"), reserved_hours:msg("analytics.booked") },
+};
 const ranges = { "7D": msg("analytics.week"), "30D": msg("analytics.month"), "90D": msg("analytics.quarter"), "1Y": msg("analytics.year") };
 const kinds = {
+  order_amount: msg("analytics.amount"), reserved_hours:msg("analytics.booked"),
   orders: msg("analytics.created"), verified_paid: msg("analytics.receipts"),
   verified_refunded: msg("analytics.refunds"), usage: msg("monitor.confirmed"),
 };
 const definitions = {
+  order_amount: msg("analytics.amount_basis"), reserved_hours: msg("analytics.booked_basis"),
   orders: msg("analytics.order_basis"), revenue: msg("analytics.cash_basis"), usage: msg("analytics.usage_basis"),
 };
 const empty = {
+  order_amount: msg("analytics.no_orders"), reserved_hours: msg("analytics.no_bookings"),
   orders: msg("analytics.no_orders"), revenue: msg("analytics.no_payments"), usage: msg("analytics.no_usage"),
 };
 
 function valueLabel(series, value) {
   if (series.kind === "orders") return msg("analytics.count", { count: decimal(value) });
-  if (series.kind === "usage") return `${decimal(value)} ${usageUnits[series.unit] ?? series.unit}`;
+  if (series.kind === "usage" || series.kind === "reserved_hours") return `${decimal(value)} ${usageUnits[series.unit] ?? series.unit}`;
   return amount(value, series.unit);
 }
 
@@ -47,6 +54,7 @@ export function renderAnalytics(ctx, root, detail = false) {
       ${Object.entries(ranges).map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}
     </select>`}
   </div>
+  <div class="analysis-measures"></div>
   <div class="analysis-body">
     ${detail ? "" : `<a class="analysis-link" href="#supply/analytics" aria-label="${msg("analytics.open")}" title="${msg("analytics.open")}">
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 12H20M13 5L20 12L13 19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></a>`}
@@ -104,7 +112,20 @@ export function renderAnalytics(ctx, root, detail = false) {
 
   async function load() {
     const request = ++sequence;
-    for (const tab of tabs) tab.setAttribute("aria-pressed", String(tab.dataset.metric === state.metric));
+    const section = Object.keys(measures).find(k => Object.hasOwn(measures[k], state.metric)) ?? state.metric;
+    for (const tab of tabs) tab.setAttribute("aria-pressed", String(tab.dataset.metric === section));
+    const sub = root.querySelector(".analysis-measures");
+    sub.hidden = !measures[section];
+    if (!sub.hidden) {
+      markup(sub, Object.entries(measures[section]).map(([key,label]) =>
+        `<button type="button" data-measure="${key}" aria-pressed="${key === state.metric}">${label}</button>`).join(""));
+      sub.querySelectorAll("button").forEach(b => b.onclick = () => {
+        state.metric = b.dataset.measure;
+        state.group = "";
+        void load();
+        sub.querySelector('[aria-pressed=true]').focus({preventScroll:true});
+      });
+    }
     result.setAttribute("aria-busy", "true");
     setText(result, msg("common.loading"));
     if (summary) setText(summary, msg("common.loading"));

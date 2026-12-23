@@ -1,15 +1,11 @@
 import { msg, errorText, markup, setLabel, setText, dateText, decimal, amount } from "./i18n.js";
-import { bindEstimate, fixedDigits, marketComparison, mobileMarket, mobileProduct, price, productSpecs, quoteCents, searchMarket, showCover } from "./mobile-trade.js";
+import { bindEstimate, fixedDigits, mobileProduct, price, quoteCents, showCover } from "./mobile-trade.js";
+import { renderMarket } from "./market.js";
+import { detailFacts, useRentalWindow } from "./listing.js";
 import { buyerName, quoteBreakdown, usageUnits as units } from "./orders.js";
 import { buyerAvatar, markRead, renderInbox, watchMessages } from "./notifications.js";
 import { bindStatusFilters, statusFilters, supplierIcon } from "./supplier-ui.js";
 
-const marketplace = "aix_buyer_region_filtered_marketplace.svg";
-const productScreen = "aix_product_details_reviews_unified.svg";
-const rfqListScreen = "prototype_screens/prototype_quote_01_phone_01_quote_requests.svg";
-const rfqDetailScreen = "prototype_screens/prototype_quote_02_phone_02_review_quote.svg";
-const threadListScreen = "aix_supplier_messages_unified.svg";
-const threadScreen = "aix_supplier_buyer_chat_unified.svg";
 const rfqStates = { SUBMITTED: msg("rfq.status.submitted"), QUOTED: msg("rfq.status.quoted"), ACCEPTED: msg("rfq.status.accepted"), REJECTED: msg("rfq.status.declined") };
 const quoteStates = { SENT: msg("quote.status.sent"), ACCEPTED: msg("quote.status.accepted"), DECLINED: msg("quote.status.closed"), EXPIRED: msg("quote.status.expired") };
 const discrete = new Set(["TOKEN", "INPUT_TOKEN", "OUTPUT_TOKEN", "IMAGE", "REQUEST", "INSTANCE"]);
@@ -78,87 +74,6 @@ function bindPager(ctx, panel, handler) {
   });
 }
 
-function marketArtwork(svg) {
-  const group = svg.querySelector('[id="Product_China_Telecom"]');
-  const art = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  art.setAttribute("viewBox", "40 306 100 96");
-  art.setAttribute("width", "72");
-  art.setAttribute("height", "70");
-  art.setAttribute("aria-hidden", "true");
-  if (group) {
-    art.append(...Array.from(group.children).slice(1, 4).map((node) => node.cloneNode(true)));
-    group.remove();
-  }
-  return art;
-}
-
-function boardLabel(svg, original, label) {
-  const node = Array.from(svg.querySelectorAll("text")).find((text) => text.textContent === original);
-  if (node) setText(node, label);
-}
-
-async function renderMarket(ctx) {
-  const escape = ctx.escape;
-  const { header, panel, svg } = await ctx.mount(marketplace, {
-    title: msg("market.heading"), top: 101,
-    remove: ["Search_Field", "Region_Context", "Product_US_Compute_Hub"],
-  });
-  boardLabel(svg, "Compute Marketplace", msg("market.heading"));
-  const illustration = marketArtwork(svg);
-  markup(panel, `<form data-search class="stack">
-    <div class="market-search">
-      <label><span class="sr-only">${msg("market.search_hint")}</span><input type="search" name="q" maxlength="120" enterkeyhint="search" placeholder="${msg("market.search_hint")}"></label>
-      <button class="primary" type="submit">${msg("market.search")}</button>
-    </div>
-    <label><span class="sr-only">${msg("market.selector")}</span><select name="market"><option value="COMPUTE">${msg("market.gpu")}</option><option value="TOKEN_API">${msg("market.model_api")}</option></select></label>
-    <details><summary><span>${msg("market.filters")}</span> ${msg("market.filter_price")}</summary></details>
-  </form>
-  <section aria-label="${msg("market.compare")}" data-compare hidden></section>
-  <section data-products class="stack" aria-label="${msg("market.search_results")}"></section>`, "beforeend");
-  const comparison = marketComparison(ctx, panel);
-  const search = panel.querySelector("[data-search]");
-  const results = panel.querySelector("[data-products]");
-  const filters = search.querySelector("details");
-  filters.id = "market-filters";
-  const expand = document.createElement("button");
-  expand.type = "button";
-  expand.className = "secondary";
-  setLabel(expand, "aria-label", msg("market.filter_label"));
-  expand.innerHTML = '<svg viewBox="339 61 24 24" width="24" height="24" aria-hidden="true"></svg>';
-  expand.firstElementChild.append(svg.querySelector('[id="Header"] g'));
-  expand.setAttribute("aria-expanded", "false");
-  expand.setAttribute("aria-controls", filters.id);
-  filters.addEventListener("toggle", () => expand.setAttribute("aria-expanded", String(filters.open)));
-  expand.addEventListener("click", () => {
-    filters.open = !filters.open;
-    if (filters.open) filters.querySelector("input").focus();
-  });
-  header.append(expand);
-  return searchMarket(ctx, search, results, (items, offset, changePage) => {
-    markup(results, `<p role="status" class="muted">${items.length ? msg("market.results", { count: Math.min(items.length, pageSize) }) : msg("market.no_match")}</p>
-      ${items.slice(0, pageSize).map((product) => `<article class="record product-card">
-        <div class="row" data-product-item>
-          <div><h3>${escape(product.name)}</h3>
-            <p class="product-cost"><strong>${escape(money(product.unit_price, product.currency))}</strong> / ${escape(units[product.unit] ?? product.unit)}</p>
-          </div>
-        </div>
-        <div class="product-specs">${productSpecs(product).map(text => `<span>${escape(text)}</span>`).join("")}</div>
-        <p class="muted">${escape(product.service_region)} · ${escape(product.supplier_name)}</p>
-        <div class="actions">
-          <button type="button" class="secondary" data-compare-id="${escape(product.id)}"></button>
-          <a class="primary" href="#product/${itemId(product.id)}" aria-label="${msg("market.product_link", { name: product.name })}">${msg("market.details")}</a>
-        </div>
-      </article>`).join("")}${pager(offset, items.length)}`);
-    results.querySelectorAll("[data-product-item]").forEach((card, i) => {
-      const placeholder = illustration.cloneNode(true);
-      card.prepend(placeholder);
-      showCover(placeholder, items[i]);
-    });
-    comparison.bind(items.slice(0, pageSize));
-    bindPager(ctx, results, changePage);
-  }, comparison.clear);
-}
-
 function productSpec(product) {
   const spec = product.specification;
   return product.market === "COMPUTE" ? [
@@ -195,13 +110,9 @@ async function renderTrust(ctx, panel, productId) {
 
 async function renderProduct(ctx, id) {
   const escape = ctx.escape;
-  const { panel, svg } = await ctx.mount(productScreen, {
-    title: msg("product.details"), top: 258, back: "#market", backLabel: msg("product.back"),
-    remove: ["Product Summary", "Service Facts", "Tabs", "Reviews Summary", "Buyer Review", "Sticky Actions"],
+  const { panel } = ctx.mount({
+    title: msg("product.details"), back: "#" + (ctx.marketSearch.returnTo ?? "market"), backLabel: msg("product.back"),
   });
-  svg.setAttribute("viewBox", "24 108 342 142");
-  svg.setAttribute("width", "342");
-  svg.setAttribute("height", "142");
   const product = await ctx.api(`/products/${itemId(id)}`);
   const profile = await ctx.api(`/suppliers/${itemId(product.supplier_id)}/public-profile`);
   const spec = [...productSpec(product), [msg("product.region"), product.service_region]];
@@ -215,6 +126,7 @@ async function renderProduct(ctx, id) {
     <p class="product-cost"><strong>${escape(money(product.unit_price, product.currency))}</strong> / ${escape(units[product.unit] ?? product.unit)}</p>
     <p>${escape(profile.name)}${profile.verified ? ` ${msg("product.authorized")}` : ""}</p>
     <dl>${spec.map(([label, value]) => `<div><dt>${label}</dt><dd>${escape(value ?? "—")}</dd></div>`).join("")}</dl>
+    <section data-listing-facts></section>
     ${!blocked ? `<details class="inquiry-details"><summary>${msg("rfq.create")}</summary><form class="stack" data-rfq>
       <p data-procurement-subject>${msg("rfq.buyer", { name: ctx.organizationName })}</p>
       ${scheduled ? `
@@ -233,10 +145,11 @@ async function renderProduct(ctx, id) {
   </section>`, "beforeend");
 
   const hero = panel.querySelector(".product-hero");
-  hero.prepend(svg);
+  void detailFacts(ctx, product, panel);
   showCover(hero.querySelector("img"), product);
   panel.querySelector("[data-blocked-inquiry]")?.addEventListener("click", () => ctx.showPurchaseIssue(blocked));
   const form = panel.querySelector("[data-rfq]");
+  if (scheduled) useRentalWindow(ctx, form);
   if (form) bindEstimate(form, product, scheduled);
   if (form) ctx.bind(form, async (fields) => {
     const body = {
@@ -260,18 +173,10 @@ async function renderRfqList(ctx, route, system = false) {
   const title = system ? msg("notification.system") : inbox ? msg("nav.messages") : messages ? msg("rfq.messages") : quotes ? msg("supplier.quotes") :
     ctx.role === "supplier" ? msg("nav.incoming_rfqs") : ctx.role === "buyer" ? msg("nav.purchase_rfqs") : msg("rfq.list");
   const states = quotes ? { QUOTED: msg("rfq.status.quoted"), ACCEPTED: msg("rfq.status.accepted") } : { "": msg("rfq.all"), ...rfqStates };
-  const { panel, svg, header } = await ctx.mount(messages ? threadListScreen : rfqListScreen, {
-    title, top: messages ? 134 : 114, crop: messages ? 76 : 55,
-    back: system ? "#messages" : !messages && ctx.role === "supplier" ? "#supply" : undefined,
+  const { panel, header } = ctx.mount({
+    title, back: system ? "#messages" : !messages && ctx.role === "supplier" ? "#supply" : undefined,
     backLabel: system ? msg("message.back") : msg("supplier.back"),
-    remove: messages ? [
-      "Message Filters", "Conversation Nova AI", "Conversation Pixel Lab",
-      "Conversation Sora Compute", "Conversation Global Media", "Conversation Beijing Robotics",
-    ] : ["Quote Card Pending", "Quote Card Approved", "Quote Card Declined"],
   });
-  boardLabel(svg, messages ? "Messages" : "Quote Requests", title);
-  if (messages) svg.querySelector('[id="Header"] text:first-child')?.remove();
-  else svg.querySelector('path[d="M128 268 L118 278 L128 288"]')?.remove();
   if (inbox) return renderInbox(ctx, panel, header, system);
   markup(panel, `
     ${messages ? "" : `<form data-state-filter class="stack">
@@ -414,11 +319,10 @@ function rfqSummary(ctx, rfq, product, quotes) {
 async function renderRfq(ctx, id, route) {
   const escape = ctx.escape;
   const path = `/rfqs/${itemId(id)}`;
-  const { panel, svg } = await ctx.mount(rfqDetailScreen, {
-    title: ctx.role === "supplier" ? msg("supplier_ui.review") : msg("rfq.heading"), top: 114, crop: 55, back: `#${route}`, backLabel: route === "quotes" ? msg("quote.back") : msg("quote.back_rfqs"),
+  const { panel } = ctx.mount({
+    title: ctx.role === "supplier" ? msg("supplier_ui.review") : msg("rfq.heading"),
+    back: `#${route}`, backLabel: route === "quotes" ? msg("quote.back") : msg("quote.back_rfqs"),
   });
-  svg.querySelector('path[d="M656 268 L646 278 L656 288"]')?.remove();
-  boardLabel(svg, "Review Quote Request", msg("rfq.heading"));
   const rfq = await ctx.api(ctx.scoped(path));
   const [quotes, product] = await Promise.all([ctx.api(ctx.scoped(`${path}/quotes`)), optionalProduct(ctx, rfq.product_id)]);
   const canQuote = ctx.role === "operator" || (ctx.role === "supplier" && ctx.organizationId === rfq.supplier_organization_id);
@@ -577,19 +481,9 @@ async function renderThread(ctx, id) {
   const escape = ctx.escape;
   const rfqPath = `/rfqs/${itemId(id)}`;
   const path = `${rfqPath}/messages`;
-  const { panel, svg, header } = await ctx.mount(threadScreen, {
-    title: msg("message.title"), top: 99, crop: 36, back: "#messages", backLabel: msg("message.back"),
-    remove: ["Order Context", "Messages", "Quick Actions", "Message Composer"],
+  const { panel, header } = ctx.mount({
+    title: msg("message.title"), back: "#messages", backLabel: msg("message.back"),
   });
-  const artwork = svg.getElementById("Chat Header");
-  if (artwork) {
-    const title = artwork.querySelector("text");
-    setText(title, msg("message.title"));
-    title.setAttribute("x", "54");
-    title.setAttribute("y", "72");
-    title.setAttribute("font-size", "19");
-    artwork.replaceChildren(title);
-  }
   header.classList.add("thread-header");
   const combined = ctx.role === "supplier" || ctx.role === "buyer";
   const selling = ctx.role === "supplier";
@@ -762,11 +656,10 @@ async function renderThread(ctx, id) {
 }
 
 export function renderTrade(ctx, page, id) {
+  if (page === "market") return renderMarket(ctx, id);
   if (ctx.mobile) {
-    if (page === "market") return mobileMarket(ctx);
     if (page === "product" && id) return mobileProduct(ctx, id, location.hash.split("/")[2] === "quote", renderTrust);
   }
-  if (page === "market") return renderMarket(ctx);
   if (page === "product") return renderProduct(ctx, id);
   if (page === "messages" && id === "system" && ["supplier", "buyer"].includes(ctx.role)) return renderRfqList(ctx, page, true);
   if (page === "messages" && id) return renderThread(ctx, id);

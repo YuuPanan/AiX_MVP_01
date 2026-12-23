@@ -18,7 +18,7 @@ from playwright.sync_api import expect, sync_playwright
 app = FastAPI()
 runpy.run_path(str(Path(__file__).resolve().parents[1] / "aix" / "portal.py"))["install_portal"](app)
 gpu = dict(id="gpu", market="COMPUTE", supplier_id="vendor", supplier_name="QA Compute",
-           name="H100", currency="USD", unit="GPU_HOUR", unit_price="2.10", service_region="US",
+           registered_gpus=8, available_gpus=None, name="H100", currency="USD", unit="GPU_HOUR", unit_price="2.10", service_region="US",
            specification=dict(gpu_model="H100", gpu_count=8, vram_gb=80, physical_region="us-east-1"))
 model = dict(gpu, id="api", market="TOKEN_API", name="QA Model", unit="IMAGE",
              specification=dict(model="qa-image", model_version="v1", api_type="IMAGE"))
@@ -63,7 +63,12 @@ def check(page, entry, client, *, operator=False):
             return route.fulfill(json=dict(user=user, current=identity, options=[identity]))
         if path == "products/api":
             return route.fulfill(status=503, json={"detail": "QA temporarily unavailable"})
-        if path != "products":
+        if path == "market/directory":
+            return route.fulfill(json=dict(suppliers=[], service_regions=["US"], physical_regions=["us-east-1"],
+                                           gpu_models=["H100"], prices={"USD/GPU_HOUR": ["2.10", "2.10"]}))
+        if path == "market/featured":
+            return route.fulfill(json=[model])
+        if path != "market/offers":
             return route.fulfill(json=fixtures.get(path, {}), status=200 if path in fixtures else 404)
         query = dict(parse_qsl(url.query))
         queries.append(query)
@@ -72,9 +77,10 @@ def check(page, entry, client, *, operator=False):
         rows = [fixtures["products/gpu"]] if query["market"] == "COMPUTE" else [model]
         if query.get("q") == "none":
             rows = []
-        if query.get("market") == "COMPUTE" and query.get("sort") and query["offset"] == "0":
-            rows += [dict(gpu, id=f"gpu-{i}", name=f"H100 {i}") for i in range(25)]
-        route.fulfill(json=rows)
+        if query.get("market") == "COMPUTE" and query.get("sort"):
+            rows = [dict(gpu, id=f"gpu-{i}", name=f"H100 {i}") for i in range(25)] + rows
+        offset = int(query.get("offset", 0))
+        route.fulfill(json=dict(items=rows[offset:offset+int(query.get("limit", 25))], total=len(rows), unmapped=0))
 
     page.route("**/*", respond)
     if not operator:
@@ -146,15 +152,16 @@ def check(page, entry, client, *, operator=False):
         print(entry, "operator home and delayed resource expansion passed")
         return
     expect(page).to_have_url("http://127.0.0.1" + entry + "#market")
-    assert nav.locator("a").evaluate_all("links => links.map(link => link.hash)") == [
+    assert nav.locator(":scope > a").evaluate_all("links => links.map(link => link.hash)") == [
         "#market", "#rfqs", "#orders", "#wallet",
     ]
+    page.locator("a[data-market=COMPUTE]").click()
+    expect(page).to_have_url("http://127.0.0.1" + entry + "#market/gpu")
     form = page.locator("[data-search]")
     results = page.locator("[data-products]")
-    field = lambda name: form.locator(f"[name={name}]")
+    field = lambda name: page.locator(f"[name={name}]")
     submit = form.get_by_role("button", name="应用筛选")
     expect(results.locator('a[href="#product/gpu"]')).to_be_visible()
-    form.locator("summary").click()
     expect(results.locator(".cover-image")).to_have_css("object-fit", "contain")
     if entry == "/":
         original = page.viewport_size
@@ -167,12 +174,11 @@ def check(page, entry, client, *, operator=False):
         thumbnail.tap()
         page.get_by_role("dialog", name="商品大图").get_by_role("button", name="关闭").tap()
         expect(thumbnail).to_be_focused()
-        expect(results.locator('[data-compare-id=gpu]')).to_have_attribute("aria-pressed", "false")
+        expect(results.locator('[data-compare-id=gpu]')).not_to_be_checked()
     expect(field("sort")).to_be_disabled()
     field("currency").select_option("USD")
     expect(field("sort")).to_be_disabled()
     field("unit").select_option("GPU_HOUR")
-    field("sort").select_option("price_desc")
     field("min_price").fill("0.000000001")
     submit.click()
     expect(form.get_by_role("alert")).to_contain_text("小数最多 8 位")
@@ -187,12 +193,14 @@ def check(page, entry, client, *, operator=False):
     field("gpu_model").fill(" H100 ")
     assert form.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     submit.click()
-    expect(form.locator(".market-filter-summary")).to_contain_text("单价降序")
+    expect(field("sort")).to_have_value("price_asc")
+    field("sort").select_option("price_desc")
+    expect(results.locator("[data-compare-id=gpu-0]")).to_be_visible()
     field("q").fill("not submitted")
     results.get_by_role("button", name="下一页").click()
     expect(results.get_by_role("button", name="上一页")).to_be_enabled()
     applied = dict(market="COMPUTE", currency="USD", unit="GPU_HOUR", min_price="0.00000001",
-                   max_price="2.1", sort="price_desc", gpu_model="H100", offset="25", limit="26")
+                   max_price="2.1", sort="price_desc", gpu_model="H100", offset="25", limit="25")
     assert queries[-1] == applied, queries
     results.locator("[data-compare-id=gpu]").click()
     # A slow cover must not move the inquiry action out from under a finger.
@@ -231,38 +239,34 @@ def check(page, entry, client, *, operator=False):
         page.locator(".figma-icon-link").click()
         expect(page.locator("[data-trust]")).to_be_visible()
     page.locator(".board-back,.figma-icon-link").click()
-    expect(page.locator("[data-compare]")).to_be_visible()
-    expect(results.locator("[data-compare-id=gpu]")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator(".selection-bar")).to_contain_text("已选 1 个报价")
+    expect(results.locator("[data-compare-id=gpu]")).to_be_checked()
     expect(results.get_by_role("button", name="上一页")).to_be_enabled()
     assert queries[-1] == applied
     expect(field("q")).to_have_value("")
     expect(field("sort")).to_have_value("price_desc")
-    if entry == "/mobile/":
-        form.locator('[data-market="TOKEN_API"]').click()
-    else:
-        field("market").select_option("TOKEN_API")
+    field("market").select_option("TOKEN_API")
     expect(results.locator('a[href="#product/api"]')).to_be_visible()
-    assert queries[-1] == dict(market="TOKEN_API", currency="USD", offset="0", limit="26")
-    expect(page.locator("[data-compare]")).to_be_hidden()
+    assert queries[-1] == dict(market="TOKEN_API", offset="0", limit="25")
+    expect(page.locator(".selection-bar")).to_contain_text("已选 0 个报价")
     expect(field("sort")).to_be_disabled()
+    field("currency").select_option("USD")
     expect(field("unit").locator('[value="GPU_HOUR"]')).to_have_count(0)
     expect(field("unit").locator('[value="IMAGE"]')).to_have_count(1)
-    form.locator("summary").click()
     field("unit").select_option("IMAGE")
     expect(field("min_price")).to_have_value("")
     expect(field("max_price")).to_have_value("")
-    field("sort").select_option("price_asc")
     submit.click()
-    expect(form.locator(".market-filter-summary")).to_contain_text("单价升序")
+    expect(field("sort")).to_have_value("price_asc")
     expect(results.locator('a[href="#product/api"]')).to_be_visible()
     assert queries[-1] == dict(market="TOKEN_API", currency="USD", unit="IMAGE",
-                               sort="price_asc", offset="0", limit="26")
+                               sort="price_asc", offset="0", limit="25")
     field("q").fill("none")
     field("q").press("Enter")
     expect(results).to_contain_text("暂无")
     page.get_by_role("button", name="清空筛选").click()
     expect(results.locator('a[href="#product/api"]')).to_be_visible()
-    assert queries[-1] == dict(market="TOKEN_API", offset="0", limit="26")
+    assert queries[-1] == dict(market="TOKEN_API", offset="0", limit="25")
     field("q").fill("retry")
     field("q").press("Enter")
     results.get_by_role("button", name="重试").click()
@@ -271,7 +275,7 @@ def check(page, entry, client, *, operator=False):
     page.set_viewport_size({"width": 568, "height": 320})
     results.locator('a[href="#product/api"]').click()
     expect(page.get_by_role("button", name="重试")).to_be_visible()
-    page.locator('#content a[href="#market"]').tap()
+    page.locator('#content a[href="#market/api"]').tap()
     expect(results.locator('a[href="#product/api"]')).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors, errors

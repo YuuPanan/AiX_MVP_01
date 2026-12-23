@@ -26,6 +26,18 @@
 | 算力 | GPU 小时、出租率、空闲 | GPU-hour, Rental rate, Idle | 区分设备张数与一段时间内的 GPU 小时 |
 | 服务 | 证据不足／数据不足 | Insufficient data | 样本不足时不显示虚构的零值或成功率 |
 
+## 双市场与分析口径
+
+| 中文 | 英文标签 | 范围 |
+|---|---|---|
+| 服务地区 / 部署地区 | Service region / Deployment region | 目录服务范围与部署区域分开查询，不根据地图反推。 |
+| 输入单价 / 输出单价 | Input price / Output price | 指明币种与每多少 Token。两项分别维护。 |
+| 预估月费 | Est. monthly | 仅用于比较。任一必要价格缺失时无法估算。 |
+| 已登记 / 租期可订 | Registered GPUs / Bookable in window | 后者取给定时段可满足单笔订单的最大卡数。 |
+| 已核验收款 / 已确认退款 | Verified receipts / Confirmed refunds | 各用独立日期、币种和事件。与订单金额及最终结算分开。 |
+
+`store.*`、`listing.*`、`analytics.*` 与对应的服务端错误码由两种字典同时维护。切换语言需保留筛选、用量、比较 ID、租期、费用明细与当前工作区。金额以十进制字符串传输。详见[双端统一与采购市场](AiX-双端统一与采购市场.md)。
+
 ## 文案与业务数据
 
 - 统一入口是 `AIX-UI-SVG-Sources/app/i18n.js`。两个 JSON 词典都以稳定键维护整句，变量使用具名占位符，例如 `order.reference` 对应 `Order {id}`。英语数量为 1 时按需要选取同名的 `.single` 条目。禁止以英文或中文展示值控制提交、授权或状态判断。
@@ -39,5 +51,5 @@
 
 1. 新增文案时同时修改 `zh-CN.json`、`en.json`，更新页面清单对应行。新服务指标以稳定名称增加 `trust.metric.*`、`trust.definition.*`。遇到接口新错误要补充服务端映射和双语提示，避免直接渲染异常文本。
 2. 在工程根目录运行 `python -B -m tests.aix_i18n`，核对重复键、两语集合、占位符、遗留中文、未引用键、错误码和服务指标。开发时缺键会打印警告，自动化浏览器用例把警告计为失败。
-3. 使用隔离回归数据库与模拟扫描服务运行 `tests.aix_bilingual`、`tests.aix_bilingual_paths`、`tests.aix_bilingual_image` 和 `tests.aix08_browser`。各模块使用 `--settings`、`--browser` 和独立的 `--output-dir`。交易用例分别选择 `--language zh-CN` 和 `--language en` 并各运行一次 `--mobile`。不得复用预发参数。用例会创建测试组织、商品及订单。
+3. 使用隔离回归数据库与模拟扫描服务运行 `tests.aix_bilingual`、`tests.aix_bilingual_paths`、`tests.aix_bilingual_image`、`tests.aix_market_browser`、`tests.aix_market_layout`、`tests.aix_supplier_v02_browser` 和 `tests.aix08_browser`。各模块使用 `--settings`、`--browser` 和独立的 `--output-dir`。交易用例分别选择 `--language zh-CN` 和 `--language en` 并各运行一次 `--mobile`。不得复用预发参数。用例会创建测试组织、商品及订单。
 4. 完成证据汇总后运行 `python -B -m tests.aix_i18n --evidence-dir <证据目录>`，逐项比对页面编号、测试描述和桌面／移动截图。独立非中文测试者按 `AIX-English-acceptance.md` 执行，并另行记录体验和阻塞点。自动化不会代替该签收。

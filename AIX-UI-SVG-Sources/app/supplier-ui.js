@@ -115,7 +115,7 @@ export function supplierNavigation(bar, logo, language, page, id) {
     ["profile", "personal", msg("nav.profile")],
   ] : [
     ["supply", "home", msg("supplier_ui.home")], ["monitor", "monitor", msg("supplier_ui.monitor")],
-    ["notifications", "notifications", msg("nav.notifications")], ["messages", "messages", msg("nav.messages")],
+    ["notifications", "notifications", msg("nav.alerts")], ["messages", "messages", msg("nav.messages")],
     ["profile", "profile", msg("nav.profile")],
   ];
   const active = page === "orders" ? "monitor" : links.some(([key]) => key === page) ? page : "supply";
@@ -127,5 +127,5 @@ export function supplierNavigation(bar, logo, language, page, id) {
   if (!id && (page === "supply" || page === "messages")) tools.append(logo);
   tools.append(language);
   if (page === "supply" && !id) markup(tools,
-    `<a href="#notifications" aria-label="${msg("nav.notifications")}">${supplierIcon("dashboard-bell")}</a>`, "beforeend");
+    `<a href="#notifications" aria-label="${msg("nav.notifications")}">${supplierIcon("notifications")}</a>`, "beforeend");
 }

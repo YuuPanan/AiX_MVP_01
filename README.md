@@ -4,13 +4,13 @@
 
 ## 发布基线
 
-正式发布基于 `AiX_MVP_01` 的 `main` 提交 `ff61949`。它保留独立的 SVG 工作台、后端与 Alembic 迁移。样例账号、虚拟流水、模型响应及演示文件由 `E:\AiX` 的 `scripts.mvp_sandbox` 生成。沙箱使用独立数据库、角色、密码和数据卷。正式试点与沙箱应在分别配置的进程中运行。
+本轮从 `main` 的 `ff61949` 和已有工作区变更继续开发，单独检出该提交不能还原当前功能。采购市场、供应工作台和交易页的设计、路由、字段、迁移与回退见[双端统一与采购市场](docs/AiX-双端统一与采购市场.md)。试点与本机合成数据测试使用独立进程、数据库、角色、密码和数据卷。
 
 ## 本地试点入口
 
-[打开 AIX 源画板工作台](http://127.0.0.1:8765/)
+默认端口的[桌面入口](http://127.0.0.1:8765/)和[移动 Web 入口](http://127.0.0.1:8765/mobile/)均需先启动本地服务。
 
-运行目录为 `AIX-UI-SVG-Sources/app`。入口按路由加载同目录外层的原始 SVG，在对应画板上渲染企业、目录、询报价、订单与账单数据。画板下方的导航和供应面板中的快捷入口可直接操作。以下流程使用同源 `/api/v1`。
+运行目录为 `AIX-UI-SVG-Sources/app`。两端通过 HTML、共享样式、双语字典和同源 `/api/v1` 展示真实业务状态。采购首页 `#market` 通往 `#market/api` 与 `#market/gpu`。供应方进入 `#supply`，其他身份保留原有工作台。SVG 仅用于品牌和图标。
 
 1. 创建账号时选择「我要采购」「我要供应」或「加入企业」。个人采购进入市场，个人供应进入供应工作台登记档案、提交资质。企业邀请按受邀角色分流，财务进入订单，运营进入独立待办。顶部「个人」可开通另一项个人业务、修改密码或退出登录，有多项有效身份时可切换。企业负责人可在「我的企业」邀请成员，运营可为已注册的业务用户创建企业。
 2. 买家从市场选择 GPU 或模型商品，核对采购主体后发起询价。已有企业归属的用户使用当前企业的负责人或采购角色下单。供应商回复报价，买家确认后生成订单。订单和账单保留下单抬头，企业负责人可查看本企业采购。加入企业前的个人订单仍在本人的个人订单中查询。
@@ -18,7 +18,9 @@
 4. 回单通过后，运营在「待办」开始履约，GPU 订单还需登记实例开通。供应商提交交付、买家验收后，订单进入运营的结单待办。「账单」可查看金额以及下载 CSV。
 5. 独立用户或企业负责人可在「个人」登记首份供应档案，登记后进入供应工作台。已有供应角色的成员可直接从「商品与资质」办理。运营分别审核档案、授权证据和商品，审核通过的商品可在市场查看。
 
-附件可使用 PDF、PNG 和 JPEG，单文件最多 5 MiB。上传、下载和回单审核都有审计记录。令牌保存在标签页的 `sessionStorage` 中。刷新时校验当前会话，重新登录时按账号校验本浏览器上次选择的组织和身份。当前源码使用数据库 `aix` 和迁移 `0019`，详见[身份、路由与接口权限表](docs/AIX-采购与供应身份隔离验收.md)。
+附件可使用 PDF、PNG 和 JPEG，单文件最多 5 MiB。上传、下载和回单审核都有审计记录。令牌保存在标签页的 `sessionStorage` 中。刷新时校验当前会话，重新登录时按账号校验本浏览器上次选择的组织和身份。当前源码使用数据库 `aix` 和迁移 `0020`，详见[身份、路由与接口权限表](docs/AIX-采购与供应身份隔离验收.md)。
+
+`0020` 在商品上增加可空的市场展示资料。标签价格与月度估算不参与结算。应用启动检查迁移头，已有实例升级前先完成备份与隔离恢复。写入新资料后勿直接回退到 `0019`。
 
 ### 商品封面
 
@@ -69,7 +71,7 @@ uv run --locked python -m aix serve --port 8765
 
 | 顺序 | 页面或流程 | 接口 |
 | --- | --- | --- |
-| 1 | 双市场目录、筛选和详情 | `GET /products`、`GET /products/{id}`、`GET /suppliers/{id}/public-profile` |
+| 1 | 目录、市场和详情 | `GET /market/directory`、`GET /market/featured`、`GET /market/offers`、`GET /products`、`GET /products/{id}`、`GET /suppliers/{id}/public-profile`、`PATCH /suppliers/{id}/products/{product_id}/market-info` |
 | 2 | 登录、企业和成员权限 | `/auth/register`、`/auth/login`、`GET /auth/workspaces`、`POST /auth/workspace`、`/users/me`、`/organizations`、`/organizations/{id}/members`、`/organizations/{id}/invitations` |
 | 3 | 询价、报价、下单 | `POST /rfqs`、`GET /rfqs?state=SUBMITTED`、`POST /rfqs/{id}/quotes`、`POST /rfqs/{id}/decline`、`POST /quotes/{id}/accept` |
 | 4 | 订单、容量预留、Wallet 和售后 | `/orders`、`/orders/{id}/timeline`、`/orders/{id}/contract`、`/compute/orders/{id}/reservation`、`/billing/statements` |

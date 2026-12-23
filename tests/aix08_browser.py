@@ -49,10 +49,10 @@ def browser_login(page, base, account, target, *, mobile=False):
     expect(page).to_have_url(f"{base}{entry}#{target}")
     nav = page.get_by_role("navigation", name=ui("nav.main"))
     expect(nav.locator('[aria-current="page"]')).to_have_attribute("href", f"#{target}")
-    expect(page.locator(".figma-screen" if mobile and target != "ops" else ".board")).to_be_visible()
+    expect(page.locator(".figma-screen" if mobile and target not in ("ops", "market") else ".board")).to_be_visible()
     if target == "market":
         expect(page.locator("[data-search]")).to_be_visible()
-        expect(page.locator("[data-products]:not([aria-busy]) [role=status]")).to_be_visible()
+        expect(page.locator("[data-featured][aria-busy=false]")).to_be_visible()
         if language == "en":
             check_labels(page)
 
@@ -109,12 +109,11 @@ def create_order(buyer, seller, ops, sku, evidence_dir, *, verify_pause, mobile=
     view(buyer, "market")
     market = sku["market"]
     if mobile:
-        button(buyer, "GPU" if market == "COMPUTE" else ui("market.model_api")).click()
-        buyer.locator(".figma-result").filter(has=buyer.get_by_role("heading", name=sku["name"], exact=True)).click()
+        buyer.locator(f'a[data-market="{market}"]').click()
     else:
-        buyer.get_by_label(ui("market.selector")).select_option(market)
+        buyer.locator('select[name="market"]').select_option(market)
         button(buyer, ui("market.search")).click()
-        buyer.get_by_role("link", name=ui("market.product_link", name=sku["name"])).click()
+    buyer.get_by_role("link", name=ui("market.product_link", name=sku["name"]), exact=True).click()
     trust = view_trust(buyer, ui("trust.insufficient"))
     expect(trust).to_contain_text(ui("trust.metrics"))
     buyer.screenshot(path=evidence_dir / f"{market}-product.png")
@@ -247,7 +246,7 @@ def verify_credit(buyer, seller, ops, order, evidence_dir):
     expect(listed).to_contain_text(ui("payment.status.pending_verification"))
     seller.screenshot(path=evidence_dir / f"{market}-orders.png")
     view(seller, f"monitor/{order_id}")
-    expect(seller.locator("[role=status] strong").first).to_have_text(ui("payment.status.pending_verification"))
+    expect(seller.locator(f'[data-monitor-id="{order_id}"] [role=status]')).to_have_text(ui("payment.status.pending_verification"))
     expect(seller.get_by_text(reference, exact=False)).to_have_count(0)
     if language == "en":
         check_labels(seller)

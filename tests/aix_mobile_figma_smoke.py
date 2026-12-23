@@ -48,29 +48,26 @@ assets=root/"AIX-UI-SVG-Sources"/"app"/"mobile-assets"
 phone_sizes = [(320, 568), (390, 844), (430, 932), (440, 956), (844, 390), (568, 320)]
 
 
-def check_phone_layout(tab, *, source, navigation=True):
+def check_phone_layout(tab, *, navigation=True):
     original = tab.viewport_size
     for width, height in phone_sizes:
         tab.set_viewport_size({"width": width, "height": height})
-        assert tab.evaluate("""([source, navigation]) => {
+        assert tab.evaluate("""(navigation) => {
             const doc = document.documentElement;
             const scroll = document.querySelector('.board-scroll,.figma-body');
-            const art = document.querySelector('.source-art');
-            if (source) {
-                const m = art.getScreenCTM();
-                if (Math.abs(m.a - m.d) > 0.001 || art.clientHeight > scroll.clientHeight) return false;
-            }
+            if (document.querySelector('.source-art,svg text')) return false;
             if (doc.scrollWidth > innerWidth || doc.scrollHeight > innerHeight ||
                 scroll.scrollWidth > scroll.clientWidth) return false;
             const nav = document.querySelector('nav[aria-label="主导航"]');
             if (navigation && (!nav || nav.getBoundingClientRect().bottom > innerHeight + 1 ||
                 scroll.getBoundingClientRect().bottom > nav.getBoundingClientRect().top + 1)) return false;
             return [...document.querySelectorAll('nav a,.workspace a,.board-header a,.board-header button,.figma-header a,.figma-header button')]
+                .filter(el => !el.closest('.market-links') || el.getClientRects().length)
                 .every(el => {
                     const b = el.getBoundingClientRect();
                     return b.height >= 44 && el.contains(document.elementFromPoint(b.x+b.width/2, b.y+b.height/2));
                 });
-        }""", [source, navigation]), (tab.url, width, height)
+        }""", navigation), (tab.url, width, height)
     tab.set_viewport_size(original)
 
 
@@ -149,6 +146,18 @@ async def fixture(part:str, request:Request):
     if part=="suppliers": return []
     if part==f"organizations/{qa_id}/invitations" and request.method == "POST" and current[account]["role"] == "OWNER":
         return {"invitation_code":"qa-profile-invitation"}
+    if part=="market/directory":
+        return dict(suppliers=[], service_regions=["QA region"], physical_regions=[], gpu_models=["H100"], prices={})
+    if part=="market/featured": return products
+    if part=="market/offers":
+        items = [token] if request.query_params.get("market")=="TOKEN_API" else products
+        q = request.query_params.get("q","").lower()
+        region = request.query_params.get("service_region","")
+        matched = [dict(p, registered_gpus=8) for p in items if (not q or q in p["name"].lower()) and
+                   (not region or p["service_region"] == region)]
+        if "ids" in request.query_params:
+            matched = [p for p in matched if p["id"] in request.query_params["ids"].split(",")]
+        return dict(items=matched, total=len(matched), unmapped=0)
     if part=="products":
         items=[token] if request.query_params.get("market")=="TOKEN_API" else products
         q=request.query_params.get("q","").lower()
@@ -202,39 +211,43 @@ try:
         page.locator("input[name=password]").fill("QA-demo-password-only")
         page.locator("form[data-auth] button[type=submit]").click()
         expect(page).to_have_url(origin+"/mobile/#market")
-        expect(page.get_by_role("heading",name="QA H100")).to_be_visible()
+        page.locator("a[data-market=COMPUTE]").click()
+        expect(page.get_by_text("QA H100",exact=True)).to_be_visible()
         for index in range(3):
-            page.locator(".figma-compare-button").nth(index).click()
-        expect(page.get_by_role("heading",name="商品比较（3/3）")).to_be_visible()
-        expect(page.locator(".figma-compare-button").nth(3)).to_be_disabled()
+            page.locator("[data-compare-id]").nth(index).check()
+        expect(page.locator(".selection-bar")).to_contain_text("已选 3 个报价")
+        expect(page.locator("[data-compare-id]").nth(3)).to_be_disabled()
+        page.locator("[data-open-compare]").click()
+        expect(page.locator("[data-compare] article")).to_have_count(3)
+        page.get_by_role("button", name="关闭").click()
         page.get_by_role("button",name="清空比较").click()
         expect(page.locator("[data-compare]")).to_be_hidden()
-        page.get_by_text("地区与规格筛选",exact=True).click()
         page.locator("input[name=service_region]").fill("region-3")
         page.get_by_role("button",name="应用筛选").click()
-        expect(page.get_by_role("heading",name="QA A100 3")).to_be_visible()
-        expect(page.get_by_role("heading",name="QA H100")).to_have_count(0)
+        expect(page.get_by_text("QA A100 3")).to_be_visible()
+        expect(page.get_by_text("QA H100")).to_have_count(0)
         page.locator("input[name=service_region]").fill("")
         page.get_by_role("button",name="应用筛选").click()
-        expect(page.get_by_role("heading",name="QA H100")).to_be_visible()
-        page.get_by_role("button",name="模型 API").click()
-        expect(page.get_by_role("heading",name="QA Model")).to_be_visible()
-        page.get_by_role("button",name="GPU",exact=True).click()
-        expect(page.get_by_role("heading",name="QA H100")).to_be_visible()
+        expect(page.get_by_text("QA H100")).to_be_visible()
+        page.locator("select[name=market]").select_option("TOKEN_API")
+        expect(page.get_by_text("QA Model")).to_be_visible()
+        page.locator("select[name=market]").select_option("COMPUTE")
+        expect(page.get_by_text("QA H100")).to_be_visible()
         page.locator("input[name=q]").fill("no fixture")
         page.get_by_role("button",name="搜索",exact=True).click()
         expect(page.get_by_text("暂无符合条件的商品。")).to_be_visible()
         page.locator("input[name=q]").fill("H100")
         page.get_by_role("button",name="搜索",exact=True).click()
-        expect(page.get_by_role("heading",name="QA H100")).to_be_visible()
+        expect(page.get_by_text("QA H100")).to_be_visible()
         for name in ["market","product","quote"]:
-            expect(page.locator(".figma-screen")).to_be_visible()
-            page.locator(".figma-screen img").evaluate_all("ims => Promise.all(ims.map(img => img.decode()))")
-            assert page.locator(".figma-screen img").evaluate_all("(ims) => ims.every(x => x.complete && x.naturalWidth > 0)")
+            screen = page.locator(".board" if name == "market" else ".figma-screen")
+            expect(screen).to_be_visible()
+            screen.locator("img").evaluate_all("ims => Promise.all(ims.map(img => img.decode()))")
+            assert screen.locator("img").evaluate_all("(ims) => ims.every(x => x.complete && x.naturalWidth > 0)")
             assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
             if evidence:
                 page.screenshot(path=evidence / (name + ".png"))
-            if name=="market": page.locator(".figma-result").first.click()
+            if name=="market": page.locator('[data-products] a[href="#product/qa-compute"]').click()
             if name=="product": page.get_by_role("link",name="发起询价").click()
         page.get_by_role("button",name="增加 GPU").click()
         expect(page.locator("input[name=gpu_count]")).to_have_value("2")
@@ -268,16 +281,16 @@ try:
             expect(selected).to_have_attribute("href", "#" + parent)
             profile = tab.locator('.workspace a[href="#profile"]')
             expect(profile).to_have_accessible_name("个人")
-            assert nav.locator("a").evaluate_all("""links => {
+            assert nav.locator("a:visible").evaluate_all("""links => {
                 const boxes = links.map(link => link.getBoundingClientRect());
                 return boxes.every((box, i) => box.width > 0 && box.top === boxes[0].top &&
                     box.left >= 0 && box.right <= innerWidth + 1 && (!i || box.left >= boxes[i-1].right - 1));
             }""")
-            assert nav.locator("a").evaluate_all("""links => links.every(link => {
+            assert nav.locator("a:visible").evaluate_all("""links => links.every(link => {
                 const icon = link.querySelector('svg.nav-icon');
                 return icon && icon.getAttribute('aria-hidden') === 'true' &&
                     (icon.querySelector("use") ? icon.getBoundingClientRect().width === 21 && icon.getBBox().width > 0 :
-                      icon.getBoundingClientRect().width === 18 && getComputedStyle(icon).stroke === getComputedStyle(link).color);
+                      [18, 20].includes(icon.getBoundingClientRect().width) && getComputedStyle(icon).stroke === getComputedStyle(link).color);
             })""")
             assert tab.locator('#content svg g[id="Status_Bar"], #content svg g[id="Status Bar"]').count() == 0
             return nav
@@ -317,6 +330,7 @@ try:
             tab.locator("summary", has_text="使用已有账号接受邀请").click()
             submit_auth(tab.locator("[data-auth=accept-invitation]"), "buyer@example.test", True)
             expect_market(tab, entry)
+            tab.locator("a[data-market=COMPUTE]").click()
             tab.locator('[data-products] a[href="#product/qa-compute"]').click()
             tab.get_by_text("发起询价", exact=True).click()
             expect(tab.locator("[data-procurement-subject]")).to_contain_text("Z 企业")
@@ -343,26 +357,28 @@ try:
             expect_market(tab, entry)
             with tab.expect_response(origin + "/api/v1/auth/logout"):
                 delayed.pop().fulfill(status=503, json={"detail": "Simulated delay"})
-            expect(tab.locator("[data-products] article").first).to_be_visible()
+            expect(tab.locator("[data-featured] a").first).to_be_visible()
             expect(tab.locator("#notice")).to_be_hidden()
             tab.close()
             profiles["buyer"] = owner_options
 
             tab = sign_in(("/mobile/" if mobile else "/source/") + "#market", mobile)
             nav = check_nav(tab, "market")
-            expect(tab.get_by_role("heading", name="QA H100")).to_be_visible()
-            check_phone_layout(tab, source=not mobile)
+            expect(tab.locator("[data-featured] a").first).to_contain_text("QA H100")
+            check_phone_layout(tab)
             if not mobile:
-                assert tab.locator("[data-products]").evaluate("el => el.clientWidth >= 900")
-                assert tab.locator(".product-card").first.evaluate(
+                assert tab.locator("[data-featured]").evaluate("el => el.clientWidth >= 900")
+                assert tab.locator(".featured-offer").first.evaluate(
                     "el => Math.abs(el.getBoundingClientRect().top - el.nextElementSibling.getBoundingClientRect().top) < 1"
                 )
                 expect(nav).to_be_in_viewport(ratio=1)
                 assert nav.evaluate("el => el.getBoundingClientRect().bottom <= 80")
-                tab.get_by_role("button", name="地区和规格筛选").click()
-                expect(tab.locator("[name=service_region]")).to_be_focused()
-            else:
-                tab.get_by_text("地区与规格筛选", exact=True).click()
+            tab.locator("a[data-market=COMPUTE]").click()
+            expect(tab.locator("[data-products] [data-product-item]")).to_have_count(4)
+            tab.locator("[data-advanced]").click()
+            expect(tab.locator("[name=service_region]")).to_be_hidden()
+            tab.locator("[data-advanced]").click()
+            expect(tab.locator("[name=service_region]")).to_be_focused()
             original = tab.viewport_size
             tab.set_viewport_size({"width": 375, "height": 720})
             field = tab.locator("[name=gpu_model]")
@@ -372,18 +388,18 @@ try:
             tab.set_viewport_size(original)
             tab.locator("input[name=q]").fill("H100")
             tab.get_by_role("button", name="搜索", exact=True).click()
-            expect(tab.get_by_role("heading", name="QA A100 1")).to_have_count(0)
+            expect(tab.get_by_text("QA A100 1", exact=True)).to_have_count(0)
             tab.locator('[data-products] a[href="#product/qa-compute"]').click()
             expect(tab.get_by_text("发起询价", exact=True)).to_be_visible()
-            check_phone_layout(tab, source=not mobile, navigation=not mobile)
+            check_phone_layout(tab, navigation=not mobile)
             tab.locator(".board-back,.figma-icon-link").click()
             expect(tab.locator("input[name=q]")).to_have_value("H100")
-            expect(tab.get_by_role("heading", name="QA H100")).to_be_visible()
+            expect(tab.get_by_text("QA H100", exact=True)).to_be_visible()
             expect(tab.locator("[data-workspace], [data-market-personal-supply], a[href='#account']")).to_have_count(0)
             if not mobile:
                 nav.locator('a[href="#orders"]').click()
                 expect(tab.get_by_text("当前企业暂无订单。", exact=True)).to_be_visible()
-                expect(tab.locator('svg [id="04 My Orders Content"] text[x="160"][y="132"]')).to_have_text("采购订单")
+                expect(tab.locator(".board-header h1")).to_have_text("采购订单")
             tab.locator('.workspace a[href="#profile"]').click()
             check_nav(tab, "profile")
             assert tab.evaluate("document.documentElement.scrollWidth === innerWidth")
@@ -423,7 +439,7 @@ try:
                                                 ["工作台", "询价报价", "订单履约", "供应账单"])
             for shortcut in shortcuts.all():
                 expect(shortcut).to_be_visible()
-            check_phone_layout(tab, source=not mobile)
+            check_phone_layout(tab)
             tab.locator('.dashboard-links a[href="#monitor"]').click()
             expect(tab.get_by_text("本页暂无符合条件的供应订单。", exact=True)).to_be_visible()
             check_nav(tab, "monitor")
@@ -432,13 +448,13 @@ try:
             check_nav(tab, "notifications")
             tab.locator('.workspace a[href="#profile"]').click()
             tab.locator("[data-workspace]").select_option(qa_id + ":buyer")
-            expect(tab.get_by_role("heading",name="QA H100")).to_be_visible()
+            expect(tab.locator("[data-featured] a").first).to_contain_text("QA H100")
             check_nav(tab, "market")
             tab.close()
         operator_tab = sign_in("/source/#ops", email="operator@example.test")
         check_nav(operator_tab, "ops")
         expect(operator_tab.get_by_text("当前没有待办。", exact=True)).to_be_visible()
-        expect(operator_tab.locator('svg [id="09 Notifications Content"] text[x="160"][y="132"]')).to_have_text("运营待办")
+        expect(operator_tab.locator(".board-header h1")).to_have_text("运营待办")
         operator_tab.close()
         for mobile in (False, True):
             entry = "/mobile/" if mobile else "/source/"
@@ -531,7 +547,7 @@ try:
             expect(next_page).to_be_visible()
             target = tab.locator(f'a[href="#rfqs/{rfq_id}"]')
             expect(target).to_have_count(0)
-            check_phone_layout(tab, source=not mobile)
+            check_phone_layout(tab)
             next_page.click()
             expect(target).to_be_visible()
             expect(next_page).to_be_disabled()

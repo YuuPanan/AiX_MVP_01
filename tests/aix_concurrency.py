@@ -67,8 +67,8 @@ def execute(args, output):
 
     with engine().connect() as db:
         revision = db.scalar(text("SELECT version_num FROM alembic_version"))
-        if revision != "0019":
-            raise SystemExit(f"Expected isolated schema 0019, got {revision}")
+        if revision != "0020":
+            raise SystemExit(f"Expected isolated schema 0020, got {revision}")
         env = dict(db.execute(text("SELECT name, setting FROM pg_settings WHERE name IN "
                                   "('server_version', 'max_connections', 'shared_buffers')")).all())
     output["environment"] = {"source": str(source), "schema": revision, "os": platform.platform(),

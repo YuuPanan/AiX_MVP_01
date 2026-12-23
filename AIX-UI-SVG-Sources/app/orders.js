@@ -68,25 +68,6 @@ const labelRef = (kind) => ({
   CONTRACT: msg("attachment.contract"), PAYMENT: msg("attachment.receipt"), BANK_CREDIT: msg("attachment.deposit"),
   DELIVERY: msg("attachment.delivery"), REFUND: msg("attachment.refund"), DISPUTE: msg("attachment.dispute"),
 })[kind] ?? kind;
-const art = {
-  orders: "prototype_screens/prototype_supplier_04_04_my_orders.svg",
-  ops: "prototype_screens/prototype_supplier_09_09_notifications.svg",
-  wallet: "aix_wallet_v2_01_home.svg",
-  contract: "aix_wallet_v2_03_contract_protection.svg",
-  payment: "aix_wallet_v2_04_protected_payment.svg",
-  fulfillment: "aix_wallet_v2_05_order_control.svg",
-  acceptance: "aix_wallet_v2_06_acceptance_settlement.svg",
-};
-
-function texts(svg, group, values) {
-  const el = svg.getElementById(group);
-  if (!el) return;
-  const entries = [...el.children].filter((child) => child.localName === "text");
-  values.forEach((value, i) => {
-    if (value !== undefined && entries[i]) setText(entries[i], value);
-  });
-}
-
 function listPager(panel, hasNext, query, load) {
   panel.querySelector("[data-pager]").hidden = !query.offset && !hasNext;
   panel.querySelector("[data-prev]").disabled = !query.offset;
@@ -229,11 +210,7 @@ export async function renderOrders(ctx, id) {
   if (id) return renderOrder(ctx, id);
   const side = (ctx.isPersonal ? personalSides : sideNames)[ctx.role];
   const title = side ? msg("order.heading", { side }) : msg("nav.orders");
-  const { svg, panel } = await ctx.mount(art.orders, {
-    title, top: 123,
-    remove: ["Bottom Navigation", "Order 01", "Order 02", "Order 03"],
-  });
-  texts(svg, "04 My Orders Content", ["", title]);
+  const { panel } = ctx.mount({ title });
   const supplier = ctx.role === "supplier";
   const query = supplier ? ctx.supplierView.orders ??= { offset: 0 } : { offset: 0 };
   markup(panel, `<div class="stack">
@@ -370,13 +347,7 @@ function bindProcurement(ctx, panel) {
 export async function renderWallet(ctx) {
   const side = (ctx.isPersonal ? personalSides : sideNames)[ctx.role];
   const title = side ? msg("billing.heading", { side }) : msg("billing.statement");
-  const { svg, panel } = await ctx.mount(art.wallet, {
-    title, top: 275, remove: [
-      "Status_Bar", "Lifecycle_Status", "Quick_Actions", "Active_Order", "Bottom_Navigation",
-    ],
-  });
-  texts(svg, "Header", [title]);
-  texts(svg, "Wallet_Summary", [msg("billing.activity"), msg("billing.statements"), msg("billing.original_currency"), msg("billing.page_count"), "—", msg("billing.pending_receipts"), "—"]);
+  const { panel } = ctx.mount({ title });
   const procurement = ctx.organizationId && ["buyer", "finance"].includes(ctx.role);
   const supplier = ctx.role === "supplier";
   markup(panel, `<div class="stack${supplier ? " supplier-wallet" : ""}">
@@ -392,7 +363,6 @@ export async function renderWallet(ctx) {
   const updateSummary = (items) => {
     const count = items?.length ?? "—";
     const pending = items?.filter((item) => item.payment_status === "PENDING_VERIFICATION").length ?? "—";
-    texts(svg, "Wallet_Summary", [undefined, undefined, undefined, undefined, count, undefined, pending]);
     panel.querySelector("[data-page-count]").textContent = count;
     panel.querySelector("[data-page-pending]").textContent = pending;
   };
@@ -427,12 +397,8 @@ export async function renderWallet(ctx) {
 }
 
 export async function renderOps(ctx) {
-  const { svg, panel } = await ctx.mount(art.ops, {
-    title: msg("nav.tasks"), top: 123,
-    remove: ["Bottom Navigation", "Notice 01", "Notice 02", "Notice 03", "Notice 04"],
-  });
-  texts(svg, "09 Notifications Content", ["", msg("nav.tasks")]);
-  markup(panel, `<h1 class="sr-only">${msg("nav.tasks")}</h1><div class="stack">
+  const { panel } = ctx.mount({ title: msg("nav.tasks") });
+  markup(panel, `<div class="stack">
     ${ctx.role === "operator" ? `<section class="record" data-intake aria-label="${msg("ops.intake")}"><p class="muted" role="status">${msg("ops.loading")}</p></section>` : ""}
     <label>${msg("ops.type")}<select name="kind"><option value="">${msg("ops.all")}</option>${Object.entries(waiting).map(([key, text]) => `<option value="${key}">${text}</option>`).join("")}</select></label><div class="row between"><p data-total class="muted" role="status"></p>
     <button type="button" class="secondary" data-refresh-ops>${msg("ops.refresh")}</button></div>
@@ -660,49 +626,12 @@ export function usageRows(usage, escape, operator = false) {
   }).join("");
 }
 
-async function mountOrder(ctx, order) {
-  const ref = msg("order.reference", { id: short(order.id) });
-  const money = amount(order.amount, order.currency);
-  const mount = async (artwork, options) => {
-    const stage = await ctx.mount(artwork, { ...options, back: "#orders", backLabel: msg("order.back") });
-    stage.svg.getElementById("Header").querySelector("path")?.remove();
-    return stage;
-  };
-  const fitAmount = (label, space) => {
-    const width = label.getComputedTextLength();
-    if (width > space) label.setAttribute("font-size", Math.floor(label.getAttribute("font-size") * space / width));
-  };
-  if (order.state === "CONTRACT_PENDING") {
-    const stage = await mount(art.contract, { title: msg("order.contract_title"), top: 215, crop: 60,
-      remove: ["Status_Bar", "Protection_Terms", "Release_Schedule", "Contract_Document", "Acknowledgement", "CTA_Sign_Continue"] });
-    texts(stage.svg, "Header", [msg("order.contract_title"), msg("order.contract_step")]);
-    texts(stage.svg, "Order_Summary", [ref, orderStatus(order), "", money]);
-    fitAmount(stage.svg.getElementById("Order_Summary").querySelector('text[y="178"]'), 210);
-    return stage;
-  }
-  if (order.state === "PAYMENT_PENDING") {
-    const stage = await mount(art.payment, { title: msg("order.payment_title"), top: 284, crop: 60,
-      remove: ["Status_Bar", "Partner_Notice", "Payment_Methods", "Coverage", "CTA_Authorize_Payment"] });
-    texts(stage.svg, "Header", [msg("order.verification_title"), msg("order.payment_step")]);
-    texts(stage.svg, "Amount_Summary", [ctx.role === "supplier" ? msg("billing.total") : msg("order.due"), money, msg("order.id"), short(order.id), msg("billing.payment_status"), orderStatus(order)]);
-    fitAmount(stage.svg.getElementById("Amount_Summary").querySelector('text[y="190"]'), 306);
-    return stage;
-  }
-  if (["DELIVERED", "ACCEPTED", "COMPLETED", "CANCELLED", "DISPUTED"].includes(order.state)) {
-    const stage = await mount(art.acceptance, { title: msg("order.settlement_title"), top: 209,
-      remove: ["Status_Bar", "Contract_Actual", "Evidence", "Settlement", "Decision_Options", "CTA_Accept_Settle"] });
-    texts(stage.svg, "Header", [msg("order.settlement_title"), msg("order.acceptance_step")]);
-    texts(stage.svg, "Acceptance_Window", [msg("monitor.current"), orderStatus(order), short(order.id)]);
-    return stage;
-  }
-  const stage = await mount(art.fulfillment, { title: msg("order.fulfillment_title"), top: 310,
-    remove: ["Status_Bar", "Milestones", "Delivery_Intelligence", "CTA_Review_Acceptance"] });
-  texts(stage.svg, "Header", [msg("order.fulfillment_title"), msg("order.fulfillment_step")]);
-  texts(stage.svg, "Running_Order", [ref, "", orderStatus(order), "", msg("billing.total"), money, "", ""]);
-  const card = stage.svg.getElementById("Running_Order");
-  fitAmount(card.querySelector('text[x="43"][y="250"]'), 285);
-  for (const element of card?.querySelectorAll('circle, rect[y="117"], rect[y="266"]') ?? []) element.remove();
-  return stage;
+function mountOrder(ctx, order) {
+  const title = order.state === "CONTRACT_PENDING" ? msg("order.contract_title")
+    : order.state === "PAYMENT_PENDING" ? msg("order.payment_title")
+    : ["DELIVERED", "ACCEPTED", "COMPLETED", "CANCELLED", "DISPUTED"].includes(order.state)
+      ? msg("order.settlement_title") : msg("order.fulfillment_title");
+  return ctx.mount({ title, back: "#orders", backLabel: msg("order.back") });
 }
 
 async function maybe(ctx, path) {
@@ -719,7 +648,7 @@ async function renderOrder(ctx, id) {
   const computePath = `/compute/orders/${encodeURIComponent(id)}`;
   const order = await ctx.api(ctx.scoped(orderPath));
   if (!currentOrder(ctx, order)) throw Object.assign(new Error(msg("order.denied")), { status: 404 });
-  const { panel } = await mountOrder(ctx, order);
+  const { panel } = mountOrder(ctx, order);
   const { escape } = ctx;
   const operator = ctx.role === "operator";
   const buyer = ctx.role === "buyer" && ctx.organizationId === order.buyer_organization_id;
@@ -1189,7 +1118,7 @@ async function renderOrder(ctx, id) {
       const canRedeliver = order.state === "DISPUTED" && !approvedRefund && !capacityReview &&
         !(tokenOrder && order.refunds.some((refund) => refund.state === "PROCESSED"));
       if (operator) afterSale.push(form(textarea("decision", msg("dispute.decision")) +
-        (canRedeliver ? `<label><input type="checkbox" name="redeliver">${msg("dispute.redeliver")}</label>` : ""),
+        (canRedeliver ? `<label class="row"><input type="checkbox" name="redeliver">${msg("dispute.redeliver")}</label>` : ""),
         msg("dispute.resolve"), change(`${path}/resolve`, (fields) => ({ decision: fields.decision, redeliver: fields.redeliver === "on" }), msg("event.dispute_resolved"))));
     }
   }
@@ -1321,7 +1250,7 @@ async function renderOrder(ctx, id) {
       `<a href="#rfqs/${encodeURIComponent(order.rfq_id)}">${msg("order.related")}</a>`}
       ${supplier ? `<a class="secondary inspect-order" href="#monitor/${encodeURIComponent(order.id)}">${msg("monitor.inspect")}</a>` : ""}
       <button type="button" class="secondary" data-order-refresh>${msg("order.refresh")}</button></nav>
-    <section class="record order-summary"><h1>${escape(order.snapshot.name)}</h1>
+    <section class="record order-summary"><h2>${escape(order.snapshot.name)}</h2>
       <p class="order-total">${msg("billing.total")} <strong>${escape(amount(order.amount, order.currency))}</strong></p>
       <p>${sideNames[ctx.role] ? msg("order.role_summary", { role: sideNames[ctx.role], id: short(order.id), state: orderStatus(order) })
         : msg("order.summary", { id: short(order.id), detail: orderStatus(order) })}</p>

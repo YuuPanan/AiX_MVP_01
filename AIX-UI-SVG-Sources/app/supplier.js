@@ -1,15 +1,14 @@
+import { listingFields, bindListing, listingData } from "./listing.js";
 import { msg, errorText, markup, setLabel, setText, dateText, amount } from "./i18n.js";
 import { coverButton, navigationIcon, price, productSpecs } from "./mobile-trade.js";
 import { orderStatus, short } from "./orders.js";
 import { renderAnalytics } from "./analytics.js";
 import { supplierIcon } from "./supplier-ui.js";
 
-const supplierHome = "prototype_screens/prototype_supplier_01_01_supplier_home.svg";
-const supplierProducts = "prototype_screens/prototype_supplier_06_06_my_products.svg";
 const markets = { COMPUTE: msg("market.compute"), TOKEN_API: msg("market.model_api") };
 const shortcuts = [
-  ["rfqs", msg("nav.incoming_rfqs"), "✓"], ["orders", msg("nav.supplier_orders"), "▣"],
-  ["supply/products", msg("supplier.products"), "□"], ["supply/analytics", msg("analytics.title"), "⌁"],
+  ["rfqs", msg("nav.incoming_rfqs"), "catalog"], ["orders", msg("nav.supplier_orders"), "orders"],
+  ["supply/products", msg("supplier.products"), "products"], ["supply/analytics", msg("analytics.title"), "monitor"],
 ];
 const statuses = {
   DRAFT: msg("supplier.status.draft"), SUBMITTED: msg("supplier.status.submitted"), APPROVED: msg("supplier.status.approved"),
@@ -182,21 +181,7 @@ function renderFleet(ctx, panel, resources, now) {
 
 async function dashboard(ctx) {
   const title = ctx.isPersonal ? msg("dashboard.personal") : msg("dashboard.title");
-  let panel;
-  if (ctx.mobile) {
-    panel = ctx.mountMobile({ title, active: "supply" });
-  } else {
-    const { svg, panel: desktopPanel } = await ctx.mount(supplierHome, {
-      title, top: 170, crop: 113, remove: ["Home Overview", "Home Shortcuts", "Bottom Navigation"],
-    });
-    const header = svg.getElementById("01 Supplier Home Content");
-    header.querySelector('text[x="24"][y="132"]')?.remove();
-    header.querySelector('circle[cx="285"][cy="123"]')?.remove();
-    header.querySelector('path[d="M280 134 H290"]')?.remove();
-    setText(header.querySelector('text[x="24"][y="176"]'), title);
-    panel = desktopPanel;
-  }
-
+  const { panel } = ctx.mount({ title });
   markup(panel, `<section class="stack supplier-dashboard" aria-label="${msg("dashboard.overview")}">
     <div class="dashboard-caption dashboard-meta">
       <strong>${ctx.escape(ctx.organizationName ?? msg("dashboard.team"))}</strong>
@@ -212,7 +197,7 @@ async function dashboard(ctx) {
       </div>
       <div class="supplier-dashboard-grid supplier-shortcuts" role="group" aria-label="${msg("dashboard.shortcuts")}">
         ${shortcuts.map(([path, label, glyph]) => `<a class="secondary" href="#${path}">
-          <span aria-hidden="true" data-glyph="${glyph}"></span>${label}</a>`).join("")}
+          <span aria-hidden="true">${supplierIcon(glyph)}</span>${label}</a>`).join("")}
       </div>
     </div>
     <div class="fleet"><div class="fleet-charts">
@@ -265,19 +250,8 @@ async function dashboard(ctx) {
   }
 }
 
-async function productPanel(ctx, { title, back, backLabel }) {
-  const { svg, panel } = await ctx.mount(supplierProducts, {
-    title, back, backLabel, top: 126,
-    remove: ["Bottom Navigation", "Product H100", "Product 4090", "Product A100", "Product API"],
-  });
-  const content = svg.querySelector('[id="06 My Products Content"]');
-  content.querySelector('text[x="24"][y="84"]')?.remove();
-  content.querySelector('text[x="22"][y="134"]')?.remove();
-  setText(content.querySelector('text[x="160"][y="132"]'), title);
-  for (const node of content.querySelectorAll('rect[y="158"], text[y="183"], rect[y="552"], text[y="578"]')) {
-    node.remove();
-  }
-  return panel;
+function productPanel(ctx, options) {
+  return ctx.mount(options).panel;
 }
 
 async function catalogPreview(ctx, root, suppliers, canManage) {
@@ -317,7 +291,7 @@ async function catalogPreview(ctx, root, suppliers, canManage) {
 }
 
 async function listSuppliers(ctx, operator) {
-  const panel = await productPanel(ctx, {
+  const panel = productPanel(ctx, {
     title: operator ? msg("nav.review_suppliers") : ctx.isPersonal ? msg("supplier.personal_application") : msg("supplier.products"),
     back: operator ? undefined : "#supply", backLabel: msg("supplier.back"),
   });
@@ -404,6 +378,9 @@ function productForm(compute, e, allowImages) {
     <label>${msg("product.unit")}<select name="unit">${options(marketUnits.map((unit) => [unit, units[unit]]), e)}</select></label>
     <label>${msg("product.currency")}<select name="currency"><option>USD</option><option>CNY</option></select></label>
     <label>${msg("product.price")}<input name="unit_price" type="number" min="0.00000001" step="0.00000001" required></label>
+    <details class="listing-editor"><summary>${msg("listing.editor")}</summary>
+      ${listingFields(compute, e)}
+    </details>
     <p class="muted">${msg("product.draft_hint")}</p>
     <button class="primary" type="submit">${msg("product.save_draft")}</button>
   </form>`;
@@ -521,7 +498,7 @@ async function supplierDetails(ctx, id, operator, target) {
   if (!operator && supplier.organization_id !== ctx.organizationId) throw new Error(msg("supplier.denied"));
   const compute = supplier.market === "COMPUTE";
   const rightKind = compute ? "COMPUTE_RIGHTS" : "TOKEN_AUTHORIZATION";
-  const panel = await productPanel(ctx, {
+  const panel = productPanel(ctx, {
     title: operator ? msg("nav.review_suppliers") : ctx.isPersonal ? msg("supplier.individual_credentials") : msg("supplier.catalog"),
     back: "#supply/products", backLabel: msg("supplier.back_profiles"),
   });
@@ -585,6 +562,11 @@ async function supplierDetails(ctx, id, operator, target) {
           </div>
           <p>${e([...productSpecs(item), item.service_region].join(" · "))}</p>
           <strong class="trade-side">${e(statuses[item.status])}${item.paused_at ? ` ${msg("cover.paused")}` : ""}</strong>
+          ${canManageApplication ? `<details class="listing-editor"><summary>${msg("listing.editor")}</summary>
+            <form data-listing="${e(item.id)}" class="stack">
+              ${listingFields(compute, e, item.market_info ?? {})}
+              <button type="submit" class="primary">${msg("listing.save")}</button>
+            </form></details>` : ""}
           ${canManageApplication ? `<form data-cover>
             <input type="file" name="file" accept="image/jpeg,image/png" aria-label="${msg("cover.title")}" hidden>
             <button type="button" class="secondary" data-pick>${item.has_cover ? msg("cover.replace") : msg("cover.upload")}</button>
@@ -615,7 +597,7 @@ async function supplierDetails(ctx, id, operator, target) {
         </article>`).join("") : `<p class="muted">${msg("product.empty")}</p>`}
       </div>
     </section>
-    ${canCreateProduct ? productForm(compute, e, !ctx.mobile) : !operator
+    ${canCreateProduct ? productForm(compute, e, true) : !operator
       ? `<button type="button" class="secondary" data-supplier-listing>${msg("supplier.list_product")}</button>` : ""}
   </div>`, "beforeend");
 
@@ -640,7 +622,7 @@ async function supplierDetails(ctx, id, operator, target) {
       }
       ctx.notify(text);
       await ctx.refresh();
-      if (form.matches("[data-product]")) document.getElementById("sku-" + result.id)?.scrollIntoView({ block: "center" });
+      if (form.matches("[data-product], [data-listing]")) document.getElementById("sku-" + result.id)?.scrollIntoView({ block: "center" });
     });
   };
   const evidenceForm = panel.querySelector("[data-evidence]");
@@ -683,7 +665,17 @@ async function supplierDetails(ctx, id, operator, target) {
     const available = event.target.value === "IMAGE" ? ["IMAGE"] : textUnits;
     markup(productDraft.elements.unit, options(available.map((unit) => [unit, units[unit]]), e));
   });
+  bindListing(productDraft);
+  for (const editor of panel.querySelectorAll("[data-listing]")) {
+    const id = editor.dataset.listing;
+    const product = products.find(item => item.id === id);
+    bindListing(editor, product);
+    save(editor, fields => ctx.api(`${path}/products/${encodeURIComponent(id)}/market-info`, {
+      method: "PATCH", body: listingData(fields, product.market_info),
+    }), msg("listing.saved"));
+  }
   save(productDraft, (fields) => post(ctx, "/products", {
+    market_info: listingData(fields),
     supplier_id: supplier.id, market: supplier.market,
     name: fields.name.trim(), service_region: fields.service_region.trim(),
     unit: fields.unit, currency: fields.currency, unit_price: fields.unit_price,
@@ -789,9 +781,8 @@ export async function renderSupplier(ctx, id, target) {
   }
   if (!id && !operator) return dashboard(ctx);
   if (id === "analytics" && !operator) {
-    const { panel } = await ctx.mount(supplierHome, {
-      title: msg("analytics.title"), top: 170, crop: 113, back: "#supply", backLabel: msg("supplier.back"),
-      remove: ["Home Overview", "Home Shortcuts", "Bottom Navigation", "01 Supplier Home Content"],
+    const { panel } = ctx.mount({
+      title: msg("analytics.title"), back: "#supply", backLabel: msg("supplier.back"),
     });
     markup(panel, `<section class="panel analysis-detail"></section>`);
     return renderAnalytics(ctx, panel.querySelector(".analysis-detail"), true);

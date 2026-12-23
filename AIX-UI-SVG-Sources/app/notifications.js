@@ -1,7 +1,6 @@
 import { msg, errorText, markup, setText, dateText, relativeTime } from "./i18n.js";
 import { supplierIcon } from "./supplier-ui.js";
 
-const artwork = "prototype_screens/prototype_supplier_09_09_notifications.svg";
 const categories = { ALL: msg("rfq.all"), ORDERS: msg("nav.orders"), QUOTES: msg("notification.quotes"), SYSTEM: msg("notification.system") };
 const actionLabels = {
   "order.created": msg("event.order_created"),
@@ -216,15 +215,11 @@ function eventRow(item, escape, showTrace = true) {
 export async function renderNotifications(ctx, id) {
   const fromInbox = id && id === ctx.supplierView.inboxEvent;
   if (!id) ctx.supplierView.inboxEvent = null;
-  const { panel, svg } = await ctx.mount(artwork, {
-    title: msg("nav.notifications"), top: 130, remove: ["Bottom Navigation", "Notice 01", "Notice 02", "Notice 03", "Notice 04"],
+  const { panel } = ctx.mount({
+    title: msg("nav.notifications"),
     back: fromInbox ? "#messages/system" : id ? "#notifications" : "#supply",
     backLabel: fromInbox ? msg("message.back") : id ? msg("notification.back") : msg("supplier.back"),
   });
-  svg.querySelector('text[x="22"][y="134"]')?.remove();
-  const heading = Array.from(svg.querySelectorAll("text")).find((text) => text.textContent === "Notifications");
-  if (heading) setText(heading, msg("nav.notifications"));
-
   panel.classList.add("supplier-notifications");
   const path = `/organizations/${encodeURIComponent(ctx.organizationId)}/supplier-notifications`;
   if (id) {

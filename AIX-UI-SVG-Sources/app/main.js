@@ -9,12 +9,8 @@ const workspaceReady = Promise.all([
 
 const content = document.querySelector("#content");
 const notice = document.querySelector("#notice");
-const profileArt = "prototype_screens/prototype_supplier_10_10_profile_and_settings.svg";
 const escape = (text) => String(text ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-const svgNamespace = "http://www.w3.org/2000/svg";
-const svgElements = new Set("svg g rect circle path text line tspan defs linearGradient stop".split(" "));
-const svgAttributes = new Set("cx cy d fill font-family font-size font-weight height id letter-spacing offset opacity r rx stop-color stroke stroke-linecap stroke-linejoin stroke-opacity stroke-width text-anchor transform viewBox width x x1 x2 y y1 y2".split(" "));
 const menus = {
   buyer: { market: msg("nav.market"), rfqs: msg("nav.purchase_rfqs"), orders: msg("nav.purchases"), wallet: msg("nav.purchase_billing") },
   supplier: { supply: msg("nav.dashboard"), rfqs: msg("nav.quotes"), orders: msg("nav.sales"), wallet: msg("nav.sales_billing") },
@@ -185,69 +181,16 @@ function bind(form, action) {
   });
 }
 
-async function loadArt(name) {
-  const path = name.split("/").map(encodeURIComponent).join("/");
-  const response = await fetch(`/source/design/${path}`);
-  if (!response.ok) throw new Error(msg("error.artwork"));
-  const svg = new DOMParser().parseFromString(await response.text(), "image/svg+xml").documentElement;
-  if (svg.namespaceURI !== svgNamespace || svg.localName !== "svg" || svg.getAttribute("viewBox") !== "0 0 390 844") {
-    throw new Error(msg("error.artwork_dimensions"));
-  }
-  for (const element of [svg, ...svg.querySelectorAll("*")]) {
-    if (element.namespaceURI !== svgNamespace || !svgElements.has(element.localName)) {
-      element.remove();
-      continue;
-    }
-    for (const attribute of [...element.attributes]) {
-      const value = attribute.value;
-      if (attribute.namespaceURI || !svgAttributes.has(attribute.name) ||
-          (/url\s*\(/i.test(value) && !/^url\(#[\w-]+\)$/.test(value))) {
-        element.removeAttributeNode(attribute);
-      }
-    }
-  }
-  for (const statusBar of svg.querySelectorAll('g[id="Status_Bar"], g[id="Status Bar"]')) {
-    statusBar.remove();
-  }
-  for (const label of svg.querySelectorAll("text")) {
-    if (label.textContent.trim() === "9:41") label.remove();
-  }
-  if (name === profileArt) {
-    const template = svg.getElementById("10 Profile and Settings Content");
-    if (!template) throw new Error(msg("error.profile_artwork"));
-    for (const part of [...template.children]) {
-      if (part.localName !== "text" || part.textContent !== "Profile") part.remove();
-    }
-    svg.getElementById("Bottom Navigation")?.remove();
-  }
-  return document.importNode(svg, true);
-}
-
-async function mount(root, navigation, artwork, navigationIcon, {
-  title, top = 120, crop = artwork.startsWith("prototype_screens/prototype_supplier_") ? 62 : 40,
-  remove = [], back, backLabel = msg("common.back"),
-} = {}) {
-  const svg = await loadArt(artwork);
-  for (const id of remove) svg.getElementById(id)?.remove();
-  // Only the live header and summary belong above the form. Scale both axes from the width.
-  svg.classList.add("source-art");
-  svg.setAttribute("viewBox", `0 ${crop} 390 ${top - crop}`);
-  svg.setAttribute("height", top - crop);
-  svg.setAttribute("preserveAspectRatio", "xMidYMin meet");
-  svg.setAttribute("aria-hidden", "true");
+function mount(root, navigation, navigationIcon, { title, back, backLabel = msg("common.back") }) {
   const board = document.createElement("div");
   board.className = "board";
-  board.dataset.artwork = artwork;
   const scroll = document.createElement("div");
   scroll.className = "board-scroll";
   const header = document.createElement("header");
   header.className = "board-header";
-  header.append(svg);
-  const heading = document.createElement("div");
+  const heading = document.createElement("h1");
   heading.className = "wide-title";
-  heading.setAttribute("aria-hidden", "true");
   setText(heading, title || navigation.title);
-  if (artwork === "aix_buyer_region_filtered_marketplace.svg") setLabel(heading, "data-subtitle", msg("market.subtitle"));
   header.append(heading);
   if (back) {
     const link = document.createElement("a");
@@ -260,7 +203,6 @@ async function mount(root, navigation, artwork, navigationIcon, {
   }
   const panel = document.createElement("section");
   panel.className = "board-body";
-  if (title) markup(panel, `<h1 class="sr-only">${escape(title)}</h1>`);
   scroll.append(header, panel);
   board.append(scroll);
   const nav = document.createElement("nav");
@@ -270,14 +212,16 @@ async function mount(root, navigation, artwork, navigationIcon, {
     const selected = tab === navigation.active;
     return `<a href="#${tab}"${selected ? ' aria-current="page"' : ""}>${navigationIcon(tab)}${label}</a>`;
   }).join(""));
+  if (document.body.dataset.mode === "buyer") {
+    const links = document.createElement("span");
+    links.className = "market-links";
+    markup(links, `<a href="#market/suppliers">${navigationIcon("company")}${msg("store.vendors")}</a>
+      <a href="#market/solutions">${navigationIcon("supply")}${msg("store.guides")}</a>`);
+    nav.firstElementChild.after(links);
+  }
   board.append(nav);
   root.replaceChildren(board);
-  return { svg, panel, header };
-}
-
-function renameProfile(svg, title) {
-  const label = svg.querySelector("text");
-  if (label?.textContent === "Profile") setText(label, title);
+  return { panel, header };
 }
 
 async function renderAuth(root, page, intent) {
@@ -393,8 +337,7 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
     !options.some((option) => option.organization_id === ctx.organizationId && option.mode === "supplier");
   const canPurchase = ctx.isPersonal && !ctx.hasCompanies && ctx.role === "supplier" &&
     !options.some((option) => option.mode === "buyer");
-  const { svg, panel } = await ctx.mount(profileArt, { title: msg("nav.profile"), top: 124 });
-  renameProfile(svg, msg("nav.profile"));
+  const { panel } = await ctx.mount({ title: msg("nav.profile") });
   const supplier = ctx.role === "supplier";
   const password = `<details><summary>${supplier ? supplierIcon("security") : ""}${msg("account.change_password")}</summary><form data-password-change>
         <label>${msg("account.current_password")}<input type="password" name="current_password" autocomplete="current-password" required></label>
@@ -410,7 +353,6 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
         <button type="submit" class="primary">${msg("account.generate_invite")}</button></form>
         <p data-invitation role="status" class="notice" hidden></p></details>` : "";
   markup(panel, `<div class="profile-page${supplier ? " supplier-profile" : ""}">
-    ${ctx.mobile ? "" : `<h1 class="sr-only">${msg("nav.profile")}</h1>`}
     <section class="panel profile-section">
       ${supplier && ctx.mobile ? `<div class="profile-cover" aria-hidden="true">AI<span>X</span>${supplierIcon("identity")}</div>` : ""}
       <div class="profile-account">
@@ -646,21 +588,19 @@ async function render() {
       api, escape, bind, route: (next) => current() && route(next), refresh: () => current() && render(),
       notify: (message) => current() && notify(message),
       mobile: mobile && role !== "operator",
-      mount: async (art, options = {}) => {
+      mount: (options = {}) => {
         if (links.tabs && !mobile) options = { ...options, title: links.title };
         if (role === "supplier" && !options.back && !["supply", "messages"].includes(page)) options = { ...options, back: "#supply", backLabel: msg("supplier.back") };
         let screen;
         if (!mobile || role === "operator" || ["market", "product"].includes(page)) {
-          screen = await mount(root, links, art, navigationIcon, options);
+          screen = mount(root, links, navigationIcon, options);
         } else {
-          const svg = await loadArt(art);
-          for (const key of options.remove ?? []) svg.getElementById(key)?.remove();
           const panel = mountMobile(root, {
             ...links, title: options.title ?? links.title,
             back: options.back, backLabel: options.backLabel,
             backIcon: role === "supplier" ? supplierIcon("back") : undefined,
           });
-          screen = { svg, panel, header: root.querySelector(".figma-header") };
+          screen = { panel, header: root.querySelector(".figma-header") };
         }
         if (links.tabs) markup(screen.panel, links.tabs, "beforeend");
         return screen;
@@ -725,7 +665,7 @@ async function render() {
     }
     markup(root, `<section class="panel"><h1>${msg("workspace.page_error")}</h1><p role="alert">${escape(errorText(error))}</p>
       <div class="actions"><button class="secondary" type="button">${msg("workspace.retry")}</button>
-        ${home && page !== home ? `<a class="primary" href="#${home}">${home === "market" ? msg("workspace.back_market") : msg("workspace.home")}</a>` : ""}
+        ${home && page !== home ? `<a class="primary" href="#${page === "product" && home === "market" ? active.marketSearch?.returnTo ?? home : home}">${home === "market" ? msg("workspace.back_market") : msg("workspace.home")}</a>` : ""}
       </div></section>`);
     root.querySelector("button").addEventListener("click", render);
   }

@@ -9,12 +9,13 @@ from pydantic import BaseModel
 from sqlalchemy import Date, func, literal, select
 
 from .db import DB, utcnow
+from .fulfillment import Reservation
 from .identity import CurrentUser, require_role
 from .procurement import Order, Payment, Refund, SELLERS
 from .token import Usage
 
 router = APIRouter(prefix="/organizations/{organization_id}", tags=["Supplier monitor"])
-Metric = Literal["orders", "revenue", "usage"]
+Metric = Literal["orders", "revenue", "usage", "order_amount", "reserved_hours"]
 Period = Literal["7D", "30D", "90D", "1Y"]
 DAYS = {"7D": 7, "30D": 30, "90D": 90, "1Y": 365}
 
@@ -31,7 +32,7 @@ class ProductValue(BaseModel):
 
 
 class Series(BaseModel):
-    kind: Literal["orders", "verified_paid", "verified_refunded", "usage"]
+    kind: Literal["orders", "verified_paid", "verified_refunded", "usage", "order_amount", "reserved_hours"]
     unit: str
     total: Decimal
     days: list[DayValue]
@@ -64,6 +65,14 @@ def analytics(organization_id: str, db: DB, user: CurrentUser,
 
     if metric == "orders":
         query = aggregate("orders", Order.created_at, literal("ORDER"), func.count(Order.id.distinct()))
+    elif metric == "order_amount":
+        query = aggregate("order_amount", Order.created_at, Order.currency, func.sum(Order.amount))
+    elif metric == "reserved_hours":
+        # One reservation per order. Attribute its full booked window to order creation, not metered usage.
+        hours = func.extract("epoch", Reservation.ends_at - Reservation.starts_at) / 3600
+        query = aggregate("reserved_hours", Order.created_at, literal("GPU_HOUR"),
+                          func.trim_scale(func.sum(Reservation.gpu_count * hours)), Reservation,
+                          Order.market == "COMPUTE", Reservation.status.in_(("CONFIRMED", "PROVISIONED")))
     elif metric == "revenue":
         # Separate statement events. A join across payments and refunds would duplicate receipts.
         query = aggregate("verified_paid", Payment.verified_at, Payment.currency, func.sum(Payment.amount),

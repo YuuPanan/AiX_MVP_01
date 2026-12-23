@@ -59,6 +59,7 @@ class Product(Base):
     name: Mapped[str] = mapped_column(String(120))
     market: Mapped[str] = mapped_column(String(16))
     specification: Mapped[dict] = mapped_column(JSON)
+    market_info: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     unit: Mapped[str] = mapped_column(String(16))
     currency: Mapped[str] = mapped_column(String(3))
     unit_price: Mapped[Decimal] = mapped_column(Numeric(20, 8))
@@ -159,11 +160,53 @@ class ComputeSpec(BaseModel):
     physical_region: Region | None = None
 
 
+RateUnit = Literal["MILLION_TOKEN", "THOUSAND_TOKEN", "SINGLE_TOKEN"]
+Industry = Literal["games", "marketing", "design", "mobility", "ai", "training", "other"]
+Rate = Annotated[Decimal, Field(ge=0, max_digits=24, decimal_places=12)]
+
+
+class MarketInfo(BaseModel):
+    """Supplier-published comparison data, never used to price or authorize a transaction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    industry: Industry | None = None
+    deployment_region: Region | None = None
+    context_window: Annotated[int, Field(strict=True, gt=0, le=1_000_000_000)] | None = None
+    rate_unit: RateUnit | None = None
+    input_price: Rate | None = None
+    output_price: Rate | None = None
+    # Coarse, explicitly public region coordinates only. Never derive them from an address.
+    map_latitude: Annotated[int, Field(strict=True, ge=-90, le=90)] | None = None
+    map_longitude: Annotated[int, Field(strict=True, ge=-180, le=180)] | None = None
+
+    @field_serializer("input_price", "output_price")
+    def serialize_rate(self, value: Decimal | None) -> str | None:
+        return None if value is None else format(value, "f")
+
+    def for_product(self, market: str, unit: str, api_type: str | None) -> dict | None:
+        fields = self.model_dump(mode="json", exclude_none=True)
+        prices = self.input_price is not None or self.output_price is not None
+        if prices != (self.rate_unit is not None):
+            raise HTTPException(422, "Specify a token basis with input or output prices")
+        if market == "COMPUTE":
+            if fields.keys() - {"industry", "map_latitude", "map_longitude"} or (
+                (self.map_latitude is None) != (self.map_longitude is None)
+            ):
+                raise HTTPException(422, "Provide both public coordinates for a GPU listing")
+        elif self.map_latitude is not None or self.map_longitude is not None or (
+            prices and (api_type != "TEXT" or unit not in ("TOKEN", "INPUT_TOKEN", "OUTPUT_TOKEN"))
+        ) or (self.context_window is not None and api_type != "TEXT"):
+            raise HTTPException(422, "Comparison fields do not match this API product")
+        return fields or None
+
+
 class ProductInput(BaseModel):
     supplier_id: str
     name: Name
     market: Market
     specification: TokenSpec | ComputeSpec
+    market_info: MarketInfo | None = None
     unit: str
     currency: Currency
     unit_price: Annotated[Decimal, Field(gt=0, max_digits=20, decimal_places=8)]
@@ -451,7 +494,10 @@ def create_product(body: ProductInput, db: DB, user: CurrentUser) -> Product:
     require_independent_personal(db, db.get(Organization, supplier.organization_id))
     if supplier.market != body.market:
         raise HTTPException(422, "Product market must match the supplier's market")
-    product = Product(id=str(uuid4()), status="DRAFT", **body.model_dump())
+    info = body.market_info
+    product = Product(id=str(uuid4()), status="DRAFT", **body.model_dump(exclude={"market_info"}))
+    if info:
+        product.market_info = info.for_product(body.market, body.unit, product.specification.get("api_type"))
     if product.market == "COMPUTE" and product.specification["physical_region"] is None:
         product.specification["physical_region"] = product.service_region
     db.add(product)
@@ -523,19 +569,11 @@ def publish_product(product_id: str, db: DB, user: Operator, body: PublishInput 
     return product
 
 
-@router.get("/products", response_model=list[ProductView])
-def list_products(
-    db: DB, market: Market | None = None, service_region: Region | None = None,
-    physical_region: Region | None = None, gpu_model: Name | None = None,
-    currency: Currency | None = None, unit: Annotated[str | None, Query(max_length=16)] = None,
-    min_price: PriceBound = None, max_price: PriceBound = None,
-    sort: Literal["name", "price_asc", "price_desc"] = "name",
-    q: Annotated[str | None, Query(max_length=120, description="Product, supplier, GPU model, or API model name")] = None,
-    limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0)] = 0,
-) -> list[Product]:
+def filtered_products(market, service_region, physical_region, gpu_model, currency, unit,
+                      min_price, max_price, sort, q):
     if unit is not None and unit not in TOKEN_UNITS + COMPUTE_UNITS:
         raise HTTPException(422, "Unknown billing unit")
-    if (min_price is not None or max_price is not None or sort != "name") and (currency is None or unit is None):
+    if (min_price is not None or max_price is not None or sort in ("price_asc", "price_desc")) and (currency is None or unit is None):
         raise HTTPException(422, "Price filters and sorting require a currency and billing unit")
     if min_price is not None and max_price is not None and min_price > max_price:
         raise HTTPException(422, "Minimum price exceeds maximum price")
@@ -546,7 +584,9 @@ def list_products(
     if service_region is not None:
         query = query.where(Product.service_region == service_region)
     if physical_region is not None:
-        query = query.where(func.lower(Product.specification["physical_region"].as_string()) == physical_region.lower())
+        physical = func.coalesce(Product.specification["physical_region"].as_string(),
+                                 Product.market_info["deployment_region"].as_string())
+        query = query.where(func.lower(physical) == physical_region.lower())
     if gpu_model is not None:
         query = query.where(func.lower(Product.specification["gpu_model"].as_string()) == gpu_model.lower())
     if currency is not None:
@@ -569,6 +609,21 @@ def list_products(
         query = query.order_by(Product.unit_price.asc())
     if sort == "price_desc":
         query = query.order_by(Product.unit_price.desc())
+    return query
+
+
+@router.get("/products", response_model=list[ProductView])
+def list_products(
+    db: DB, market: Market | None = None, service_region: Region | None = None,
+    physical_region: Region | None = None, gpu_model: Name | None = None,
+    currency: Currency | None = None, unit: Annotated[str | None, Query(max_length=16)] = None,
+    min_price: PriceBound = None, max_price: PriceBound = None,
+    sort: Literal["name", "price_asc", "price_desc"] = "name",
+    q: Annotated[str | None, Query(max_length=120, description="Product, supplier, GPU model, or API model name")] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[Product]:
+    query = filtered_products(market, service_region, physical_region, gpu_model, currency, unit,
+                              min_price, max_price, sort, q)
     return list(db.scalars(query.order_by(Product.name, Product.id).limit(limit).offset(offset)))
 
 

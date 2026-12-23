@@ -1,51 +1,22 @@
 import { msg, errorText, markup, setText } from "./i18n.js";
 import { amount, buyerName, date, followOrders, orderStates, orderStatus, orderUsage, reservationLabels, short, status, supplierOrderCard, syncTime, timelineLabels, usageRows } from "./orders.js";
 
-const artwork = "prototype_screens/prototype_supplier_05_05_order_monitor.svg";
 const pageSize = 25;
 const slaLabels = { OUTAGE: msg("monitor.outage"), RECOVERY: msg("monitor.restored"), SLA_BREACH: msg("monitor.breach") };
 const confirmations = { BUYER: msg("event.buyer_confirmed"), SUPPLIER: msg("event.supplier_confirmed") };
-const stateColors = { FULFILLING: "#FF641A", DELIVERED: "#FF641A", ACCEPTED: "#2FB25B",
-  COMPLETED: "#2FB25B", CANCELLED: "#888884", DISPUTED: "#A3361D" };
-function shorten(text, limit) {
-  const characters = Array.from(text ?? "");
-  return characters.length > limit ? `${characters.slice(0, limit).join("")}…` : characters.join("");
-}
-
-async function monitorBoard(ctx, order) {
+function monitorBoard(ctx, order) {
   const fromOrders = order && ctx.supplierView.fromOrder === order.id;
-  const title = order ? msg("monitor.inspect") : msg("nav.fulfillment");
-  const { svg, panel } = await ctx.mount(artwork, {
-    title, top: order ? 278 : 127, crop: 62, remove: ["Bottom Navigation"],
+  const { panel } = ctx.mount({
+    title: order ? msg("monitor.inspect") : msg("nav.fulfillment"),
     back: fromOrders ? "#orders" : order ? "#monitor" : "#supply",
     backLabel: fromOrders ? msg("monitor.back_orders") : order ? msg("monitor.back") : msg("supplier.back"),
   });
-  const source = svg.getElementById("05 Order Monitor Content");
-  source.querySelector('text[x="22"][y="134"]')?.remove();
-  const write = (y, value) => {
-    const label = source.querySelector(`text[y="${y}"]`);
-    setText(label, value);
-    return label;
-  };
-  write(132, title);
-  for (const element of [...source.children]) {
-    if (Number(element.getAttribute("y")) >= (order ? 304 : 156) || (!order && element.localName === "circle")) element.remove();
-  }
-  if (order) {
-    write(184, msg("order.reference", { id: short(order.id) }));
-    const name = write(216, shorten(order.product_name, 19));
-    for (let limit = 18; limit > 0 && name.getComputedTextLength() > 206; limit--) {
-      name.textContent = shorten(order.product_name, limit);
-    }
-    write(244, `${order.buyer_account_type === "PERSONAL" ? buyerName(order) : shorten(order.buyer_name, 15)} · ${orderStatus(order)}`);
-    source.querySelector('circle[cy="215"]').setAttribute("fill", stateColors[order.state] ?? "#FF641A");
-  }
   return panel;
 }
 
 async function renderList(ctx, path) {
   ctx.supplierView.fromOrder = null;
-  const panel = await monitorBoard(ctx);
+  const panel = monitorBoard(ctx);
   const { escape } = ctx;
   markup(panel, `<div class="stack">
     <div class="monitor-controls"><label class="order-filter">${msg("order.status_label")}<select name="state"><option value="">${msg("order.all_states")}</option>${orderStates.map((state) => `<option value="${state}">${escape(status(state))}</option>`).join("")}</select></label>
@@ -204,7 +175,7 @@ function drawMonitor(ctx, panel, order) {
 async function renderDetail(ctx, path, id) {
   const url = `${path}/${encodeURIComponent(id)}`;
   let order = await ctx.api(url);
-  const panel = await monitorBoard(ctx, order);
+  const panel = monitorBoard(ctx, order);
   async function loadUsage() {
     const list = panel.querySelector(".monitor-usage[open] [data-model-usage]");
     if (!list || list.hasAttribute("aria-busy")) return;

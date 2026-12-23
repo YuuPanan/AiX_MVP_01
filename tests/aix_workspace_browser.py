@@ -219,14 +219,11 @@ def check_exclusive(page, entry, client, data, mode, output):
             ["收到的询价", "供应订单", "商品与资质", "经营分析"])
         expect(page.locator(".dashboard-links a")).to_have_text(["报价", "履约", "供应账单"])
     if buying:
-        if entry.endswith("/mobile/"):
-            page.locator("[data-market=TOKEN_API]").click()
-        else:
-            page.locator("select[name=market]").select_option("TOKEN_API")
-        card = page.locator("[data-products] article").filter(has=page.locator(f'a[href="#product/{data.sku}"]'))
+        page.locator("a[data-market=TOKEN_API]").click()
+        card = page.locator("[data-products] [data-product-item]").filter(has=page.locator(f'a[href="#product/{data.sku}"]'))
         expect(card.locator("img.cover-image")).to_be_visible()
-        expect(card.locator("h2, h3")).to_have_css("font-size", "20px")
-        expect(card.locator(".product-cost strong")).to_have_css("font-size", "22px")
+        expect(card.locator(".result-vendor strong")).to_have_css("font-size", "20px")
+        expect(card.locator(".catalog-amount")).to_have_css("font-size", "22px")
     page.screenshot(path=output / f"{mode}-home.png")
     if not buying:
         check_supplier_navigation(page, output)
@@ -486,12 +483,23 @@ def check_english(page, entry, account, data, output):
             form.locator(f"[name={field}]").fill(value)
         form.locator("button[type=submit]").click()
         if supplier:
-            expect(nav).to_have_text(["Home", "Monitor", "Notifications", "Messages", "Profile"]
+            expect(nav).to_have_text(["Home", "Monitor", "Alerts", "Messages", "Profile"]
                                      if entry.endswith("/mobile/") else ["Dashboard", "Quotes", "Orders", "Billing"])
             expect(page.locator(".gpu-ring strong")).to_have_text("62.5%")
             expect(page.locator(".gpu-allocation dt")).to_have_text(["Rented", "Reserved", "Idle", "Unavailable"])
             expect(page.locator(".equipment").first).to_contain_text("上海")
             page.screenshot(path=output / "english-supplier.png")
+            if entry.endswith("/mobile/"):
+                alerts = nav.nth(2)
+                expect(alerts).to_have_attribute("href", "#notifications")
+                alerts.click()
+                expect(page).to_have_url(entry + "#notifications")
+                expect(page.locator("h1")).to_have_text("Notifications")
+                expect(alerts).to_have_attribute("aria-current", "page")
+                page.screenshot(path=output / "english-alerts.png")
+                nav.first.click()
+                expect(page).to_have_url(entry + "#supply")
+                expect(page.locator(".gpu-ring strong")).to_have_text("62.5%")
             page.goto(entry + "#market")
             expect(page.locator("body")).to_have_attribute("data-page", "supply")
             if entry.endswith("/mobile/"):

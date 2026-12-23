@@ -18,7 +18,15 @@ async function loadMessages() {
       const retry = document.createElement("button");
       retry.className = "secondary";
       retry.textContent = locale === "en" ? "Unable to load languages. Retry" : "语言加载失败，请重试";
-      document.querySelector("#content").replaceChildren(retry);
+      document.body.dataset.page = "auth";
+      const heading = document.createElement("h1");
+      heading.className = "wordmark";
+      heading.append(...document.querySelector(".workspace .wordmark").cloneNode(true).childNodes);
+      const panel = document.createElement("section");
+      panel.className = "language-recovery";
+      panel.append(heading, retry);
+      document.querySelector("#content").replaceChildren(panel);
+      retry.focus();
       await new Promise(resolve => retry.addEventListener("click", resolve, { once: true }));
       retry.disabled = true;
     }

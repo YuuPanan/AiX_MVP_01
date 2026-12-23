@@ -70,10 +70,7 @@ def exercise(page, entry, data, output, calls):
     expect(page.locator(".auth-heading h1")).to_have_text("Sign in to AIX")
     switch.click()
     sign_in(page, entry, data.accounts["buyer"], "buyer")
-    if mobile:
-        page.locator("[data-market=TOKEN_API]").click()
-    else:
-        page.locator("select[name=market]").select_option("TOKEN_API")
+    page.locator("a[data-market=TOKEN_API]").click()
     item = page.locator(f'[data-products] a[href="#product/{data.sku}"]')
     expect(item).to_be_visible()
     page.locator("input[name=q]").fill("Token")
@@ -94,7 +91,8 @@ def exercise(page, entry, data, output, calls):
     pair("order", page.locator(".order-total"))
     if not mobile:
         page.set_viewport_size({"width": 390, "height": 844})
-        expect(page.locator(".board-header .source-art")).to_have_count(1)
+        expect(page.locator(".board-header .source-art")).to_have_count(0)
+        expect(page.locator(".board-header h1")).to_be_visible()
         pair("order-narrow", page.locator(".order-summary"))
         page.set_viewport_size({"width": 1440, "height": 960})
     profile(page)

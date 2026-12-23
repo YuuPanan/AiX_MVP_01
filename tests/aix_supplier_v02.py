@@ -94,6 +94,13 @@ def analysis_contract(client, org, seller, buyer):
     assert cash["kind"] == "verified_paid" and cash["unit"] == "CNY"
     assert Decimal(cash["total"]) == sum(Decimal(row["verified_paid"]) for row in bill)
     assert request(client, "GET", path, seller, params={"metric": "usage"}).json()["series"] == []
+    amount, = request(client, "GET", path, seller, params={"metric": "order_amount"}).json()["series"]
+    assert amount["unit"] == "CNY" and Decimal(amount["total"]) == sum(Decimal(row["amount"]) for row in bill)
+    reserved, = request(client, "GET", path, seller, params={"metric": "reserved_hours"}).json()["series"]
+    assert reserved["unit"] == "GPU_HOUR"
+    assert Decimal(reserved["total"]) == 24 * 96 + 16 * 52 + 8 * 24 + 6 * 80 + 8 * 60
+    assert sum(Decimal(p["value"]) for p in reserved["products"]) == Decimal(reserved["total"])
+    print("PASS gross order value, verified receipts, confirmed / provisioned reservations (4288 GPU-hours), no holds")
     print("PASS AC-01/02 UTC ranges, all orders counted once, statement totals and no inferred GPU usage")
 
 

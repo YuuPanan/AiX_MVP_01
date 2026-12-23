@@ -61,6 +61,7 @@ def onboard(context, entry, accounts, save):
     ops.reload(wait_until="commit")
     retry = ops.get_by_role("button", name="Unable to load languages. Retry")
     expect(retry).to_be_visible()
+    expect(ops.get_by_role("heading")).to_have_text("AIX")
     save(ops, "A01-dictionary")
     retry.press("Enter")
     login = ops.locator("form[data-auth=login]")
@@ -223,6 +224,15 @@ def review_supplier(ops, seller, entry, save):
     save(ops, "S04-verify")
     submit(verify)
     notice(ops, "resource.checked")
+    fill(draft, name="Northwind H100 B", gpu_model="H100", gpu_count="1", vram_gb="80", physical_region="Oregon",
+         service_region="US West", unit="GPU_HOUR", currency="USD", unit_price="1.01")
+    with seller.expect_response(lambda r: r.url.endswith("/products") and r.request.method == "POST") as created:
+        submit(draft)
+    assert created.value.status == 201
+    second = created.value.json()["id"]
+    ops.reload()
+    submit(ops.locator(f'[data-publish="{second}"]'))
+    notice(ops, "product.published")
     seller.goto(entry + "#supply")
     expect(seller.locator(".gpu-ring")).to_be_visible()
     save(seller, "S01-rentals")
@@ -249,26 +259,39 @@ def finance(owner, entry, save):
 
 def search_products(page, product, save):
     search = page.locator("[data-search]")
-    search.locator("details > summary").press("Enter")
+    page.locator("a[data-market=COMPUTE]").click()
     filters = search.locator("[data-market-filters]")
     fill(filters, gpu_model="H100", currency="USD", unit="GPU_HOUR", min_price="2", max_price="1")
     submit(filters)
-    expect(search.get_by_role("alert")).to_have_text(EN["market.range"])
-    fill(filters, min_price="0.00000001", max_price="1.01230004", sort="price_asc")
+    expect(search.get_by_role("alert")).to_have_text(EN["error.price_range"])
+    fill(filters, min_price="0.00000001", max_price="1.01230004")
     save(page, "P01-filters")
-    submit(filters)
+    with page.expect_response("**/api/v1/market/offers?*") as response:
+        submit(filters)
+    assert response.value.status == 200
+    expect(page.locator("[data-products]:not([aria-busy])")).to_be_visible()
     compare = page.locator(f'[data-compare-id="{product}"]')
     expect(compare).to_be_enabled()
-    compare.press("Enter")
+    expect(page.locator("[name=sort]")).to_have_value("price_asc")
+    compare.press("Space")
+    expect(compare).to_be_checked()
+    page.locator('[data-compare-id]:not(:checked)').first.press("Space")
+    action = page.locator("[data-open-compare]")
+    action.click()
     panel = page.locator("[data-compare]")
     expect(panel).to_contain_text("USD 1.01230004")
+    expect(panel.locator("article")).to_have_count(2)
     save(page, "P01-compare")
+    page.keyboard.press("Escape")
     page.locator("button[data-language]").click()
+    action.click()
     expect(panel).to_contain_text("1.01230004 USD")
+    page.keyboard.press("Escape")
     expect(filters.locator("[name=max_price]")).to_have_value("1.01230004")
-    expect(compare).to_have_attribute("aria-pressed", "true")
+    expect(compare).to_be_checked()
     page.locator("button[data-language]").click()
-    panel.locator("[data-clear-compare]").press("Enter")
+    page.locator("[data-clear]").press("Enter")
+    expect(compare).not_to_be_checked()
     expect(panel).to_be_hidden()
 
 
@@ -323,25 +346,25 @@ def exceptions(buyer, entry, save):
     def loading(route):
         try:
             expect(buyer.locator("[data-products]")).to_have_attribute("aria-busy", "true")
-            expect(buyer.locator("[data-products]")).to_contain_text(EN["market.searching"])
+            expect(buyer.locator(".offer-results h2")).to_have_text(EN["market.searching"])
         finally:
             route.continue_()
 
-    buyer.route("**/api/v1/products?*", loading, times=1)
-    buyer.goto(entry + "#market")
-    expect(buyer.locator("[data-products] article").first).to_be_visible()
+    buyer.route("**/api/v1/market/offers?*", loading, times=1)
+    buyer.goto(entry + "#market/gpu")
+    expect(buyer.locator("[data-products] [data-product-item]").first).to_be_visible()
     buyer.goto(entry + "#profile")
     expect(buyer.locator("[data-logout]")).to_be_visible()
     for status, code, key in ((403, "error.forbidden", "error.forbidden"),
                               (409, "error.conflict", "error.conflict"),
                               (500, "new_code", "error.request")):
-        buyer.route("**/api/v1/products?*", lambda route: route.fulfill(
+        buyer.route("**/api/v1/market/offers?*", lambda route: route.fulfill(
             status=status, headers={"X-AIX-Error-Code": code}, json={"detail": "平台错误原文不可显示"}), times=1)
-        buyer.goto(entry + "#market")
+        buyer.goto(entry + "#market/gpu")
         expect(buyer.get_by_role("alert")).to_have_text(EN[key].format(status=status))
         save(buyer, "error-" + str(status))
         buyer.get_by_role("button", name=EN["workspace.retry"], exact=True).click()
-        expect(buyer.locator("[data-products] article").first).to_be_visible()
+        expect(buyer.locator("[data-products] [data-product-item]").first).to_be_visible()
         buyer.goto(entry + "#profile")
         expect(buyer.locator("[data-logout]")).to_be_visible()
     buyer.evaluate("""() => fetch('/api/v1/auth/logout', {method: 'POST',

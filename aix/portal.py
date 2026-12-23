@@ -11,6 +11,10 @@ APP_ASSETS = dict.fromkeys(
     "text/javascript",
 )
 APP_ASSETS["source.css"] = "text/css"
+APP_ASSETS["design.css"] = APP_ASSETS["market.css"] = "text/css"
+APP_ASSETS["market.js"] = APP_ASSETS["listing.js"] = "text/javascript"
+APP_ASSETS["icons.js"] = APP_ASSETS["market-search.js"] = "text/javascript"
+APP_ASSETS["land.json"] = "application/json"
 APP_ASSETS["mobile.css"] = "text/css"
 APP_ASSETS["supplier-ui.css"] = "text/css"
 APP_ASSETS["supplier-ui.js"] = "text/javascript"

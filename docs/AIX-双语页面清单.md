@@ -8,21 +8,24 @@
 | A02 | 注册选择 `#register` | 访客 | 采购、供应、受邀加入，已有账号接受邀请 | 身份前端 main.js |
 | A03 | 采购／供应注册 `#register/buyer`、`#register/supplier` | 访客 | 重复邮箱、密码长度、默认首页 | 身份前端 main.js、identity.py |
 | A04 | 加入企业 `#register/join` | 新用户、已有账号 | 受邀邮箱、邀请码、过期、已加入 | 身份前端 main.js、identity.py |
-| A05 | 个人与设置 `#profile`，旧链接 `#team`、`#account` | 登录用户 | 修改密码、退出、组织及身份选择、个人历史、开通另一身份 | 身份前端 main.js |
+| A05 | 个人与设置 `#profile`，旧链接 `#team`、`#account` | 登录用户 | 企业、产品、团队、结算、通知、安全、修改密码、退出、组织及身份选择、个人历史、开通另一身份 | 身份 main.js、supplier-ui.js |
 | A06 | 企业、成员邀请 `#profile` | O 建企业，企业负责人邀请 | 买方、供应、财务角色及生成邀请码 | 企业管理 main.js、identity.py |
 | A07 | 分流 `#home`、旧链接和未授权详情 | 全部 | 默认首页、回退、撤权、错误页、重试、权限提示 | 工作台 main.js、identity.py |
-| P01 | 采购市场 `#market` | P，移动有分类按钮 | 搜索、筛选、比较、分页、空结果、重试、图片 | 市场 trade.js、mobile-trade.js、catalog.py |
-| P02 | 商品详情 `#product/{id}` | P | 规格、图、核验凭证、服务指标、样本不足、暂停 | 市场 trade.js、mobile-trade.js、trust.py |
+| P01 | 采购首页 `#market` | P | 搜索、高级筛选、双市场、行业、推荐、供应商、解决方案、空态 | 市场 market.js、market-search.js、market.py |
+| P02 | 商品详情 `#product/{id}` | P | 上架信息、原生计费、参考估算、部署区、封面及回退、凭证、历史服务指标 | 市场 trade.js、mobile-trade.js、listing.js、trust.py |
 | P03 | 发起询价 | P，桌面在详情页，移动 `#product/{id}/quote` | Token 数量、GPU 时间窗、预估、无容量、主体限制 | 交易 trade.js、mobile-trade.js、procurement.py |
-| S01 | 供应首页 `#supply` | S | 新用户引导、商品与订单汇总、无设备、出租率、七天排期、租约、刷新 | 供应 supplier.js、supplier_monitor.py |
+| P04 | 模型 API 市场 `#market/api` | P | 筛选、分页、上下文、双价、用量估算、排序、按 ID 对比、缺价、空态 | 市场 market.js、market-search.js、listing.js、market.py |
+| P05 | GPU 算力市场 `#market/gpu` | P | 型号、显存、价格区间、双滑块、登记与可订、排序、地图、对比、缺定位 | 市场 market.js、market-search.js、listing.js、market.py |
+| S01 | 供应首页 `#supply` | S | 新用户引导、商品与订单汇总、经营趋势、无设备、出租率、七天排期、租约、刷新 | 供应 supplier.js、supplier_monitor.py、analytics.js |
 | S02 | 商品与资质 `#supply/products` | S | 登记档案、资质进度、个人历史、无法上架 | 供应 supplier.js、catalog.py |
-| S03 | 供应档案 `#supply/{id}` | S、O | 凭证上传、审核、草稿、商品图预览及上传、发布、暂停、恢复 | 供应 supplier.js、catalog.py、covers.py |
+| S03 | 供应档案 `#supply/{id}` | S、O | 凭证上传、审核、草稿、商品图预览及上传、展示资料、价格与区域校验、发布、暂停、恢复 | 供应 supplier.js、listing.js、catalog.py、covers.py、market.py |
 | S04 | 资源登记与核验 `#supply/{id}` | S 登记，O 核验 | 权属、有效期、基准报告、无资源、待核验、已核验 | 供应 supplier.js、fulfillment.py |
 | T01 | 询价 `#rfqs`、`#rfqs/{id}` | P、S、O | 筛选、完整编号查询、拒绝、报价、接受、失效、生成订单 | 交易 trade.js、procurement.py |
-| T02 | 报价 `#quotes`、`#quotes/{id}` | S | 报价历史、税费、有效期、条款、成交及过期 | 交易 trade.js、procurement.py |
-| T03 | 消息 `#messages`、`#messages/{id}` | 全部，F 只读 | 对话、空态、刷新、较早消息、发送错误 | 沟通 trade.js、messages.py |
+| T02 | 报价 `#quotes`、`#quotes/{id}` | S 报价，P 从询价查看 | 明细及用途、有效期、条款、成交快照、历史总额、过期 | 交易 trade.js、procurement.py |
+| T03 | 消息 `#messages`、`#messages/{id}` | 按工作区授权 | 对方聚合、分类、未读、上下文、消息历史、系统通知、空态、刷新、发送及错误 | 沟通 trade.js、messages.py |
 | S05 | 通知 `#notifications`、`#notifications/{id}` | S | 分类、相对时间、事件追踪、加载更多、重试 | 通知 notifications.js、supplier_monitor.py |
-| S06 | 履约 `#monitor`、`#monitor/{id}` | S | 订单筛选、预留、开通、SLA、订单动态、联系买方 | 履约 monitor.js、supplier_monitor.py |
+| S06 | 履约 `#monitor`、`#monitor/{id}` | S | 订单检测、筛选返回、预留、开通、阶段、用量与配额、订单动态、联系买方 | 履约 monitor.js、supplier_monitor.py |
+| S07 | 分析 `#supply/analytics` | S | 时间和指标保留、核验收款、退款、订单额、实测用量、预约小时、商品维度 | 分析 analytics.js、supplier_analytics.py |
 | O01 | 订单列表 `#orders` | P、S、F、O | 状态筛选、空态、分页、不同主体视角 | 订单 orders.js、procurement.py |
 | O02 | 订单合同 `#orders/{id}` | O 归档，P、S 确认，F 按权限查看 | 订单引导、待归档、单方／双方确认、下载 | 订单 orders.js、procurement.py |
 | O03 | 付款与凭证 `#orders/{id}` | P 或买方 F 提交，O 核验 | 待付款、回单待核验、退回、已核验、过期预留、补证，S 不见买方凭证 | 结算 orders.js、attachments.py |
