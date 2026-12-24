@@ -1,5 +1,5 @@
 from csv import writer
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from io import StringIO
 from itertools import groupby
@@ -7,34 +7,25 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import AwareDatetime, BaseModel, StringConstraints
-from sqlalchemy import CheckConstraint, Date, ForeignKey, Numeric, String, and_, select
+from sqlalchemy import and_, select
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Session
 
 from .audit import audit
-from .db import Base, DB, utcnow
-from .identity import CurrentUser, require_role
-from .procurement import (
-    BUYERS, ZERO, Currency, Fees, Order, Payment, PaymentReceipt, Refund, StatementView, csv_cell, statement,
-)
+from .db import utcnow
+from .dependencies import CurrentUser, DB
+from .domain.catalog import Currency
+from .domain.trade import csv_cell, Fees, StatementView, ZERO
+from .domain.wallet import build_wallet, WalletReport
+from .models import Order, Payment, PaymentReceipt, ProcurementBudget, Refund
+from .services.accounts import require_role
+from .services.billing import statement
+from .services.orders import BUYERS
+from .services.wallet import wallet_events
 
 router = APIRouter(prefix="/organizations/{organization_id}", tags=["Purchasing"])
 Month = Annotated[str, StringConstraints(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")]
 PURCHASERS = (*BUYERS, "FINANCE")
-
-
-class ProcurementBudget(Base):
-    __tablename__ = "procurement_budgets"
-    __table_args__ = (
-        CheckConstraint("currency IN ('CNY', 'USD')", name="ck_procurement_budgets_currency"),
-        CheckConstraint("EXTRACT(DAY FROM month) = 1", name="ck_procurement_budgets_month"),
-        CheckConstraint("amount >= 0", name="ck_procurement_budgets_amount"),
-    )
-
-    organization_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), primary_key=True)
-    month: Mapped[date] = mapped_column(Date, primary_key=True)
-    currency: Mapped[str] = mapped_column(String(3), primary_key=True)
-    amount: Mapped[Decimal] = mapped_column(Numeric(23, 2))
 
 
 class BudgetInput(BaseModel):
@@ -101,6 +92,17 @@ def month_bounds(value: str | None) -> tuple[datetime, datetime]:
         start = datetime(year, month, 1, tzinfo=UTC)
     end = start.replace(year=start.year + 1, month=1) if start.month == 12 else start.replace(month=start.month + 1)
     return start, end
+
+
+@router.get("/wallet", response_model=WalletReport)
+def read_wallet(
+    organization_id: str, db: DB, user: CurrentUser, currency: Currency = "USD", month: Month | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20, offset: Annotated[int, Query(ge=0)] = 0,
+) -> WalletReport:
+    require_role(db, user, organization_id, *BUYERS)
+    start, end = month_bounds(month)
+    events = wallet_events(db, organization_id, currency, start, end)
+    return build_wallet(start.strftime("%Y-%m"), currency, events, offset=offset, limit=limit)
 
 
 def history_rows(db: Session, organization_id: str, start: datetime, end: datetime):

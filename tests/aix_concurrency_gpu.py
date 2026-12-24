@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import Barrier
-from time import monotonic
+from time import perf_counter
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -28,15 +28,15 @@ def accept_competing_quotes(client, buyer, offers):
 
     def release_clock():
         nonlocal released
-        released = monotonic()
+        released = perf_counter()
 
     gate = Barrier(len(offers), action=release_clock, timeout=10)
 
     def send(offer):
         gate.wait()
-        started = monotonic()
+        started = perf_counter()
         response = client.post(f"/api/v1/quotes/{offer['id']}/accept", headers=buyer, timeout=20)
-        ended = monotonic()
+        ended = perf_counter()
         return response, ended, {
             "quote_id": offer["id"], "rfq_id": offer["rfq_id"], "request_id": response.headers["x-request-id"],
             "status": response.status_code, "latency_ms": round((ended - started) * 1000, 3),

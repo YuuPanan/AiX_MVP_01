@@ -1,18 +1,37 @@
+import { preferences, tab, storageLimited } from "./storage.js";
 import { locale, setLanguage, languageButton, msg, errorText, markup, setLabel, setText, hasMessage } from "./i18n.js";
+import { loadModule, withDeadline } from "./network.js";
+import { renderRegions, selectedConditions } from "./regions.js";
 import { supplierIcon, supplierNavigation } from "./supplier-ui.js";
 
-// Fetch signed-in pages in parallel without blocking the login and invitation forms.
-const workspaceReady = Promise.all([
-  import("./trade.js"), import("./mobile-trade.js"), import("./orders.js"),
-  import("./supplier.js"), import("./monitor.js"), import("./notifications.js"),
-]).catch(() => null);
+// Only the navigation shell is required before submitting the login form.
+const workspaceReady = loadModule(import("./navigation.js"));
+
+async function pageRenderer(page) {
+  switch (page) {
+    case "market": return (await import("./market.js")).renderMarket;
+    case "market/suppliers": return (await import("./market.js")).renderSuppliers;
+    case "market/solutions": return (await import("./solutions.js")).renderSolutions;
+    case "supply": return (await import("./supplier.js")).renderSupplier;
+    case "orders": return (await import("./orders.js")).renderOrders;
+    case "monitor": return (await import("./monitor.js")).renderMonitor;
+    case "notifications": return (await import("./notifications.js")).renderNotifications;
+    case "wallet": return (await import("./wallet.js")).renderWallet;
+    case "ops": return (await import("./operations.js")).renderOps;
+    default: {
+      const { renderTrade } = await import("./trade.js");
+      return (ctx, id) => renderTrade(ctx, page, id);
+    }
+  }
+}
 
 const content = document.querySelector("#content");
 const notice = document.querySelector("#notice");
 const escape = (text) => String(text ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const menus = {
-  buyer: { market: msg("nav.market"), rfqs: msg("nav.purchase_rfqs"), orders: msg("nav.purchases"), wallet: msg("nav.purchase_billing") },
+  buyer: { market: msg("nav.market"), "market/suppliers": msg("store.vendors"), "market/solutions": msg("store.guides"),
+    rfqs: msg("nav.purchase_rfqs"), orders: msg("nav.purchases"), wallet: msg("nav.purchase_billing") },
   supplier: { supply: msg("nav.dashboard"), rfqs: msg("nav.quotes"), orders: msg("nav.sales"), wallet: msg("nav.sales_billing") },
   finance: { orders: msg("nav.orders"), wallet: msg("nav.billing") },
   operator: { ops: msg("nav.tasks"), supply: msg("nav.review_suppliers"), rfqs: msg("nav.rfqs"), orders: msg("nav.review_orders"), wallet: msg("nav.billing") },
@@ -25,24 +44,41 @@ const supplierViews = [
 const homes = { buyer: "market", supplier: "supply", finance: "orders", operator: "ops" };
 const commonPages = { messages: msg("nav.messages"), notifications: msg("nav.notifications"), profile: msg("nav.profile") };
 const modeLabels = { buyer: msg("role.buyer"), supplier: msg("role.supplier"), finance: msg("role.finance"), operator: msg("role.operator") };
+const initials = value => escape(Array.from(value.trim()).slice(0,2).join("").toUpperCase());
+const buyerInitials = email => initials(email.split("@")[0]);
 const workspaceKey = (item) => `${item.organization_id ?? ""}:${item.mode}`;
 const workspaceBar = document.querySelector(".workspace");
-const logo = workspaceBar.querySelector(".wordmark");
+const brand = workspaceBar.querySelector(".wordmark");
+const logo = document.createElement("a");
+logo.className = brand.className;
+logo.append(...brand.cloneNode(true).childNodes);
 const language = languageButton;
 setLabel(workspaceBar, "aria-label", msg("workspace.label"));
 setLabel(logo, "aria-label", msg("workspace.home_label"));
 
-function navigation(role, page, id, navigationIcon) {
-  const menu = menus[role];
-  const common = role === "supplier" ? ["messages", "notifications", "profile"] : ["messages", "profile"];
+function navigation(role, page, id, navigationIcon, user, returnTo) {
+  const reviewer = user.operator_duty === "finance";
+  const menu = reviewer ? { ops: menus.operator.ops, orders: menus.operator.orders, wallet: menus.operator.wallet } : menus[role];
+  const common = reviewer ? ["profile"] : role === "supplier" ? ["messages", "notifications", "profile"] : ["messages", "profile"];
   const views = role === "supplier" && supplierViews.find((group) => Object.hasOwn(group, page));
-  const active = views ? Object.keys(views)[0] : page === "product" && id ? "market" : page;
+  let active = views ? Object.keys(views)[0] : page;
+  if (role === "buyer" && page === "product") {
+    const parent = returnTo?.split("/").slice(0, 2).join("/");
+    active = Object.hasOwn(menu, parent) ? parent : "market";
+  }
   if (!Object.hasOwn(menu, active) && !common.includes(page)) return null;
   const title = menu[active] ?? commonPages[page];
   logo.href = "#" + homes[role];
   const mobileSupplier = role === "supplier" && location.pathname === "/mobile/";
   if (mobileSupplier) {
     supplierNavigation(workspaceBar, logo, language, page, id);
+  } else if (role === "buyer") {
+    markup(workspaceBar, `<div class="workspace-links buyer-tools">
+      <a href="#messages" aria-label="${msg("buyer.inbox")}" title="${msg("buyer.inbox")}"${page === "messages" ? ' aria-current="page"' : ""}>${navigationIcon("notifications")}</a>
+      <a href="#profile" aria-label="${msg("nav.profile")}" title="${escape(user.email)}"${page === "profile" ? ' aria-current="page"' : ""}>
+        <b class="buyer-avatar" aria-hidden="true">${buyerInitials(user.email)}</b>${msg("buyer.badge")}</a>
+    </div>`, "beforeend");
+    workspaceBar.append(language);
   } else {
     markup(workspaceBar, `<div class="workspace-links">${common.map((key) =>
       `<a href="#${key}" title="${commonPages[key]}"${key === page ? ' aria-current="page"' : ""}>${role === "supplier" ? supplierIcon(key) : navigationIcon(key)}<span>${commonPages[key]}</span></a>`).join("")}</div>`, "beforeend");
@@ -58,10 +94,14 @@ function navigation(role, page, id, navigationIcon) {
   </nav>` : "";
   return { nav: Object.entries(menu), active, title, tabs, hideNav: mobileSupplier };
 }
-const savedToken = sessionStorage.getItem("aix.token");
-let session = savedToken ? { token: savedToken, key: sessionStorage.getItem("aix.workspace") } : null;
+const savedToken = tab.getItem("aix.token");
+let session = savedToken ? { token: savedToken, key: tab.getItem("aix.workspace") } : null;
 let currentRoot;
 let currentView;
+
+function storageWarning() {
+  return storageLimited ? `<p data-storage-warning role="status">${msg("account.storage_limited")}</p>` : "";
+}
 
 function notify(message = "") {
   setText(notice, message);
@@ -98,32 +138,47 @@ async function request(path, { method = "GET", body, token, headers = {}, raw = 
   const requestHeaders = new Headers(headers);
   if (token) requestHeaders.set("Authorization", `Bearer ${token}`);
   if (body !== undefined && !raw) requestHeaders.set("Content-Type", "application/json");
-  let response;
-  try {
+  let response, result;
+  const read = async activeSignal => {
     response = await fetch(`/api/v1${path}`, {
-      method, headers: requestHeaders, body: raw ? body : JSON.stringify(body), signal, keepalive,
+      method, headers: requestHeaders, body: raw ? body : JSON.stringify(body), signal: activeSignal, keepalive,
     });
+    const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+    if (response.ok) {
+      if (stream) return response;
+      if (download && ["text/csv", "application/pdf", "image/jpeg", "image/png"].includes(type)) return response.blob();
+      if (response.status === 204 && (method === "POST" || method === "DELETE")) return null;
+      if (download || type !== "application/json") throw new Error();
+      return response.json();
+    }
+    if (type === "application/json") return response.json().catch(() => null);
+  };
+  const problem = message => {
+    const id = response?.headers.get("X-Request-ID");
+    return /^[a-f0-9-]{36}$/i.test(id) ? msg("error.tracked", {message, id}) : message;
+  };
+  try {
+    // Streaming has its own cancellation and settlement protocol. Never retry a write.
+    result = stream ? await read(signal) : await withDeadline(signal, method === "GET" && !download ? 30000 : 120000, read);
   } catch (error) {
-    if (error.name === "AbortError") throw error;
-    throw new Error(method === "GET" ? msg("error.offline") :
-      msg("error.submission_unknown"));
+    if (signal?.aborted) throw error;
+    throw new Error(problem(method === "GET" ? msg("error.offline") : msg("error.submission_unknown")));
   }
-  if (response.ok && stream) return response;
-  if (response.ok && download) return response.blob();
-  if (response.status === 204) return null;
-  const result = response.headers.get("content-type")?.includes("application/json") ? await response.json() : null;
   if (!response.ok) {
     let code = response.headers.get("X-AIX-Error-Code");
     if (!code?.startsWith("error.") || !hasMessage(code)) {
       code = response.status === 401 ? "error.unauthorized" : response.status === 403 ? "error.forbidden" :
-        response.status === 409 ? "error.conflict" : "error.request";
+        response.status === 409 ? "error.conflict" :
+        method !== "GET" && response.status >= 500 ? "error.submission_unknown" : "error.request";
     }
     if (code === "error.attachment_scan" && path.endsWith("/cover")) code = "error.cover_scan";
     if (code === "error.validation" && result?.detail?.[0]?.loc?.at(-1) === "invitation_code") code = "error.invitation_format";
-    const message = msg(code, { status: response.status });
+    const label = msg(code, { status: response.status });
+    const message = response.status >= 500 ? problem(label) : label;
     const workspaceChanged = code === "error.workspace_changed";
     throw Object.assign(new Error(message), { status: response.status, workspaceChanged, usageId: response.headers.get("X-AIX-Usage-ID") });
   }
+  if (path === "/auth/workspaces" && result?.user) result.user.release = response.headers.get("X-AIX-Release");
   return result;
 }
 
@@ -197,8 +252,7 @@ function mount(root, navigation, navigationIcon, { title, back, backLabel = msg(
     link.href = back;
     link.className = "board-back";
     setLabel(link, "aria-label", backLabel);
-    link.innerHTML = document.body.dataset.mode === "supplier" ? supplierIcon("back") :
-      '<img src="/mobile/assets/back.svg" width="22" height="22" alt="">';
+    link.innerHTML = navigationIcon("back");
     header.append(link);
   }
   const panel = document.createElement("section");
@@ -212,13 +266,6 @@ function mount(root, navigation, navigationIcon, { title, back, backLabel = msg(
     const selected = tab === navigation.active;
     return `<a href="#${tab}"${selected ? ' aria-current="page"' : ""}>${navigationIcon(tab)}${label}</a>`;
   }).join(""));
-  if (document.body.dataset.mode === "buyer") {
-    const links = document.createElement("span");
-    links.className = "market-links";
-    markup(links, `<a href="#market/suppliers">${navigationIcon("company")}${msg("store.vendors")}</a>
-      <a href="#market/solutions">${navigationIcon("supply")}${msg("store.guides")}</a>`);
-    nav.firstElementChild.after(links);
-  }
   board.append(nav);
   root.replaceChildren(board);
   return { panel, header };
@@ -265,6 +312,7 @@ async function renderAuth(root, page, intent) {
   markup(panel, `<div class="auth-form">
     ${selected ? `<a class="auth-back" href="#register">${msg("auth.choose_again")}</a>` : ""}
     <div class="auth-heading"><h1>${title}</h1></div>
+    ${storageWarning()}
     <p class="muted">${!register ? msg("auth.login_hint") : selected ? paths[intent][1] : msg("auth.choose")}</p>
     ${register && !selected ? choices : `<form data-auth="${page}">
       ${credentials(register ? "new-password" : "current-password")}
@@ -312,7 +360,7 @@ async function renderAuth(root, page, intent) {
         method: "POST", token, body: { invitation_code: code },
       });
       if (currentRoot !== root) return;
-      sessionStorage.setItem("aix.token", token);
+      tab.setItem("aix.token", token);
       session = { token, restore: !code };
     } finally {
       if (session?.token !== token) await request("/auth/logout", { method: "POST", token }).catch(() => {});
@@ -325,8 +373,9 @@ async function renderAuth(root, page, intent) {
 
 function logout(message) {
   session = null;
-  sessionStorage.removeItem("aix.token");
-  sessionStorage.removeItem("aix.workspace");
+  tab.removeItem("aix.token");
+  tab.removeItem("aix.workspace");
+  tab.removeItem("aix.productScope");
   notify(message);
   history.replaceState(null, "", "#login");
   return render();
@@ -339,7 +388,8 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
     !options.some((option) => option.mode === "buyer");
   const { panel } = await ctx.mount({ title: msg("nav.profile") });
   const supplier = ctx.role === "supplier";
-  const password = `<details><summary>${supplier ? supplierIcon("security") : ""}${msg("account.change_password")}</summary><form data-password-change>
+  const buyer = ctx.role === "buyer";
+  const password = `<details><summary>${supplier || buyer ? supplierIcon("security") : ""}${buyer ? `${msg("buyerprofile.security")}<small>${msg("account.change_password")}</small>` : msg("account.change_password")}</summary><form data-password-change>
         <label>${msg("account.current_password")}<input type="password" name="current_password" autocomplete="current-password" required></label>
         <label>${msg("account.new_password")}<input type="password" name="new_password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
         <button type="submit" class="primary">${msg("account.save_password")}</button>
@@ -347,36 +397,57 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
   const company = organization ? `<strong>${escape(organization.name)}</strong>
         <p class="muted">${msg("account.registration", { country: organization.registration_country || msg("account.missing"), role: organization.role === "OWNER" ? msg("account.owner") : modeLabels[ctx.role] })}</p>`
         : `<p class="muted">${ctx.hasCompanies ? msg("account.company_hint") : msg("account.no_company")}</p>`;
-  const invite = organization?.role === "OWNER" ? `<details><summary>${supplier ? supplierIcon("team") + msg("profile.team") : msg("account.invite")}</summary><form data-team="invite">
+  const invite = organization?.role === "OWNER" ? `<details><summary>${supplier ? ctx.navigationIcon("team") + msg("profile.team") : msg("account.invite")}</summary><form data-team="invite">
         <label>${msg("account.invitee")}<input name="email" type="email" maxlength="254" required></label>
         <label>${msg("account.role")}<select name="role"><option value="BUYER">${msg("role.buyer")}</option><option value="SUPPLIER">${msg("account.supply")}</option><option value="FINANCE">${msg("role.finance")}</option></select></label>
         <button type="submit" class="primary">${msg("account.generate_invite")}</button></form>
         <p data-invitation role="status" class="notice" hidden></p></details>` : "";
-  markup(panel, `<div class="profile-page${supplier ? " supplier-profile" : ""}">
+  const singleSupplier = supplier && ctx.mobile && options.length === 1;
+  markup(panel, `<div class="profile-page${supplier ? " supplier-profile" : buyer ? " buyer-profile" : ""}">
     <section class="panel profile-section">
-      ${supplier && ctx.mobile ? `<div class="profile-cover" aria-hidden="true">AI<span>X</span>${supplierIcon("identity")}</div>` : ""}
+      ${supplier && ctx.mobile ? `<div class="profile-cover">AI<span>X</span><small>${singleSupplier ? msg("account.workspace") + " · " : ""}${modeLabels.supplier}</small></div>` : ""}
       <div class="profile-account">
-        ${supplier ? `<span class="profile-monogram">${supplierIcon("identity")}</span>` : ""}
-        <div><h2>${supplier ? escape(ctx.organizationName) : msg("account.account")}</h2><p class="profile-email">${escape(user.email)}</p>
-        ${user.is_operator ? `<p class="muted">${msg("account.operator")}</p>` : ""}</div>
+        ${buyer ? `<span class="buyer-avatar" aria-hidden="true">${buyerInitials(user.email)}</span>` : ""}
+        ${supplier ? `<span class="profile-monogram" aria-hidden="true">${ctx.isPersonal ? buyerInitials(user.email) : initials(ctx.organizationName)}</span>` : ""}
+        <div><h2>${supplier || buyer ? escape(ctx.organizationName) : msg("account.account")}</h2><p class="profile-email">${escape(user.email)}</p>
+        ${buyer ? `<span class="buyer-role">${modeLabels.buyer}</span>` : ""}
+        ${user.is_operator ? `<p class="muted">${user.operator_duty === "finance" ? msg("staff.finance") :
+            user.operator_duty === "operations" ? msg("staff.operations") : msg("account.operator")}</p>` : ""}</div>
         ${supplier && ctx.mobile ? `<div class="profile-actions">
           <a class="secondary" href="#messages" aria-label="${msg("nav.messages")}">${supplierIcon("messages")}</a>
           <a class="secondary" href="#orders">${msg("nav.orders")}</a></div>` : ""}
         <button type="button" class="secondary" data-logout>${msg("account.sign_out")}</button></div>
+      ${storageWarning()}
       <label class="language-setting">${msg("account.language")}
         <select data-language><option value="zh-CN" lang="zh-CN">简体中文</option><option value="en" lang="en">English</option></select>
       </label>
-      ${supplier ? "" : password}
+      ${supplier || buyer ? "" : password}
     </section>
-    ${ctx.organizationId ? `<section class="panel profile-section"><h2>${msg("account.workspace")}</h2>
+    ${ctx.organizationId && !singleSupplier && (!buyer || options.length > 1) ? `<section class="panel profile-section"><h2>${msg("account.workspace")}</h2>
       ${options.length > 1 ? `<div class="profile-controls"><label>${msg("account.switch")}<select data-workspace>
         ${options.map((option) => `<option value="${escape(workspaceKey(option))}"${option.organization_id === ctx.organizationId && option.mode === ctx.role ? " selected" : ""}>${escape(option.personal ? ctx.hasCompanies ? msg("account.personal_history") : msg("account.personal") : option.name)} · ${modeLabels[option.mode]}</option>`).join("")}
       </select></label></div>` : `<p>${supplier ? modeLabels.supplier : escape(ctx.organizationName) + (ctx.isPersonal ? "" : " · " + modeLabels[ctx.role])}</p>`}
     </section>` : ""}
+    ${buyer ? `<section class="panel profile-menu" data-buyer-menu>
+      <details><summary>${supplierIcon("personal")}${msg("buyerprofile.info")}</summary>
+        <div data-account-info><p>${escape(user.email)} · ${modeLabels.buyer}</p>${company}</div></details>
+      <a href="#profile/regions" data-preferences>${supplierIcon("sort")}<span>${msg("buyerprofile.pref")}<small>${msg("region.title")}</small></span></a>
+      <a href="#wallet">${supplierIcon("payment")}${msg("buyerprofile.wallet")}</a>
+      <details data-notice-settings><summary>${supplierIcon("bell")}${msg("buyerprofile.notifications")}</summary>
+        <label>${msg("buyerprofile.default")}<select data-inbox-default>
+          <option value="ALL">${msg("rfq.all")}</option><option value="SUPPLIERS">${msg("inbox.suppliers")}</option>
+          <option value="ORDERS">${msg("nav.orders")}</option><option value="SYSTEM">${msg("notification.system")}</option>
+        </select></label><p class="muted">${msg("buyerprofile.notice")}</p></details>
+      ${password}
+      <details data-help><summary>${supplierIcon("messages")}${msg("buyerprofile.help")}</summary>
+        ${user.release ? `<p data-release>${msg("check.release", {label:user.release})}</p>` : ""}
+        <p>${msg("buyerprofile.help_contact")}</p><p>${msg("buyerprofile.help_pay")}</p><p>${msg("buyerprofile.help_rules")}</p>
+      </details>
+    </section>` : ""}
     ${supplier ? `<section class="panel profile-menu">
       ${organization ? `<details><summary>${supplierIcon("company")}${msg("profile.company")}</summary>
         <div>${company}</div></details>` : ""}
-      <a href="#supply/products">${supplierIcon("products")}${msg("profile.products")}</a>
+      <a href="#supply/products">${supplierIcon("catalog")}${msg("profile.products")}</a>
       ${invite}
       <a href="#wallet">${supplierIcon("payment")}${msg("nav.sales_billing")}</a>
       <a href="#notifications">${supplierIcon("bell")}${msg("nav.notifications")}</a>
@@ -393,15 +464,25 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
         <label>${msg("nav.market")}<select name="market"><option value="COMPUTE">${msg("market.compute")}</option><option value="TOKEN_API">${msg("market.model_api")}</option></select></label>
         <button class="primary" type="submit">${msg("account.open_dashboard")}</button>
       </form></details></section>` : ""}
-    ${user.is_operator ? `<section class="panel profile-section"><h2>${msg("account.organizations")}</h2><details><summary>${msg("account.create_organization")}</summary><form data-create-organization>
+    ${user.operator_duty === "finance" ? "" : user.is_operator ? `<section class="panel profile-section"><h2>${msg("account.organizations")}</h2><details><summary>${msg("account.create_organization")}</summary><form data-create-organization>
       <label>${msg("account.company_name")}<input name="name" maxlength="120" required></label>
       <label>${msg("account.country")}<input name="registration_country" placeholder="${msg("account.country_hint")}" pattern="[A-Za-z]{2}" maxlength="2"></label>
       <label>${msg("account.owner_email")}<input name="owner_email" type="email" maxlength="254" required></label>
       <button type="submit" class="primary">${msg("account.create_organization")}</button>
-    </form></details></section>` : supplier ? "" : `<section class="panel profile-section"><h2>${msg("account.my_organization")}</h2>
+    </form></details></section>` : buyer ? (invite ? `<section class="panel profile-section">${invite}</section>` : "") :
+        supplier ? "" : `<section class="panel profile-section"><h2>${msg("account.my_organization")}</h2>
       ${company}
       ${invite}
     </section>`}</div>`);
+  panel.querySelector("[data-preferences]")?.addEventListener("click", () => { ctx.marketSearch.regionReturn = "profile"; });
+  const inbox = panel.querySelector("[data-inbox-default]");
+  if (inbox) {
+    inbox.value = ctx.inboxDefault;
+    inbox.onchange = () => {
+      preferences.setItem(ctx.inboxKey,inbox.value);
+      ctx.supplierView.inbox = inbox.value;
+    };
+  }
   const languages = panel.querySelector("select[data-language]");
   languages.value = locale;
   languages.addEventListener("change", () => setLanguage(languages.value));
@@ -472,11 +553,16 @@ async function render() {
     history.replaceState(null, "", "#profile");
   }
   let [page, id, target] = fragment.split("/");
+  // Keep existing links while treating each buyer destination as its own page.
+  if (page === "market" && Object.hasOwn(menus.buyer, "market/" + id)) {
+    page = "market/" + id;
+    id = target;
+  }
   workspaceBar.replaceChildren(logo);
   logo.href = "#home";
   delete document.body.dataset.mode;
   document.body.dataset.page = active ? "loading" : "auth";
-  let home;
+  let home, productBack;
   const current = () => currentRoot === root && session === active;
   try {
     if (!active) {
@@ -489,16 +575,19 @@ async function render() {
     }
     if (active.switching) await active.switching;
     if (!current()) return;
-    const [modules, state] = await Promise.all([
+    const [shell, state] = await Promise.all([
       workspaceReady, request("/auth/workspaces", { token: active.token, signal: view.signal }),
     ]);
     if (!current()) return;
-    if (!modules) throw new Error(msg("workspace.load_failed"));
-    const [trade, { mountMobile, navigationIcon }, orders, supplier, monitor, notifications] = modules;
+    if (!shell) {
+      workspaceBar.replaceChildren(brand);
+      throw new Error(msg("workspace.load_failed"));
+    }
+    const { mountMobile, navigationIcon } = shell;
     const { user, options } = state;
     if (!options.length) return logout(msg("workspace.unavailable"));
     const preference = "aix.last." + user.id;
-    const saved = active.restore && localStorage.getItem(preference);
+    const saved = active.restore && preferences.getItem(preference);
     active.restore = false;
     const selected = options.find((item) => workspaceKey(item) === saved) || state.current || options[0];
     if (!state.current || workspaceKey(selected) !== workspaceKey(state.current)) {
@@ -510,22 +599,32 @@ async function render() {
     home = homes[role];
     if (active.key !== key || !state.current) {
       active.marketSearch = null;
+      tab.removeItem("aix.productScope");
       active.modelAttempts = null;
       active.supplierView = null;
+      active.opsState = null;
       if (active.key || !state.current) {
         notify(state.current ? "" : msg("workspace.role_changed"));
         page = "home";
       }
     }
     active.key = key;
-    localStorage.setItem(preference, key);
-    sessionStorage.setItem("aix.workspace", key);
-    let links = navigation(role, page, id, navigationIcon);
+    preferences.setItem(preference, key);
+    tab.setItem("aix.workspace", key);
+    if (role === "buyer" && page === "product" && id) {
+      let scope = tab.getItem("aix.productScope");
+      if (!scope) {
+        scope = crypto.getRandomValues(new Uint32Array(4)).join("-");
+        tab.setItem("aix.productScope", scope);
+      }
+      productBack = shell.productNavigation(active.marketSearch ??= {}, id, scope);
+    }
+    let links = navigation(role, page, id, navigationIcon, user, active.marketSearch?.returnTo);
     if (!links) {
       page = home;
       id = undefined;
       history.replaceState(null, "", `#${page}`);
-      links = navigation(role, page, null, navigationIcon);
+      links = navigation(role, page, null, navigationIcon, user);
     }
     const api = async (path, options) => {
       if (!current()) throw new Error(msg("workspace.page_changed"));
@@ -566,12 +665,17 @@ async function render() {
         showNotice(title, message, msg("workspace.back_market"), () => route("market"));
       }
     };
-    if (page !== "market" && page !== "product") active.marketSearch = null;
+    const inboxKey = "aix.inbox." + user.id + "." + key;
+    const savedInbox = role === "buyer" && preferences.getItem(inboxKey);
+    const store = page === "market" || page.startsWith("market/");
+    let menuScreen;
     const ctx = {
       role, actorRole, organizationId, organizationName, isPersonal, hasCompanies,
+      userId: user.id, duty: user.operator_duty, opsState: active.opsState ??= {},
+      inboxKey, inboxDefault:["SUPPLIERS","ORDERS","SYSTEM"].includes(savedInbox) ? savedInbox : "ALL",
       needsSupplierProfile: selected.needs_supplier_profile,
       openCompanySupply: supplierCompany ? () => switchContext(supplierCompany) : null,
-      purchaseBlocked, showPurchaseIssue, showNotice,
+      purchaseBlocked, showPurchaseIssue, showNotice, productBack,
       modelAttempts: active.modelAttempts ??= new Map(),
       marketSearch: active.marketSearch ??= {},
       supplierView: active.supplierView ??= {},
@@ -585,20 +689,20 @@ async function render() {
         });
       },
       passwordChanged() { if (session === active) logout(msg("workspace.password_changed")); },
-      api, escape, bind, route: (next) => current() && route(next), refresh: () => current() && render(),
+      api, escape, bind, navigationIcon, route: (next) => current() && route(next), refresh: () => current() && render(),
       notify: (message) => current() && notify(message),
       mobile: mobile && role !== "operator",
       mount: (options = {}) => {
+        if (menuScreen) return menuScreen;
         if (links.tabs && !mobile) options = { ...options, title: links.title };
         if (role === "supplier" && !options.back && !["supply", "messages"].includes(page)) options = { ...options, back: "#supply", backLabel: msg("supplier.back") };
         let screen;
-        if (!mobile || role === "operator" || ["market", "product"].includes(page)) {
+        if (!mobile || role === "operator" || store || page === "product") {
           screen = mount(root, links, navigationIcon, options);
         } else {
           const panel = mountMobile(root, {
             ...links, title: options.title ?? links.title,
             back: options.back, backLabel: options.backLabel,
-            backIcon: role === "supplier" ? supplierIcon("back") : undefined,
           });
           screen = { panel, header: root.querySelector(".figma-header") };
         }
@@ -616,6 +720,8 @@ async function render() {
       async submitInquiry(body) {
         if (purchaseBlocked) return showPurchaseIssue();
         try {
+          const required = selectedConditions(ctx, body.product_id).required_deployment_country;
+          if (required) body.required_deployment_country = required;
           const rfq = await api("/rfqs", { method: "POST", body });
           if (!current()) return;
           notify(msg("workspace.inquiry_sent"));
@@ -643,14 +749,21 @@ async function render() {
         setTimeout(() => URL.revokeObjectURL(link.href), 1000);
       },
     };
-    if (page === "supply") await supplier.renderSupplier(ctx, id, target);
-    else if (page === "orders") await orders.renderOrders(ctx, id);
-    else if (page === "monitor") await monitor.renderMonitor(ctx, id);
-    else if (page === "notifications") await notifications.renderNotifications(ctx, id);
-    else if (page === "wallet") await orders.renderWallet(ctx);
-    else if (page === "ops") await orders.renderOps(ctx);
-    else if (page === "profile") await renderProfile(ctx, user, options, isPersonal ? null : selected, switchContext);
-    else await trade.renderTrade(ctx, page, id);
+    if (page === "profile") {
+      if (role === "buyer" && id === "regions") await renderRegions(ctx);
+      else await renderProfile(ctx, user, options, isPersonal ? null : selected, switchContext);
+      return;
+    }
+    // Keep all six links usable while a buyer page is being downloaded.
+    if (role === "buyer" && Object.hasOwn(menus.buyer, page) && (store || !id)) {
+      menuScreen = ctx.mount();
+      markup(menuScreen.panel, `<p class="loading" role="status">${msg("common.loading")}</p>`);
+    }
+    const renderPage = await loadModule(pageRenderer(page));
+    if (!current()) return;
+    if (!renderPage) return shell.pageUnavailable(ctx.mount().panel);
+    menuScreen?.panel.replaceChildren();
+    await renderPage(ctx, id, target);
   } catch (error) {
     if (!current()) return;
     if (error.status === 401) return logout(msg("workspace.sign_in_again"));
@@ -660,14 +773,20 @@ async function render() {
       return render();
     }
     if (home && id && [403, 404].includes(error.status)) {
+      notify(msg("workspace.detail_unavailable"));
       history.replaceState(null, "", "#" + home);
       return render();
     }
+    const back = productBack ?? {back: "#" + home, backLabel: home === "market" ? msg("workspace.back_market") : msg("workspace.home")};
     markup(root, `<section class="panel"><h1>${msg("workspace.page_error")}</h1><p role="alert">${escape(errorText(error))}</p>
       <div class="actions"><button class="secondary" type="button">${msg("workspace.retry")}</button>
-        ${home && page !== home ? `<a class="primary" href="#${page === "product" && home === "market" ? active.marketSearch?.returnTo ?? home : home}">${home === "market" ? msg("workspace.back_market") : msg("workspace.home")}</a>` : ""}
+        ${home && page !== home ? `<a class="primary" href="${escape(back.back)}">${back.backLabel}</a>` : ""}
       </div></section>`);
-    root.querySelector("button").addEventListener("click", render);
+    root.querySelector("button").addEventListener("click", async () => {
+      // A rejected ES module is cached until the document is reloaded.
+      const shell = await workspaceReady;
+      if (current()) shell ? render() : location.reload();
+    });
   }
 }
 
@@ -695,6 +814,19 @@ window.addEventListener("pagehide", () => {
 window.addEventListener("pageshow", (event) => {
   if (event.persisted) location.reload();
 });
+// Clicking a matching fragment does not fire hashchange. Keep drafts and avoid replaying requests.
+document.addEventListener("click", event => {
+  if (!document.body.dataset.mode || event.defaultPrevented || event.button !== 0 ||
+      event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const link = event.target.closest(".board-nav a, .figma-nav a, .workspace a");
+  if (!link) return;
+  if (document.body.dataset.mode === "buyer") delete session?.marketSearch?.productReturn;
+  if (link.hash !== location.hash) return;
+  event.preventDefault();
+  const scroll = content.querySelector(".board-scroll, .figma-body");
+  if (scroll) scroll.scrollTop = 0;
+});
+
 window.addEventListener("hashchange", () => {
   notify();
   render();

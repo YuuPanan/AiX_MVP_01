@@ -112,7 +112,7 @@ export async function renderInbox(ctx, panel, header, system = false) {
   const peer = ctx.role === "buyer" ? { SUPPLIERS: msg("inbox.suppliers") } : { BUYERS: msg("inbox.buyers") };
   const filters = { ALL: categories.ALL, ...peer, ORDERS: categories.ORDERS, SYSTEM: categories.SYSTEM };
   const state = ctx.supplierView;
-  state.inbox ??= "ALL";
+  state.inbox ??= ctx.inboxDefault ?? "ALL";
   state.inboxEvent = null;
   markup(panel, `<section class="panel supplier-inbox">
     ${system ? '<ul class="notice-feed" data-inbox-list></ul>' : `

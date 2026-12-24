@@ -281,10 +281,16 @@ try:
             expect(selected).to_have_attribute("href", "#" + parent)
             profile = tab.locator('.workspace a[href="#profile"]')
             expect(profile).to_have_accessible_name("个人")
+            if tab.locator("body").get_attribute("data-mode") == "buyer":
+                assert nav.locator("a:visible").evaluate_all("a => a.map(e => e.hash)") == [
+                    "#market", "#market/suppliers", "#market/solutions", "#rfqs", "#orders", "#wallet",
+                ]
             assert nav.locator("a:visible").evaluate_all("""links => {
                 const boxes = links.map(link => link.getBoundingClientRect());
-                return boxes.every((box, i) => box.width > 0 && box.top === boxes[0].top &&
-                    box.left >= 0 && box.right <= innerWidth + 1 && (!i || box.left >= boxes[i-1].right - 1));
+                const columns = document.body.dataset.mode === 'buyer' && innerWidth < 600 ? 3 : boxes.length;
+                return boxes.every((box, i) => box.width > 0 && box.top === boxes[i-i%columns].top &&
+                    box.left >= 0 && box.right <= innerWidth + 1 && (i%columns===0 || box.left >= boxes[i-1].right - 1) &&
+                    (i<columns || box.top>=boxes[i-columns].bottom-1));
             }""")
             assert nav.locator("a:visible").evaluate_all("""links => links.every(link => {
                 const icon = link.querySelector('svg.nav-icon');
@@ -510,7 +516,7 @@ try:
                     creation.locator("[name=owner_email]").fill("owner@example.test")
                     creation.get_by_role("button").click()
                     expect(tab.locator("#notice")).to_have_text("企业已创建。")
-                tab.get_by_text("修改密码", exact=True).click()
+                tab.locator("summary", has_text="修改密码").click()
                 change = tab.locator("[data-password-change]")
                 change.locator("[name=current_password]").fill("synthetic-current-only")
                 change.locator("[name=new_password]").fill("synthetic-updated-only")

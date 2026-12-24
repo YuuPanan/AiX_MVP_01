@@ -1,7 +1,7 @@
 from alembic import context
 
-from aix.db import Base, database_url, engine
-from aix.main import app  # Registers the models included by the API.
+from aix.db import database_url, engine
+from aix.models import Base
 
 
 def run_migrations():

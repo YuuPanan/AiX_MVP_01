@@ -6,15 +6,14 @@ from struct import error as StructError
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from PIL import Image, ImageOps
-from sqlalchemy import select
-from sqlalchemy.orm import Session, undefer
+from sqlalchemy.orm import undefer
 from starlette.concurrency import run_in_threadpool
 
-from .attachments import Scanner, read_file
 from .audit import audit
-from .catalog import Product, get_supplier, published_products
-from .db import DB
-from .identity import ActiveSession, CurrentUser, Organization, User, recheck_workspace, require_independent_personal, require_role
+from .dependencies import ActiveSession, CurrentUser, DB, recheck_workspace
+from .models import Product
+from .services.catalog import managed_product, published_products
+from .uploads import read_file, Scanner
 
 
 router = APIRouter(tags=["Product covers"])
@@ -51,20 +50,6 @@ def normalize_cover(data: bytes, content_type: str) -> bytes:
             return out.getvalue()
     except (Image.DecompressionBombError, OSError, SyntaxError, ValueError, StructError):
         raise HTTPException(422, "Invalid or damaged cover image") from None
-
-
-def managed_product(db: Session, user: User, supplier_id: str, product_id: str, *, writing: bool) -> Product:
-    supplier = get_supplier(db, supplier_id)
-    # Membership changes lock this organization. Recheck after scanning under the same lock.
-    org = db.get(Organization, supplier.organization_id, with_for_update={"read": True})
-    require_role(db, user, org.id, "OWNER", "SUPPLIER")
-    if writing:
-        require_independent_personal(db, org)
-    query = select(Product).where(Product.id == product_id, Product.supplier_id == supplier.id)
-    product = db.scalar(query.with_for_update() if writing else query.options(undefer(Product.cover_image)))
-    if product is None:
-        raise HTTPException(404, "Product not found")
-    return product
 
 
 @router.post(MANAGEMENT_PATH, status_code=204)

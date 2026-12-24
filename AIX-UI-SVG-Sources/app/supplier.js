@@ -1,14 +1,17 @@
 import { listingFields, bindListing, listingData } from "./listing.js";
 import { msg, errorText, markup, setLabel, setText, dateText, amount } from "./i18n.js";
-import { coverButton, navigationIcon, price, productSpecs } from "./mobile-trade.js";
-import { orderStatus, short } from "./orders.js";
+import { coverButton, productSpecs } from "./product-ui.js";
+import { navigationIcon } from "./navigation.js";
+import { marketIcon } from "./icons.js";
+import { price } from "./pricing.js";
+import { orderStatus, short } from "./order-ui.js";
 import { renderAnalytics } from "./analytics.js";
 import { supplierIcon } from "./supplier-ui.js";
 
 const markets = { COMPUTE: msg("market.compute"), TOKEN_API: msg("market.model_api") };
 const shortcuts = [
-  ["rfqs", msg("nav.incoming_rfqs"), "catalog"], ["orders", msg("nav.supplier_orders"), "orders"],
-  ["supply/products", msg("supplier.products"), "products"], ["supply/analytics", msg("analytics.title"), "monitor"],
+  ["rfqs", msg("nav.incoming_rfqs"), navigationIcon("rfqs")], ["orders", msg("nav.supplier_orders"), supplierIcon("orders")],
+  ["supply/products", msg("supplier.products"), supplierIcon("catalog")], ["supply/analytics", msg("analytics.title"), supplierIcon("monitor")],
 ];
 const statuses = {
   DRAFT: msg("supplier.status.draft"), SUBMITTED: msg("supplier.status.submitted"), APPROVED: msg("supplier.status.approved"),
@@ -197,10 +200,15 @@ async function dashboard(ctx) {
       </div>
       <div class="supplier-dashboard-grid supplier-shortcuts" role="group" aria-label="${msg("dashboard.shortcuts")}">
         ${shortcuts.map(([path, label, glyph]) => `<a class="secondary" href="#${path}">
-          <span aria-hidden="true">${supplierIcon(glyph)}</span>${label}</a>`).join("")}
+          <span aria-hidden="true">${glyph}</span>${label}</a>`).join("")}
       </div>
     </div>
-    <div class="fleet"><div class="fleet-charts">
+    <div class="dashboard-links">
+      <a href="#quotes">${navigationIcon("quotes")}${msg("supplier.quotes")}</a>
+      <a href="#monitor">${navigationIcon("monitor")}${msg("supplier.fulfillment")}</a>
+      <a href="#wallet">${navigationIcon("wallet")}${msg("nav.sales_billing")}</a>
+    </div>
+    <div class="fleet"><div class="fleet-charts" aria-busy="true">
       <section class="analysis-card" aria-label="${msg("analytics.title")}"></section>
     </div></div>
     ${ctx.needsSupplierProfile ? `<section class="record stack">
@@ -208,11 +216,6 @@ async function dashboard(ctx) {
       <p class="muted">${msg("dashboard.guide")}</p>
       <a class="primary" href="#supply/products">${msg("dashboard.create")}</a>
     </section>` : ""}
-    <div class="dashboard-links">
-      <a href="#quotes">${navigationIcon("quotes")}${msg("supplier.quotes")}</a>
-      <a href="#monitor">${navigationIcon("monitor")}${msg("supplier.fulfillment")}</a>
-      <a href="#wallet">${navigationIcon("wallet")}${msg("nav.sales_billing")}</a>
-    </div>
   </section>`, "beforeend");
   const fleet = panel.querySelector(".fleet");
   void renderAnalytics(ctx, fleet.querySelector(".analysis-card"));
@@ -247,6 +250,8 @@ async function dashboard(ctx) {
     if (!ctx.current()) return;
     panel.querySelectorAll(".supplier-metrics strong").forEach((item) => { if (item.textContent === "…") setText(item, "—"); });
     ctx.notify(msg("dashboard.error", { reason: errorText(error) }));
+  } finally {
+    fleet.querySelector(".fleet-charts").removeAttribute("aria-busy");
   }
 }
 
@@ -267,13 +272,14 @@ async function catalogPreview(ctx, root, suppliers, canManage) {
     ctx.supplierView.catalog = supplier.id;
     const request = ++version;
     for (const tab of tabs) tab.setAttribute("aria-pressed", String(tab.dataset.catalog === supplier.id));
+    root.setAttribute("aria-busy", "true");
     setText(list, msg("common.loading"));
     const base = encodeURIComponent(supplier.id);
     try {
       const items = await ctx.api(`/suppliers/${base}/products`);
       if (!ctx.current() || version !== request) return;
       markup(list, `${items.map(item => `<a class="catalog-link" href="#supply/${base}/${encodeURIComponent(item.id)}">
-          <span data-current-cover>${supplierIcon("product")}</span>
+          <span data-current-cover>${marketIcon(item.market)}</span>
           <div><strong>${e(item.name)}</strong>
             <span>${amount(price(item.unit_price), item.currency)} / ${e(units[item.unit] ?? item.unit)}</span></div>
           <span class="status-pill" data-state="${item.paused_at ? "PAUSED" : e(item.status)}">${item.paused_at ? msg("cover.paused") : e(statuses[item.status])}</span>
@@ -284,6 +290,8 @@ async function catalogPreview(ctx, root, suppliers, canManage) {
       if (!ctx.current() || version !== request) return;
       markup(list, `<p role="alert">${e(errorText(error))}</p><button type="button" class="secondary">${msg("workspace.retry")}</button>`);
       list.querySelector("button").onclick = () => show(supplier);
+    } finally {
+      if (version === request) root.removeAttribute("aria-busy");
     }
   }
   for (const tab of tabs) tab.onclick = () => show(suppliers.find(item => item.id === tab.dataset.catalog));
@@ -500,7 +508,8 @@ async function supplierDetails(ctx, id, operator, target) {
   const rightKind = compute ? "COMPUTE_RIGHTS" : "TOKEN_AUTHORIZATION";
   const panel = productPanel(ctx, {
     title: operator ? msg("nav.review_suppliers") : ctx.isPersonal ? msg("supplier.individual_credentials") : msg("supplier.catalog"),
-    back: "#supply/products", backLabel: msg("supplier.back_profiles"),
+    back: operator ? "#supply" : "#supply/products",
+    backLabel: operator ? msg("nav.review_suppliers") : msg("supplier.back_profiles"),
   });
   const [evidence, products, attachments] = await Promise.all([
     ctx.api(`${path}/evidences`), ctx.api(`${path}/products`), ctx.api(`${path}/attachments?limit=100`),
@@ -520,6 +529,13 @@ async function supplierDetails(ctx, id, operator, target) {
       <h2>${e(supplier.name)}</h2>
       <span class="muted">${e(markets[supplier.market])} · ${e(statuses[supplier.status])}</span>
       ${supplier.review_reason ? `<p>${e(supplier.review_reason)}</p>` : ""}
+      ${canManageApplication ? `<details data-intro-editor>
+        <summary>${msg("vendor.intro")}</summary>
+        <form class="stack">
+          <label>${msg("vendor.public_intro")}<textarea name="introduction" maxlength="500">${e(supplier.introduction)}</textarea></label>
+          <button class="secondary" type="submit">${msg("vendor.save_intro")}</button>
+        </form>
+      </details>` : ""}
     </div>
     <details class="record" data-credentials aria-label="${msg("supplier.documents")}" ${operator || !canCreateProduct ? "open" : ""}>
       <summary>${msg("supplier.document_count", { count: evidence.length })}</summary>
@@ -579,6 +595,8 @@ async function supplierDetails(ctx, id, operator, target) {
           ${compute ? `
             <details data-resources="${e(item.id)}"><summary>${msg("resource.title")}</summary><div class="stack" data-resources-body></div></details>
           ` : ""}
+          ${operator && item.status === "PUBLISHED" && !item.paused_at && supplier.status === "APPROVED"
+            ? `<a class="secondary" data-review-scope href="#ops/scope/${encodeURIComponent(item.id)}">${msg("review_area.product")}</a>` : ""}
           ${operator && item.status === "PUBLISHED" ? `<details>
             <summary>${msg("product.trading", { status: item.paused_at ? msg("supplier.status.suspended") : msg("resource.enabled") })}</summary>
             <form data-pause-product="${e(item.id)}" data-paused="${Boolean(item.paused_at)}" class="stack">
@@ -625,6 +643,12 @@ async function supplierDetails(ctx, id, operator, target) {
       if (form.matches("[data-product], [data-listing]")) document.getElementById("sku-" + result.id)?.scrollIntoView({ block: "center" });
     });
   };
+  const introduction = panel.querySelector("[data-intro-editor] form");
+  if (introduction) ctx.bind(introduction, async fields => {
+    const result = await ctx.api(path + "/introduction", {method:"PUT",body:{introduction:fields.introduction}});
+    introduction.elements.introduction.value = result.introduction ?? "";
+    ctx.notify(msg("vendor.intro_saved"));
+  });
   const evidenceForm = panel.querySelector("[data-evidence]");
   panel.querySelector("[data-supplier-listing]")?.addEventListener("click", () => {
     if (ctx.isPersonal && ctx.hasCompanies) {
@@ -743,14 +767,16 @@ async function renderResources(ctx, body, product, activeRights, evidence, fileB
   markup(body, `
     ${resources.length ? resources.map((item) => `<div class="record stack">
       <strong>${msg("resource.summary", { model: item.gpu_model, count: item.gpu_count, region: item.physical_region })}</strong>
-      <span class="muted">${msg("resource.ownership_until", { status: item.verified_at ? msg("resource.verified") : msg("fleet.unverified"), expiry: labelTime(item.rights_valid_until) })}</span>
+      <span class="muted">${msg("resource.ownership_until", { status: item.product_version !== product.version ? msg("resource.recheck") :
+        item.verified_at ? msg("resource.verified") : msg("fleet.unverified"), expiry: labelTime(item.rights_valid_until) })}</span>
       <p>${msg("resource.rights_ref", { filename: fileByRef.get(item.ownership_reference)?.filename ?? item.ownership_reference })}<br>
         ${msg("resource.benchmark_ref", { filename: fileByRef.get(item.benchmark_reference)?.filename ?? item.benchmark_reference })}</p>
-      ${operator && !item.verified_at ? `<form class="stack" data-check-resource="${e(item.id)}">
+      ${operator && (!item.verified_at || item.product_version !== product.version) && Date.parse(item.rights_valid_until) > Date.now() ? `<form class="stack" data-check-resource="${e(item.id)}">
         <label>${msg("resource.notes")}<textarea name="note" maxlength="500" required></textarea></label>
         <button type="submit" class="primary">${msg("resource.verify")}</button></form>` : ""}
       </div>`).join("") : `<p class="muted">${msg("resource.empty")}</p>`}
-    ${!operator ? activeRights.length && benchmarks.length ? `
+    ${!operator ? !product.specification.physical_region ? `<p class="muted">${msg("resource.location_required")}</p>` :
+      activeRights.length && benchmarks.length ? `
       <form class="stack" data-register-resource><label>${msg("resource.available")}<input type="number" name="count" required min="${e(product.specification.gpu_count)}" max="10000"></label>
         <label>${msg("resource.ownership")}<select name="rights">${documentOptions(activeRights)}</select></label>
         <label>${msg("resource.benchmark")}<select name="benchmark">${documentOptions(benchmarks)}</select></label>
@@ -762,14 +788,14 @@ async function renderResources(ctx, body, product, activeRights, evidence, fileB
     const benchmark = benchmarks.find((item) => item.id === fields.benchmark);
     return post(ctx, "/compute/resources", {
       product_id: product.id, gpu_model: product.specification.gpu_model, vram_gb: product.specification.vram_gb,
-      physical_region: product.specification.physical_region ?? product.service_region,
+      physical_region: product.specification.physical_region,
       gpu_count: Number(fields.count), ownership_reference: rights.reference,
       rights_valid_until: expiry(rights.valid_until), benchmark_reference: benchmark.reference,
     });
   }, msg("resource.registered"));
   for (const form of body.querySelectorAll("[data-check-resource]")) {
     save(form, (fields) => post(ctx, `/compute/resources/${encodeURIComponent(form.dataset.checkResource)}/verification`, {
-      note: fields.note.trim(),
+      note: fields.note.trim(), product_version: product.version,
     }), msg("resource.checked"));
   }
 }

@@ -3,38 +3,21 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import (
-    BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, case, func, literal, select, tuple_, union_all,
-)
+from sqlalchemy import BigInteger, case, func, literal, select, tuple_, union_all
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Mapped, mapped_column
 
-from .audit import AuditLog
-from .catalog import Product, Supplier
-from .db import Base, DB, utcnow
-from .identity import CurrentUser, Organization, require_role
-from .procurement import BUYERS, SELLERS, Order, RFQ, ShortText, get_rfq
+from .audit import SYSTEM_ACTIONS
+from .db import utcnow
+from .dependencies import CurrentUser, DB
+from .domain.trade import ShortText
+from .models import AuditLog, InboxRead, Order, Organization, Product, RFQ, RFQMessage, Supplier
+from .services.accounts import require_role
+from .services.orders import BUYERS, get_rfq, SELLERS
 
 router = APIRouter(tags=["RFQ messages"])
 SenderSide = Literal["BUYER", "SUPPLIER", "OPERATOR"]
 MAX_CURSOR = 2**63 - 1
-SYSTEM_ACTIONS = (
-    "COMPUTE_RESERVATION_HELD", "COMPUTE_RESERVATION_CONFIRMED", "COMPUTE_RESERVATION_RELEASED", "COMPUTE_SLA_EVENT",
-    "COMPUTE_CAPACITY_REVIEW", "COMPUTE_CAPACITY_REVIEW_RESOLVED", "GPU_REFUND_REVIEW", "GPU_REFUND_REVIEW_RESOLVED",
-    "TOKEN_CALL_REVIEW_REQUIRED", "TOKEN_CALL_RECONCILED",
-)
-
 ReadKind = Literal["message", "system"]
-
-
-class InboxRead(Base):
-    __tablename__ = "inbox_reads"
-
-    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
-    organization_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), primary_key=True)
-    workspace: Mapped[str] = mapped_column(String(8), primary_key=True)
-    kind: Mapped[str] = mapped_column(String(7), primary_key=True)
-    item_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
 
 
 def unread(user, kind: ReadKind, item_id):
@@ -46,23 +29,6 @@ def unread(user, kind: ReadKind, item_id):
 
 def incoming(user):
     return (RFQMessage.sender_side != user.workspace.upper()) & unread(user, "message", RFQMessage.id)
-
-
-class RFQMessage(Base):
-    __tablename__ = "rfq_messages"
-    __table_args__ = (
-        CheckConstraint("char_length(body) BETWEEN 1 AND 2000", name="ck_rfq_message_body_length"),
-        CheckConstraint("sender_side IN ('BUYER', 'SUPPLIER', 'OPERATOR')", name="ck_rfq_message_sender_side"),
-        Index("ix_rfq_messages_thread_cursor", "rfq_id", "id"),
-    )
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    rfq_id: Mapped[str] = mapped_column(ForeignKey("rfqs.id"))
-    sender_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
-    sender_side: Mapped[str] = mapped_column(String(8))
-    sender_name: Mapped[str] = mapped_column(String(120))
-    body: Mapped[str] = mapped_column(String(2000))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class MessageInput(BaseModel):

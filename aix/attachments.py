@@ -1,78 +1,27 @@
-import re
-import shutil
-import socket
-import subprocess
-from collections.abc import Callable
 from datetime import datetime
 from hashlib import sha256
-from os import environ, name as os_name
-from pathlib import Path
 from typing import Annotated, Literal
-from unicodedata import category
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, LargeBinary, String, select
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from .audit import audit
-from .catalog import Supplier, check_supplier_access, get_supplier
-from .db import Base, DB, utcnow
-from .identity import ActiveSession, CurrentUser, User, recheck_workspace, require_role
-from .procurement import BUYERS, SELLERS, Order, get_order, may_read_private_order_docs
+from .dependencies import ActiveSession, CurrentUser, DB, DutyUser, recheck_workspace
+from .models import Attachment, MAX_BYTES as MAX_BYTES, User
+from .services.accounts import require_role
+from .services.catalog import check_supplier_access, get_supplier
+from .services.documents import OrderKind
+from .services.orders import BUYERS, get_order, may_read_private_order_docs, SELLERS
+from .uploads import FILE_TYPES, read_file, scan_file as scan_file, Scanner
 
 router = APIRouter(tags=["Attachments"])
-OrderKind = Literal["CONTRACT", "PAYMENT", "BANK_CREDIT", "DELIVERY", "DISPUTE", "REFUND"]
 Kind = Literal[OrderKind, "SUPPLIER_EVIDENCE"]
-MAX_BYTES = 5 * 1024 * 1024
-REF_PREFIX = "attachment:"
 PRIVATE_ORDER_KINDS = ("PAYMENT", "REFUND")
-FILE_TYPES = {
-    "application/pdf": (("pdf",), b"%PDF-"),
-    "image/png": (("png",), b"\x89PNG\r\n\x1a\n"),
-    "image/jpeg": (("jpg", "jpeg"), b"\xff\xd8\xff"),
-}
-
-
-class Attachment(Base):
-    __tablename__ = "attachments"
-    __table_args__ = (
-        CheckConstraint(
-            "(order_id IS NOT NULL AND supplier_id IS NULL AND "
-            "kind IN ('CONTRACT', 'PAYMENT', 'BANK_CREDIT', 'DELIVERY', 'DISPUTE', 'REFUND')) OR "
-            "(order_id IS NULL AND supplier_id IS NOT NULL AND kind = 'SUPPLIER_EVIDENCE')",
-            name="ck_attachment_scope_kind",
-        ),
-        CheckConstraint(
-            f"size BETWEEN 1 AND {MAX_BYTES} AND octet_length(data) = size",
-            name="ck_attachment_size",
-        ),
-        CheckConstraint(
-            "content_type IN ('application/pdf', 'image/png', 'image/jpeg')",
-            name="ck_attachment_content_type",
-        ),
-        Index("ix_attachments_order_created", "order_id", "created_at", "id"),
-        Index("ix_attachments_supplier_created", "supplier_id", "created_at", "id"),
-    )
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    order_id: Mapped[str | None] = mapped_column(ForeignKey("orders.id"))
-    supplier_id: Mapped[str | None] = mapped_column(ForeignKey("suppliers.id"))
-    kind: Mapped[str] = mapped_column(String(20))
-    filename: Mapped[str] = mapped_column(String(120))
-    content_type: Mapped[str] = mapped_column(String(32))
-    size: Mapped[int]
-    sha256: Mapped[str] = mapped_column(String(64))
-    uploaded_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    data: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
-
-    @property
-    def reference(self) -> str:
-        return f"{REF_PREFIX}{self.id}"
 
 
 class AttachmentView(BaseModel):
@@ -91,136 +40,8 @@ class AttachmentView(BaseModel):
     reference: str
 
 
-def attachment_id(reference: str) -> str | None:
-    if not reference.lstrip().lower().startswith(REF_PREFIX):
-        return None
-    value = reference[len(REF_PREFIX):]
-    try:
-        if reference.startswith(REF_PREFIX) and str(UUID(value)) == value:
-            return value
-    except ValueError:
-        pass
-    raise HTTPException(422, "Invalid attachment reference")
-
-
-def require_order_attachment(db: Session, order: Order, reference: str, kind: OrderKind) -> Attachment | None:
-    key = attachment_id(reference)
-    if key is None:
-        return None
-    attachment = db.get(Attachment, key)
-    if attachment is None or attachment.order_id != order.id or attachment.kind != kind:
-        raise HTTPException(422, "Attachment must belong to this order and evidence kind")
-    return attachment
-
-
-def require_supplier_attachment(db: Session, supplier: Supplier, reference: str) -> Attachment | None:
-    key = attachment_id(reference)
-    if key is None:
-        return None
-    attachment = db.get(Attachment, key)
-    if attachment is None or attachment.supplier_id != supplier.id or attachment.kind != "SUPPLIER_EVIDENCE":
-        raise HTTPException(422, "Attachment must belong to this supplier")
-    return attachment
-
-
-def scan_file(data: bytes) -> None:
-    port_setting = environ.get("AIX_CLAMD_PORT")
-    if port_setting is not None:
-        try:
-            port = int(port_setting)
-            if not 1 <= port <= 65535:
-                raise ValueError
-        except ValueError:
-            raise HTTPException(503, "Attachment scanner is unavailable") from None
-        scan_with_clamd(data, port)
-        return
-
-    configured = environ.get("AIX_CLAMSCAN")
-    executable = shutil.which(configured) if configured else None
-    if not executable or (os_name == "nt" and Path(executable).suffix.lower() != ".exe"):
-        raise HTTPException(503, "Attachment scanner is unavailable")
-    try:
-        result = subprocess.run(
-            [executable, "--no-summary", "--alert-encrypted=yes", "-"],
-            input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        raise HTTPException(503, "Attachment scan did not complete") from None
-    if result.returncode == 1:
-        raise HTTPException(422, "Attachment failed the security scan")
-    if result.returncode != 0:
-        raise HTTPException(503, "Attachment scan did not complete")
-
-
-def scan_with_clamd(data: bytes, port: int) -> None:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=30) as connection:
-            connection.sendall(b"zINSTREAM\x00" + len(data).to_bytes(4, "big"))
-            connection.sendall(data)
-            connection.sendall(b"\x00" * 4)
-            with connection.makefile("rb") as records:
-                reply = records.read(1024)
-    except OSError:
-        raise HTTPException(503, "Attachment scan did not complete") from None
-    if re.fullmatch(rb"stream: [^\x00\r\n]+ FOUND\x00", reply):
-        raise HTTPException(422, "Attachment failed the security scan")
-    if reply != b"stream: OK\x00":
-        raise HTTPException(503, "Attachment scan did not complete")
-
-
-def scan_adapter() -> Callable[[bytes], None]:
-    return scan_file
-
-
-Scanner = Annotated[Callable[[bytes], None], Depends(scan_adapter)]
 Limit = Annotated[int, Query(ge=1, le=100)]
 Offset = Annotated[int, Query(ge=0, le=1_000_000)]
-
-
-def file_name(encoded: str | None) -> str:
-    if not encoded or len(encoded) > 1440 or not encoded.isascii() or re.search(r"%(?![0-9a-fA-F]{2})", encoded):
-        raise HTTPException(422, "X-Filename must be a UTF-8 percent-encoded filename")
-    try:
-        filename = unquote(encoded, encoding="utf-8", errors="strict")
-    except UnicodeError:
-        raise HTTPException(422, "X-Filename must be valid UTF-8") from None
-    if (
-        not filename or len(filename) > 120 or filename != filename.strip() or filename.startswith(".")
-        or any(char in '/\\:*?"<>|' or category(char) in ("Cc", "Cf", "Cs") for char in filename)
-    ):
-        raise HTTPException(422, "Unsafe attachment filename")
-    return filename
-
-
-async def read_file(request: Request) -> tuple[str, str, bytes]:
-    content_type = request.headers.get("content-type", "").strip().lower()
-    if content_type not in FILE_TYPES:
-        raise HTTPException(415, "Only PDF, PNG and JPEG attachments are supported")
-    filename = file_name(request.headers.get("x-filename"))
-    extensions, magic = FILE_TYPES[content_type]
-    stem, _, suffix = filename.rpartition(".")
-    if not stem or suffix.lower() not in extensions:
-        raise HTTPException(415, "Filename extension does not match the attachment type")
-    length = request.headers.get("content-length")
-    if length is not None:
-        try:
-            if not length.isascii() or not length.isdigit():
-                raise ValueError
-            expected_size = int(length)
-        except ValueError:
-            raise HTTPException(422, "Invalid Content-Length") from None
-        if expected_size > MAX_BYTES:
-            raise HTTPException(413, "Attachment exceeds 5 MiB")
-    content = bytearray()
-    async for chunk in request.stream():
-        if len(content) + len(chunk) > MAX_BYTES:
-            raise HTTPException(413, "Attachment exceeds 5 MiB")
-        content.extend(chunk)
-    if not content:
-        raise HTTPException(422, "Attachment cannot be empty")
-    if not content.startswith(magic):
-        raise HTTPException(415, "File signature does not match the attachment type")
-    return filename, content_type, bytes(content)
 
 
 def authorize_upload(
@@ -232,6 +53,9 @@ def authorize_upload(
         return
     order = get_order(db, user, order_id, lock=lock)
     if user.is_operator:
+        financial = kind in ("BANK_CREDIT", "REFUND")
+        if user.operator_duty is not None and (user.operator_duty == "finance") != financial:
+            raise HTTPException(403, "Operator duty does not allow this attachment")
         return
     if kind in ("CONTRACT", "REFUND", "BANK_CREDIT"):
         raise HTTPException(403, "Operator access required")
@@ -277,7 +101,7 @@ async def receive_attachment(
 
 
 @router.post("/orders/{order_id}/attachments", response_model=AttachmentView, status_code=201)
-async def upload_order_attachment(order_id: UUID, kind: OrderKind, request: Request, db: DB, user: CurrentUser,
+async def upload_order_attachment(order_id: UUID, kind: OrderKind, request: Request, db: DB, user: DutyUser,
                                   session: ActiveSession, scanner: Scanner):
     return await receive_attachment(db, user, session.token_hash, request, scanner, kind, order_id=str(order_id))
 
@@ -295,7 +119,7 @@ def list_order_attachments(
 ):
     order = get_order(db, user, str(order_id), organization_id=organization_id)
     query = select(Attachment).where(Attachment.order_id == order.id)
-    if not user.is_operator:
+    if not user.is_operator or user.operator_duty == "operations":
         query = query.where(Attachment.kind != "BANK_CREDIT")
     if not may_read_private_order_docs(order, user):
         query = query.where(Attachment.kind.not_in(PRIVATE_ORDER_KINDS))
@@ -332,7 +156,7 @@ def get_order_attachment(order_id: UUID, file_id: UUID, db: DB, user: CurrentUse
     attachment = db.get(Attachment, str(file_id))
     if (
         attachment is None or attachment.order_id != order.id
-        or (attachment.kind == "BANK_CREDIT" and not user.is_operator)
+        or (attachment.kind == "BANK_CREDIT" and (not user.is_operator or user.operator_duty == "operations"))
         or (attachment.kind in PRIVATE_ORDER_KINDS and not may_read_private_order_docs(order, user))
     ):
         raise HTTPException(404, "Attachment not found")

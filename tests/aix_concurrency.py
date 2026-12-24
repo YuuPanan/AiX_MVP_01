@@ -46,10 +46,12 @@ def measure(results):
         for (suite, name), bursts in grouped.items():
             requests = [request for burst in bursts for request in burst["requests"]]
             latencies = sorted(request["latency_ms"] for request in requests)
-            duration = sum(burst["elapsed_s"] for burst in bursts)
+            times = [burst["elapsed_s"] for burst in bursts]
+            # Below timer resolution we still report every request, but cannot infer throughput.
+            rate = round(len(requests) / sum(times), 2) if min(times) > 0 else None
             stats.append({"workers": workers, "suite": suite, "burst": name, "repetitions": len(bursts),
                           "requests": len(requests), "http_status": dict(Counter(str(row["status"]) for row in requests)),
-                          "requests_per_second": round(len(requests) / duration, 2), "p50_ms": round(median(latencies), 3),
+                          "requests_per_second": rate, "p50_ms": round(median(latencies), 3),
                           "p95_ms": latencies[ceil(len(latencies) * 0.95) - 1],
                           "p99_ms": latencies[ceil(len(latencies) * 0.99) - 1], "max_ms": latencies[-1]})
     return stats
@@ -67,8 +69,8 @@ def execute(args, output):
 
     with engine().connect() as db:
         revision = db.scalar(text("SELECT version_num FROM alembic_version"))
-        if revision != "0020":
-            raise SystemExit(f"Expected isolated schema 0020, got {revision}")
+        if revision != "0022":
+            raise SystemExit(f"Expected isolated schema 0022, got {revision}")
         env = dict(db.execute(text("SELECT name, setting FROM pg_settings WHERE name IN "
                                   "('server_version', 'max_connections', 'shared_buffers')")).all())
     output["environment"] = {"source": str(source), "schema": revision, "os": platform.platform(),

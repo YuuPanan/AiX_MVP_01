@@ -1,26 +1,34 @@
-from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal, get_args
 
 from fastapi import APIRouter, Query
 from pydantic import AwareDatetime, BaseModel
-from sqlalchemy import String, and_, case, func, literal, or_, select, true, union_all
+from sqlalchemy import and_, case, func, select, true
 
-from .audit import AuditLog
-from .catalog import Market
-from .db import DB, utcnow
-from .fulfillment import Provision, Reservation
-from .identity import Operator
-from .procurement import Contract, Dispute, Order, Payment, PaymentReceipt, Refund, order_has_active_authorization
-from .token import Usage
+from .db import utcnow
+from .dependencies import AnyOperator, DB, Operator
+from .domain.catalog import Market
+from .domain.operations import ExceptionKind, FollowupInput, UtcTime
+from .models import Order, Payment, PaymentReceipt, Refund, User
+from .services.operations import assigned_queue, save_followup
 
 router = APIRouter(tags=["Operations"])
-ExceptionKind = Literal[
-    "PENDING_CONTRACT", "PENDING_START", "PENDING_PROVISION", "PENDING_COMPLETION",
-    "PENDING_RECEIPT", "EXPIRED_RESERVATION", "OPEN_DISPUTE",
-    "PENDING_REFUND", "TOKEN_REVIEW", "FULFILLMENT_OVERDUE",
-    "AUTHORIZATION_REVIEW", "COMPUTE_CAPACITY_REVIEW", "GPU_REFUND_REVIEW",
-]
+
+
+class FollowupView(BaseModel):
+    owner_id: str
+    owner_email: str
+    due_at: UtcTime
+    next_step: str
+    updated_at: UtcTime
+    version: int
+    overdue: bool
+
+
+@router.put("/admin/orders/{order_id}/follow-up")
+def claim_exception(order_id: str, body: FollowupInput, db: DB, user: AnyOperator) -> FollowupView:
+    row = save_followup(db, user, order_id, body)
+    return FollowupView.model_validate({**row, "owner_email": user.email, "overdue": row["due_at"] <= utcnow()})
 
 
 class OrderException(BaseModel):
@@ -35,95 +43,54 @@ class OrderException(BaseModel):
     currency: str | None = None
     reason: str | None = None
     next_action: str | None = None
+    follow_up: FollowupView | None = None
 
 
 class OrderExceptionPage(BaseModel):
     items: list[OrderException]
     total: int
     counts: dict[ExceptionKind, int]
-
-
-def exception_queue(now: datetime):
-    no_record_id = literal(None, type_=String(36)).label("record_id")
-    last_transition = select(func.max(AuditLog.created_at)).where(
-        AuditLog.entity_type == "order", AuditLog.entity_id == Order.id,
-        AuditLog.details["to_state"].as_string() == Order.state,
-    ).scalar_subquery()
-    state_entered_at = func.coalesce(last_transition, Order.created_at)
-    order_refund = select(Refund.id).where(Refund.order_id == Order.id)
-    awaiting_refund = order_refund.where(Refund.state == "APPROVED").exists()
-    unprovisioned = ~select(Provision.order_id).where(Provision.order_id == Order.id).exists()
-    active_authorization = order_has_active_authorization(now)
-    capacity_review = select(Payment.order_id).where(
-        Payment.order_id == Order.id, Payment.compute_capacity_review.is_not(None),
-    ).exists()
-    capacity_review_opened_at = select(func.max(AuditLog.created_at)).where(
-        AuditLog.entity_type == "order", AuditLog.entity_id == Order.id, AuditLog.action == "COMPUTE_CAPACITY_REVIEW",
-    ).scalar_subquery()
-    return union_all(
-        select(Order.id.label("order_id"), literal("PENDING_CONTRACT").label("kind"),
-               Order.created_at.label("opened_at"), no_record_id)
-        .where(Order.state == "CONTRACT_PENDING",
-               ~select(Contract.order_id).where(Contract.order_id == Order.id).exists()),
-        select(Order.id, literal("PENDING_START"), state_entered_at, no_record_id)
-        .where(Order.state == "PAID", active_authorization, ~capacity_review, ~awaiting_refund),
-        select(Order.id, literal("PENDING_PROVISION"), state_entered_at, no_record_id)
-        .outerjoin(Reservation, Reservation.order_id == Order.id)
-        .where(Order.market == "COMPUTE", Order.state == "FULFILLING", unprovisioned, active_authorization,
-               ~capacity_review, ~awaiting_refund,
-               or_(and_(Reservation.status == "CONFIRMED", Reservation.starts_at > now),
-                   and_(Reservation.order_id.is_(None), Order.snapshot["compute_schedule"].as_string().is_(None)))),
-        select(Order.id, literal("PENDING_COMPLETION"), state_entered_at, no_record_id)
-        .where(Order.state == "ACCEPTED", ~order_refund.where(Refund.state.in_(("REQUESTED", "APPROVED"))).exists()),
-        select(PaymentReceipt.order_id, literal("PENDING_RECEIPT").label("kind"),
-               PaymentReceipt.submitted_at.label("opened_at"), PaymentReceipt.id.label("record_id"))
-        .join(Order, Order.id == PaymentReceipt.order_id)
-        .where(PaymentReceipt.state == "PENDING", Order.state == "PAYMENT_PENDING"),
-        select(Reservation.order_id, literal("EXPIRED_RESERVATION"), Reservation.expires_at, no_record_id)
-        .join(Order, Order.id == Reservation.order_id)
-        .where(Reservation.status == "HELD", Reservation.expires_at <= now,
-               Order.state.in_(("CONTRACT_PENDING", "PAYMENT_PENDING"))),
-        select(Dispute.order_id, literal("OPEN_DISPUTE"), Dispute.created_at, Dispute.id)
-        .where(Dispute.resolved_at.is_(None)),
-        select(Refund.order_id, literal("PENDING_REFUND"), Refund.created_at, Refund.id)
-        .where(Refund.state.in_(("REQUESTED", "APPROVED"))),
-        select(Refund.order_id, literal("GPU_REFUND_REVIEW"), func.coalesce(Refund.confirmed_at, Refund.created_at), Refund.id)
-        .where(Refund.capacity_review == "PENDING"),
-        select(Usage.order_id, literal("TOKEN_REVIEW"), Usage.created_at, Usage.id)
-        .where(or_(Usage.status == "REVIEW_REQUIRED", and_(
-            Usage.status == "PENDING", Usage.created_at < now - timedelta(minutes=2),
-        ))),
-        select(Reservation.order_id, literal("FULFILLMENT_OVERDUE"), Reservation.starts_at, no_record_id)
-        .join(Order, Order.id == Reservation.order_id)
-        .where(Reservation.status == "CONFIRMED", Reservation.starts_at <= now,
-               Order.market == "COMPUTE", Order.state.in_(("PAID", "FULFILLING")),
-               active_authorization, ~capacity_review, ~awaiting_refund,
-               ~select(Provision.order_id).where(Provision.order_id == Reservation.order_id).exists()),
-        select(Order.id, literal("AUTHORIZATION_REVIEW"), state_entered_at, no_record_id)
-        .where(Order.state.in_(("PAID", "FULFILLING")), ~active_authorization, ~capacity_review),
-        select(Order.id, literal("COMPUTE_CAPACITY_REVIEW"), func.coalesce(capacity_review_opened_at, state_entered_at),
-               no_record_id)
-        .where(Order.market == "COMPUTE", Order.state.in_(("PAID", "FULFILLING")), capacity_review),
-    ).cte("order_exceptions")
+    assignments: dict[str, int]
 
 
 @router.get("/admin/orders/exception-list", response_model=OrderExceptionPage)
 def list_exceptions(
-    db: DB, _operator: Operator, kind: ExceptionKind | None = None,
+    db: DB, user: Operator, kind: ExceptionKind | None = None,
+    assignment: Literal["mine", "unassigned", "overdue"] | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ) -> OrderExceptionPage:
-    queue = exception_queue(utcnow())
+    now = utcnow()
+    cases = assigned_queue(now, user)
+    filters = {
+        "mine": cases.c.owner_id == user.id,
+        "unassigned": cases.c.owner_id.is_(None),
+        "overdue": cases.c.due_at <= now,
+    }
+    # Compute both sets of filter totals in the same snapshot, before pagination.
+    totals_by_assignment = select(
+        func.count().label("all"),
+        *(func.count().filter(test).label(name) for name, test in filters.items()),
+    ).select_from(cases)
+    if kind is not None:
+        totals_by_assignment = totals_by_assignment.where(cases.c.kind == kind)
+    summary = totals_by_assignment.subquery()
+    queue = select(cases).where(filters[assignment]).subquery() if assignment else cases
     counts = select(queue.c.kind, func.count().label("total")).group_by(queue.c.kind).subquery()
     stats = select(func.json_object_agg(counts.c.kind, counts.c.total).label("counts")).subquery()
     page = select(
         Order.id.label("order_id"), Order.market, Order.state.label("order_state"),
         func.coalesce(Order.snapshot["name"].as_string(), Order.id).label("product_name"),
         queue.c.kind, queue.c.opened_at, queue.c.record_id,
+        case((queue.c.owner_id.is_not(None), func.json_build_object(
+            "owner_id", queue.c.owner_id, "owner_email", User.email, "due_at", queue.c.due_at,
+            "next_step", queue.c.next_step, "version", queue.c.version, "updated_at", queue.c.updated_at,
+            "overdue", queue.c.due_at <= now,
+        ))).label("follow_up"),
         PaymentReceipt.amount.label("pending_verification"), PaymentReceipt.currency,
         case((queue.c.kind == "PENDING_REFUND", Refund.state),
              else_=Payment.compute_capacity_review).label("reason"),
-    ).join(queue, queue.c.order_id == Order.id).outerjoin(PaymentReceipt, and_(
+    ).join_from(Order, queue, queue.c.order_id == Order.id).outerjoin(User, User.id == queue.c.owner_id).outerjoin(PaymentReceipt, and_(
         queue.c.kind == "PENDING_RECEIPT", queue.c.record_id == PaymentReceipt.id,
         PaymentReceipt.order_id == Order.id,
     )).outerjoin(Payment, and_(
@@ -136,13 +103,24 @@ def list_exceptions(
     page = page.order_by(queue.c.opened_at, queue.c.order_id, queue.c.kind, queue.c.record_id).limit(limit).offset(offset).subquery()
 
     # The outer join keeps the counts available even when the requested page is empty.
-    rows = db.execute(select(page, stats.c.counts).select_from(stats.outerjoin(page, true()))
+    rows = db.execute(select(page, stats.c.counts, summary)
+                      .select_from(stats.join(summary, true()).outerjoin(page, true()))
                       .order_by(page.c.opened_at, page.c.order_id, page.c.kind, page.c.record_id)).mappings().all()
     totals = dict.fromkeys(get_args(ExceptionKind), 0)
     totals.update(rows[0]["counts"] or {})
     items = [OrderException.model_validate(row) for row in rows if row["order_id"] is not None]
+    pending = {
+        "PENDING_CONTRACT": ("Contract missing", "Archive the signed contract and payment instructions"),
+        "PENDING_RECEIPT": ("Receipt submitted", "Match the credit against independent bank evidence"),
+        "PENDING_START": ("Payment verified", "Check the agreement and start fulfillment"),
+        "PENDING_PROVISION": ("Instance not yet recorded", "Verify opening and attach delivery evidence"),
+        "PENDING_COMPLETION": ("Delivery accepted", "Check settlement and close the order"),
+    }
     for item in items:
-        if item.kind == "AUTHORIZATION_REVIEW":
+        item.reason = item.reason or item.kind
+        if item.kind in pending:
+            item.reason, item.next_action = pending[item.kind]
+        elif item.kind == "AUTHORIZATION_REVIEW":
             item.reason = "Product authorization expired, was revoked, changed, or is paused"
             item.next_action = "Operations must review the authorization and agree on next steps with both parties"
         elif item.kind == "COMPUTE_CAPACITY_REVIEW":
@@ -163,4 +141,5 @@ def list_exceptions(
     return OrderExceptionPage(
         items=items,
         total=totals[kind] if kind else sum(totals.values()), counts=totals,
+        assignments={key: rows[0][key] for key in ("all", *filters)},
     )

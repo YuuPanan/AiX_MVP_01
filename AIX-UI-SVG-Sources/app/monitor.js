@@ -1,5 +1,8 @@
-import { msg, errorText, markup, setText } from "./i18n.js";
-import { amount, buyerName, date, followOrders, orderStates, orderStatus, orderUsage, reservationLabels, short, status, supplierOrderCard, syncTime, timelineLabels, usageRows } from "./orders.js";
+import { msg, errorText, markup, setText, amount } from "./i18n.js";
+import {
+  buyerName, date, followOrders, orderStates, orderStatus, orderUsage, reservationLabels, short,
+  status, supplierOrderCard, syncTime, timelineLabels, usageRows
+} from "./order-ui.js";
 
 const pageSize = 25;
 const slaLabels = { OUTAGE: msg("monitor.outage"), RECOVERY: msg("monitor.restored"), SLA_BREACH: msg("monitor.breach") };

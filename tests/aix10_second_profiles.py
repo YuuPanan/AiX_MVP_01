@@ -8,11 +8,11 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from aix.main import create_app
-from aix.token import provider_settings
+from aix.adapters.provider import provider_settings
+from aix.errors import BusinessError
 from tests.scratch import verify_scratch
 
 
@@ -64,6 +64,10 @@ def main():
     second["AIX_TOKEN_SECOND_PROVIDER_KEY_FILE"] = str(key_file)
     dual = {**primary, **second}
     failures = (
+        ("the initial staging key on a non-fixture route", settings_with(primary, {
+            "AIX_TOKEN_PROVIDER_URL": "https://provider.example/v1/chat/completions",
+            "AIX_TOKEN_PROVIDER_KEY": "staging-bootstrap-only",
+        })),
         ("a partial second profile", {**primary, "AIX_TOKEN_SECOND_PROVIDER_MODEL": "partial"}),
         ("duplicate product IDs", settings_with(dual, {"AIX_TOKEN_SECOND_PRODUCT_ID": primary_id})),
         ("a noncanonical second UUID", settings_with(dual, {"AIX_TOKEN_SECOND_PRODUCT_ID": f"{{{second_id}}}"})),
@@ -87,6 +91,11 @@ def main():
                 first = provider_settings(primary_id)
                 other = provider_settings(second_id)
                 assert other.key == "synthetic-secondary-initial"
+                assert other.key not in repr(other) and first.key not in repr(first)
+                terms = other.usage_terms()
+                assert not hasattr(terms, "key") and not hasattr(terms, "endpoint")
+                assert other.key not in repr(terms) and str(other.endpoint) not in repr(terms)
+                assert (terms.model, terms.input_rate) == (other.model, other.input_rate)
                 assert other.endpoint.host == "aix-second-profile.invalid" and other.model_version == "secondary-v2"
                 assert (other.currency, other.input_rate, other.output_rate) == ("CNY", Decimal("7.125"), Decimal("13.75"))
                 key_file.write_text("synthetic-secondary-rotated\n", encoding="utf-8")
@@ -94,7 +103,7 @@ def main():
                 assert provider_settings(primary_id) == first and first.key != other.key
                 try:
                     provider_settings(str(uuid4()))
-                except HTTPException as error:
+                except BusinessError as error:
                     assert error.status_code == 503
                 else:
                     raise AssertionError("Unassigned product unexpectedly resolved to a provider")

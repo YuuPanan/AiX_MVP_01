@@ -29,7 +29,7 @@ from tests.scratch import verify_scratch
 
 HOME = {"buyer": "market", "supplier": "supply"}
 MENU = {
-    "buyer": {"market": "市场", "rfqs": "采购询价", "orders": "采购订单", "wallet": "采购账单"},
+    "buyer": {"market": "市场", "market/suppliers": "供应商", "market/solutions": "解决方案", "rfqs": "采购询价", "orders": "采购订单", "wallet": "采购账单"},
     "supplier": {"supply": "工作台", "rfqs": "询价报价", "orders": "订单履约", "wallet": "供应账单"},
 }
 NAV = 'nav[aria-label="主导航"] > a'
@@ -280,7 +280,10 @@ def check_exclusive(page, entry, client, data, mode, output):
             expect(page.locator("[data-page-count]")).to_have_text("2")
             expect(page.locator("[data-procurement]")).to_have_count(int(buying))
         results = page.locator("[data-results]")
-        links = results.locator('a[href^="#orders/"]')
+        links = results.locator('a[href^="#orders/"]:not([href$="/bill"],[href$="/manage"])')
+        if buying and route == "orders":
+            assert {a.get_attribute("href").rsplit("/",1)[0] for a in results.locator(
+                'a[href$="/bill"],a[href$="/manage"]').all()} == {a.get_attribute("href") for a in links.all()}
         expect(links).to_have_count(2)
         assert {a.get_attribute("href") for a in links.all()} == {
             "#orders/" + data.trade["id"], "#orders/" + data.extra[mode]["id"]}
@@ -508,7 +511,7 @@ def check_english(page, entry, account, data, output):
                 nav.last.click()
             expect(page.locator('[data-results] a[href^="#orders/"]')).to_have_count(6)
         else:
-            expect(nav).to_have_text(["Market", "RFQs", "Orders", "Billing"])
+            expect(nav).to_have_text(["Market", "Suppliers", "Solutions", "RFQs", "Orders", "Billing"])
             expect(page.locator("[data-search]")).to_be_visible()
             page.screenshot(path=output / "english-market.png")
             page.goto(entry + "#orders/" + data.trade["id"])

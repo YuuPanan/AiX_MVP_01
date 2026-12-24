@@ -1,4 +1,7 @@
-import { msg, decimal, amount, markup, dateText } from "./i18n.js";
+import { msg, decimal, amount, markup, dateText, errorText, setText } from "./i18n.js";
+
+import { region, restriction, selectedConditions } from "./regions.js";
+import { rememberRental } from "./navigation.js";
 
 export const rates = {
   MILLION_TOKEN: msg("listing.million"), THOUSAND_TOKEN: msg("listing.thousand"), SINGLE_TOKEN: msg("listing.single"),
@@ -69,27 +72,92 @@ export function rateText(value, currency) {
   return value == null ? msg("common.not_provided") : amount(value, currency);
 }
 
-export function listingFacts(p, escape, compare = false) {
-  const info = p.market_info ?? {};
-  const facts = [];
-  if (p.market === "TOKEN_API") {
-    facts.push([msg("market.location"), info.deployment_region && escape(info.deployment_region)]);
-    const text = p.specification.api_type === "TEXT";
-    if (compare) facts.push([msg("product.model_type"), text ? msg("product.text") : msg("product.image")]);
-    if (text || compare) facts.push([msg("listing.window"), info.context_window && decimal(info.context_window)]);
-    if (info.rate_unit || compare) {
-      facts.push([msg("listing.basis"), rates[info.rate_unit]],
-        [msg("listing.input"), rateText(info.input_price, p.currency)],
-        [msg("listing.output"), rateText(info.output_price, p.currency)]);
-    }
-  } else {
-    facts.push([msg("market.location"), escape(p.specification.physical_region ?? "")]);
-    if (p.registered_gpus != null) facts.push([msg("listing.registered"), decimal(p.registered_gpus)]);
-    facts.push([msg("listing.available"), availableText(p)]);
+function tabs(panel) {
+  const buttons = [...panel.querySelectorAll("[data-product-tab]")];
+  const sections = panel.querySelectorAll("[data-fact-panel]");
+  function show(index) {
+    buttons.forEach((button,i) => {
+      button.tabIndex = i === index ? 0 : -1;
+      button.setAttribute("aria-selected",String(i === index));
+      sections[i].hidden = i !== index;
+    });
   }
-  if (info.industry || compare) facts.push([msg("listing.industry"), industries[info.industry]]);
-  facts.push([msg("listing.rule"), p.unit === "GPU_HOUR" ? msg("listing.gpu_rule") : msg("listing.unit_rule")]);
-  return facts.map(([name, value]) => `<div><dt>${name}</dt><dd>${value || msg("common.not_provided")}</dd></div>`).join("");
+  buttons.forEach((button,i) => {
+    button.onclick = () => show(i);
+    button.onkeydown = event => {
+      const next = {Home:0,End:buttons.length-1,ArrowLeft:(i+buttons.length-1)%buttons.length,ArrowRight:(i+1)%buttons.length}[event.key];
+      if (next == null) return;
+      event.preventDefault();
+      show(next);
+      buttons[next].focus();
+    };
+  });
+  show(0);
+}
+
+function productPanels(ctx, p, args, unit, blocked) {
+  const h = ctx.escape;
+  const gpu = p.market === "COMPUTE";
+  const info = p.market_info ?? {};
+  const spec = p.specification;
+  const deployed = (gpu ? spec.physical_region : info.deployment_region);
+  const time = args.starts_at ? msg("store.rental",{start:dateText(args.starts_at),hours:args.duration_hours}) : "";
+  const service = p.eligibility?.service_countries;
+  const location = [
+    [msg("region.registered"),region(p.eligibility?.supplier_country)],
+    [msg("vendor.services"),service == null ? msg("buyer.confirm_region") : service.map(region).join(" · ") || msg("region.no_service")],
+    [msg("market.location"),h(deployed) || msg("buyer.confirm_region")],
+    [msg("region.confirmed"),region(p.eligibility?.deployment_country)],
+  ];
+  const specRows = gpu ? [
+    [msg("product.gpu_model"),h(spec.gpu_model)],
+    [msg("product.count"),decimal(spec.gpu_count)],
+    [msg("product.memory"),spec.vram_gb != null ? decimal(spec.vram_gb)+" GB" : null],
+    [msg("product.physical_region"),h(spec.physical_region) || msg("buyer.confirm_region")],
+  ] : [
+    [msg("product.model"),h(spec.model)], [msg("product.version"),h(spec.model_version)],
+    [msg("product.model_type"),spec.api_type === "IMAGE" ? msg("product.image") : msg("product.text")],
+    [msg("listing.window"),info.context_window && decimal(info.context_window)],
+  ];
+  const overview = gpu ? [
+    [msg("product.gpu_model"),h(spec.gpu_model)],
+    [msg("product.gpu_specs"),msg("product.gpu_summary",{count:spec.gpu_count,memory:spec.vram_gb})],
+    [msg("listing.available"),availableText(p)],
+  ] : [specRows[0],specRows[1],specRows[3]];
+  if (info.industry) overview.push([msg("listing.industry"),industries[info.industry]]);
+  const pricing = [
+    [msg("product.price"),amount(p.unit_price,p.currency)+" / "+h(unit)],
+    [msg("listing.rule"),p.unit === "GPU_HOUR" ? msg("listing.gpu_rule") : msg("listing.unit_rule")],
+  ];
+  if (!gpu && spec.api_type === "TEXT") pricing.push(
+    [msg("listing.basis"),rates[info.rate_unit] || msg("listing.inquire")],
+    [msg("listing.input"),rateText(info.input_price,p.currency)],
+    [msg("listing.output"),rateText(info.output_price,p.currency)]);
+  const estimate = args.monthly_input != null ? `<p>${msg("listing.volumes",{incoming:decimal(args.monthly_input),outgoing:decimal(args.monthly_output)})}</p>
+    <strong>${msg("listing.monthly")} · ${p.monthly_estimate == null ? msg("listing.cannot") : amount(p.monthly_estimate,p.currency)}</strong>` : "";
+  const facts = rows => `<dl>${rows.map(([key,value]) => `<div><dt>${key}</dt><dd>${value || msg("common.not_provided")}</dd></div>`).join("")}</dl>`;
+  const stock = gpu ? [[msg("listing.registered"),p.registered_gpus == null ? null : decimal(p.registered_gpus)],
+    [msg("listing.available"),availableText(p)]] : [];
+  const check = p.unit === "GPU_HOUR" ? `<form data-check-time>
+    <label>${msg("rfq.local_start")}<input type="datetime-local" name="check_start" required></label>
+    <label>${msg("rfq.hours")}<input type="number" name="check_hours" value="${args.duration_hours || 24}" required min="1" max="2160"></label>
+    <button class="secondary" type="submit">${msg("vendor.check")}</button>
+    <output role="status"></output>
+  </form>` : "";
+  const groups = [
+    ["overview",msg("vendor.overview"),`<h3>${msg("product.specifications")}</h3>${facts(overview)}${estimate}`],
+    ["spec",msg("vendor.spec"),facts(specRows)],
+    ["pricing",msg("vendor.price"),`${facts(pricing)}${estimate}<small>${msg("listing.nonbinding")}</small>`],
+    ["availability",msg("vendor.availability"),`${facts([...location,...stock])}<p>${time}</p>
+      ${gpu ? `<small>${msg("listing.capacity_hint")}</small>` : ""}${check}`],
+    ["reviews",msg("vendor.reviews"),`<h3>${msg("vendor.reviews_empty")}</h3><p class="muted">${msg("vendor.no_rating")}</p>`],
+  ];
+  return `<div class="product-locations"><span>${msg("market.service_region",{region:p.service_region})}</span>
+    <span>${msg("market.location")} · ${h(deployed) || msg("buyer.confirm_region")}</span>
+    ${blocked ? "" : `<strong>${gpu ? availableText(p) : msg("store.listed")}</strong>`}</div>
+    <div role="tablist" class="product-tabs" aria-label="${msg("product.details")}">
+    ${groups.map(([id,label])=>`<button type="button" role="tab" id="tab-${id}" aria-controls="fact-${id}" data-product-tab="${id}">${label}</button>`).join("")}
+    </div>${groups.map(([id,,body])=>`<section role="tabpanel" tabindex="0" id="fact-${id}" aria-labelledby="tab-${id}" data-fact-panel="${id}">${body}</section>`).join("")}`;
 }
 
 export function availableText(p) {
@@ -104,34 +172,78 @@ export function estimateArgs(query) {
   return {};
 }
 
-export async function detailFacts(ctx, product, panel) {
-  const query = ctx.marketSearch[product.market]?.query;
+export async function detailFacts(ctx, product, panel, unit, offerForWindow) {
+  const query = selectedConditions(ctx, product.id);
   const args = estimateArgs(query);
   const facts = panel.querySelector("[data-listing-facts]");
-  let p = product;
-  if (product.market === "COMPUTE" || args.monthly_input != null) {
-    try {
-      const res = await ctx.api("/market/offers?" + new URLSearchParams({market: product.market, ids: product.id, ...args}));
-      p = res.items.find(item => item.id === product.id) ?? product;
-    } catch {
-      if (!ctx.current()) return;
-      markup(facts, `<p class="muted">${msg("listing.details_error")}</p>`);
-      return;
-    }
+  const offer = async params => {
+    const search = new URLSearchParams({market:product.market,ids:product.id,...params});
+    if (query.required_deployment_country) search.set("required_deployment_country",query.required_deployment_country);
+    const signal = AbortSignal.any?.([ctx.viewSignal, AbortSignal.timeout(10000)]) ?? ctx.viewSignal;
+    const {items} = await ctx.api("/market/offers?" + search, {signal});
+    return items.find(p => p.id === product.id);
+  };
+  let item = offerForWindow, failed = false;
+  if (!item && (product.market === "COMPUTE" || args.monthly_input != null)) {
+    markup(facts, `<p class="loading" role="status">${msg("common.loading")}</p>`);
+    try { item = await offer(args); }
+    catch { failed = true; }
   }
   if (!ctx.current()) return;
-  const estimate = args.monthly_input != null ? `<p class="muted">${msg("listing.volumes", { incoming: decimal(args.monthly_input), outgoing: decimal(args.monthly_output) })}</p>
-    <strong>${msg("listing.monthly")} · ${p.monthly_estimate == null ? msg("listing.cannot") : amount(p.monthly_estimate, p.currency)}</strong>` : "";
-  const rental = args.starts_at && p.unit === "GPU_HOUR"
-    ? `<p>${msg("store.rental", {start: dateText(args.starts_at), hours: args.duration_hours})}</p>` : "";
-  markup(facts, `${rental}<dl>${listingFacts(p, ctx.escape)}</dl>${estimate}
-    <p class="muted">${p.market === "COMPUTE" ? msg("listing.capacity_hint") : msg("listing.nonbinding")}</p>`);
+  const p = item ?? product;
+  const blocked = restriction(p) || ctx.purchaseBlocked;
+  markup(facts,(failed ? `<p role="alert">${msg("listing.details_error")}</p>` : "") + productPanels(ctx,p,args,unit,blocked));
+  tabs(facts);
+  const form = facts.querySelector("[data-check-time]");
+  if (!form) return;
+  const start = args.starts_at ? new Date(args.starts_at) : new Date(Date.now()+48*3600000);
+  form.elements.check_start.value = new Date(+start - start.getTimezoneOffset()*60000).toISOString().slice(0,16);
+  ctx.bind(form,async fields => {
+    if (!(Date.parse(fields.check_start) > Date.now())) throw new Error(msg("store.rental_future"));
+    const window = {starts_at:new Date(fields.check_start).toISOString(),duration_hours:fields.check_hours};
+    const latest = await offer(window);
+    if (!ctx.current()) return;
+    if (!latest) throw new Error(msg("error.listing_unavailable"));
+    ctx.marketSearch.conditions = {ids:[product.id],query:{...query,...window}};
+    rememberRental(ctx.marketSearch.conditions.query);
+    const rfq = panel.querySelector("[data-rfq]");
+    if (rfq) {
+      useRentalWindow(ctx,rfq);
+      rfq.elements.duration_hours.dispatchEvent(new Event("input"));
+    }
+    await detailFacts(ctx,product,panel,unit,latest);
+    facts.querySelector("[data-product-tab=availability]").click();
+    setText(facts.querySelector("output"),msg("vendor.checked",{stock:availableText(latest)}));
+  });
 }
 
 export function useRentalWindow(ctx, form) {
-  const { starts_at, duration_hours } = estimateArgs(ctx.marketSearch.COMPUTE?.query);
+  const query = selectedConditions(ctx, location.hash.split("/")[1]);
+  const { starts_at, duration_hours } = estimateArgs(query);
   if (!starts_at || !form?.elements.starts_at) return;
   const start = new Date(starts_at);
   form.elements.starts_at.value = new Date(start.getTime() - start.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   form.elements.duration_hours.value = duration_hours;
+  if (query.gpu_count) form.elements.gpu_count.value = query.gpu_count;
+}
+
+export function bindContact(ctx, panel, supplierId, productId, firstContact) {
+  panel.querySelector("[data-seller]")?.addEventListener("click", () => {
+    ctx.marketSearch.portfolio = {supplierId, query:selectedConditions(ctx,productId)};
+  });
+  const button = panel.querySelector("[data-contact]");
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const [thread] = await ctx.api(ctx.scoped("/rfqs",{supplier_id:supplierId, product_id:productId, limit:1}));
+      if (!ctx.current()) return;
+      if (thread && thread.buyer_organization_id === ctx.organizationId && (!productId || thread.product_id === productId)) {
+        ctx.route("messages/" + encodeURIComponent(thread.id));
+      } else firstContact();
+    } catch (error) {
+      if (ctx.current()) ctx.notify(errorText(error));
+    } finally {
+      button.disabled = false;
+    }
+  };
 }

@@ -141,8 +141,10 @@ def check_attachments(client, browser_path, output):
             with socket() as unavailable:
                 unavailable.bind(("127.0.0.1", 0))
                 with patch.dict(os.environ, AIX_CLAMD_PORT=str(unavailable.getsockname()[1])):
-                    submit(page, "提交付款凭证", upload_path, 503)
-            expect(payment.get_by_role("alert")).to_have_text("安全扫描暂不可用，附件未归档。")
+                    failed = submit(page, "提交付款凭证", upload_path, 503)
+            request_id = failed.header_value("X-Request-ID")
+            assert request_id
+            expect(payment.get_by_role("alert")).to_have_text(f"安全扫描暂不可用，附件未归档。 请求编号 {request_id}")
             expect(file_input).to_be_enabled()
             assert [item["kind"] for item in request(client, "GET", upload_path, buyer).json()] == ["CONTRACT"]
             print("PASS mobile scanner unavailable: 503, no new attachment, same selection ready for retry")

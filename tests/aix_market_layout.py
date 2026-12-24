@@ -13,13 +13,37 @@ PROBE = r"""
   const rect=e=>e.getBoundingClientRect();
   const root=document.scrollingElement;
   if (root.scrollHeight > innerHeight+2 || root.scrollWidth > innerWidth+2) errors.push('viewport overflow '+root.scrollWidth+'x'+root.scrollHeight);
-  const areas='body,main,.workspace,.board,.board-body,.board-scroll,.figma-body,.figma-screen,.board-nav,.figma-nav,.store,.view,.market-dialog,.profile-account,.stack,form,.card,.record,.supplier-dashboard-grid,.fleet,.inbox-content,.offer-table,table,.search-bar,.supplier-filters,.dashboard-top';
+  const areas='body,main,.vendor-grid,.vendor-body,.vendor-line,.vendor-intro,.plan-pair,.plan-summary,.plan-card,.product-tabs,.region-editor,[data-match],.buyer-heading,.spending,.profile-menu,[data-entry],.workspace,.board,.board-body,.board-scroll,.figma-body,.figma-screen,.board-nav,.figma-nav,.store,.view,.market-dialog,.profile-account,.stack,form,.card,.record,.supplier-dashboard-grid,.fleet,.inbox-content,.offer-table,table,.search-bar,.supplier-filters,.dashboard-top';
   const small='h1,h2,h3,p,.status-pill,main label, .store td, .store th, .inbox-heading, .order-guide, .store strong,dt,dd,summary';
   const click='a[href],summary,button:not(:disabled),textarea,select,input:not([type=hidden],[type=file],[type=range]):not(:disabled)';
   for (const e of (document.querySelector('dialog[open]') || document).querySelectorAll(areas+','+small+','+click)) {
+    // Intentional horizontal scrollers still need reachable controls.
+    const columns=e.closest(".compare-columns,.vendor-grid");
+    if (columns && e.matches(click)) {
+      e.scrollIntoView({block:"nearest",inline:"center",behavior:"instant"});
+      if (rect(e).left<rect(columns).left-2 || rect(e).right>rect(columns).right+2) report("column clip",e);
+    }
     const r=rect(e);
     if (e.classList.contains("sr-only") || !r.width || !r.height || getComputedStyle(e).visibility==='hidden') continue;
     if (e.closest('details:not([open])') && !e.closest('summary')) continue;
+    if (e.matches('.vendor-body dt, .order-detail > .record > dl dt, .notice-filter, [data-mode=operator] .thread-header h1')) {
+      const word=document.createRange();
+      for (const node of e.childNodes) {
+        if (node.nodeType!==Node.TEXT_NODE) continue;
+        for (const m of node.data.matchAll(/[A-Za-z]+/g)) {
+          word.setStart(node,m.index);
+          word.setEnd(node,m.index+m[0].length);
+          if (word.getClientRects().length>1) report('split label',e,m[0]);
+        }
+      }
+    }
+    if (e.matches('.monitor-controls select')) {
+      const css=getComputedStyle(e), ctx=document.createElement('canvas').getContext('2d');
+      ctx.font=css.fontSize+' '+css.fontFamily;
+      const text=Math.max(...Array.from(e.options,x=>ctx.measureText(x.label).width));
+      const width=e.clientWidth-parseFloat(css.paddingLeft)-parseFloat(css.paddingRight);
+      if (width<text+16) report('clipped order status',e);
+    }
     if (e.clientWidth && e.scrollWidth > e.clientWidth+2 && !e.matches('input,textarea,select')) {
       if (getComputedStyle(e).overflowX!=='auto' && getComputedStyle(e).overflowX!=='scroll')
         report('overflow',e,e.scrollWidth-e.clientWidth);
@@ -37,7 +61,19 @@ PROBE = r"""
   if (Math.abs(scrollY)>1 || Math.abs(scrollX)>1) errors.push('workspace moved while scrolling');
   if (document.querySelector('a button,button a,a a')) errors.push('nested links or buttons');
   if (document.querySelectorAll('h1').length!==1) errors.push("page heading count "+document.querySelectorAll("h1").length);
-  if (document.body.innerText.match(/(^|\n)9:41(\n|$)/)) errors.push("mock device clock");
+  const clock = /(^|\n)\s*0?9[:：]41\s*(\n|$)/;
+  const headers = [...document.querySelectorAll("header, header *, .auth-cover")];
+  if (clock.test(document.body.innerText) || headers.some(e => ["::before", "::after"].some(
+      pseudo => clock.test(getComputedStyle(e,pseudo).content.replaceAll('"',""))))) errors.push("mock device clock");
+  const device = /(^|[\s_-])(status[-_]?bar|home[-_]?indicator|signal[-_]?bars|cellular|battery|wi[-_]?fi)/i;
+  if ([...document.querySelectorAll("[id],[class]")].some(e => device.test(e.id+" "+e.getAttribute("class"))))
+    errors.push("mock device controls");
+  const media = document.querySelectorAll("img[src],object[data],iframe[src],embed[src],svg image[href],svg use[href]");
+  for (const e of media) {
+    const file = e.getAttribute("src") || e.getAttribute("data") || e.getAttribute("href") || "";
+    if (file.includes("/source/design/") && !/\/aix_(supplier_icons|(notifications|monitor)_icon(_active)?)\.svg(#.*)?$/.test(file))
+      errors.push("embedded design board");
+  }
   return [...new Set(errors)];
 }
 """
@@ -51,6 +87,7 @@ def paths(data, role):
         ("wallet", "wallet", "[data-results] article"),
         ("messages", "messages", ".inbox-row:not(.inbox-system)"),
         ("history", None, "[data-transcript]"),
+        ("compact-chat", None, "[data-transcript]"),
         ("profile", "profile", ".profile-page"),
     ]
     if role == "buyer":
@@ -72,6 +109,7 @@ def paths(data, role):
         ("editor", f"supply/{gpu['supplier_id']}/{gpu['id']}", "#sku-" + gpu["id"]),
         ("rfqs", "rfqs", ".request-card"),
         ("quote", None, "[data-quote]"),
+        ("monitor-list", "monitor", "[data-list] [data-order-id]"),
         ("monitor", "monitor/" + data.opened["id"], "[data-monitor-id]"),
         ("usage", "monitor/" + data.completed["id"], "[data-monitor-id]"),
         ("notifications", "notifications", ".notice-event"),
@@ -87,7 +125,7 @@ def open_screen(page, entry, name, path, selector):
         page.locator("[data-open-compare]").click()
     elif name == "history":
         page.locator(".inbox-row:not(.inbox-system)").first.click()
-    else:
+    elif path is not None and page.url != entry + "#" + path:
         page.goto(entry + "#" + path)
     page.locator(selector).first.wait_for(state="visible")
     if name in ("api", "gpu"):
@@ -108,6 +146,7 @@ def open_screen(page, entry, name, path, selector):
         page.locator("[data-add-fee]").click()
     if name == "profile":
         page.locator("[data-password-change]").evaluate("e => e.closest('details').open = true")
+    page.locator("#content .loading:visible, #content [aria-busy=true]:visible").first.wait_for(state="hidden")
     page.evaluate("document.fonts.ready")
 
 
@@ -136,7 +175,8 @@ def run(client, browser, output):
                     for name, route, selector in paths(data, role):
                         open_screen(page, entry, name, route, selector)
                         for width in (1440, 1280, 768, 390, 320):
-                            page.set_viewport_size({"width": width, "height": 844 if width < 500 else 1024})
+                            height = 515 if name == "compact-chat" else (844 if width < 500 else 1024)
+                            page.set_viewport_size({"width": width, "height": height})
                             page.wait_for_timeout(80)
                             key = f"{label}-{width}-{name}"
                             if name in ("home", "api", "gpu", "supply") or width == (390 if mobile else 1440):

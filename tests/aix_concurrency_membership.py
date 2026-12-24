@@ -9,11 +9,12 @@ from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from aix import identity, procurement
+from aix import identity
 from aix.audit import AuditLog
 from aix.db import engine
 from aix.identity import Membership, create_operator
 from aix.procurement import Order, Quote, RFQ
+from aix.services import quotes as quote_service
 from tests.aix02_authorization import create_company, credentials, issue_quote, login, request, rfq_body
 from tests.aix02_permissions import invite, register
 from tests.aix03_trade import product, upload, verify_statement
@@ -25,7 +26,7 @@ def revoke_before_role_check(client, owner, org, member_id, member_headers, offe
     # Two blocked HTTP handlers leave a connection for the owner's DELETE on the same service.
     at_role_check = Barrier(len(offers) + 1, timeout=10)
     allow_role_check = Event()
-    original = procurement.get_rfq
+    original = quote_service.get_rfq
     rfq_ids = {offer["rfq_id"] for offer in offers}
 
     def gated_rfq(db, user, rfq_id, **options):
@@ -44,7 +45,7 @@ def revoke_before_role_check(client, owner, org, member_id, member_headers, offe
             "status": response.status_code, "latency_ms": round((ended - started) * 1000, 3),
         }
 
-    with patch.object(procurement, "get_rfq", gated_rfq), ThreadPoolExecutor(max_workers=len(offers)) as threads:
+    with patch.object(quote_service, "get_rfq", gated_rfq), ThreadPoolExecutor(max_workers=len(offers)) as threads:
         started = monotonic()
         attempts = [threads.submit(accept, offer) for offer in offers]
         try:
@@ -171,7 +172,7 @@ def membership_midflight_observation(client, workers: int = 2) -> dict:
     resume_accept = Event()
     revoke_transaction_started = Event()
     pids = {}
-    original = procurement.get_published_product
+    original = quote_service.get_published_product
     original_identity_role = identity.require_role
 
     def after_role_read(db, product_id, *, lock=False):
@@ -191,7 +192,7 @@ def membership_midflight_observation(client, workers: int = 2) -> dict:
     def revoke():
         return client.delete(f"/api/v1/organizations/{company}/members/{member_id}", headers=owner, timeout=30)
 
-    with (patch.object(procurement, "get_published_product", after_role_read),
+    with (patch.object(quote_service, "get_published_product", after_role_read),
           patch.object(identity, "require_role", before_revoke_lock), ThreadPoolExecutor(max_workers=2) as threads):
         pending_accept = threads.submit(client.post, f"/api/v1/quotes/{offer['id']}/accept", headers=member, timeout=30)
         blockers = []

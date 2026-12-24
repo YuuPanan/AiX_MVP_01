@@ -94,7 +94,7 @@ def grant_runtime(pg_bin, database):
            "-f", str(ROOT / "ops" / "grant-runtime.sql"))
 
 
-def fingerprints(database, *, tables=None, audit_max=None, legacy_products=False):
+def fingerprints(database, *, tables=None, audit_max=None, legacy_products=False, legacy_users=False):
     engine = create_engine(database, hide_parameters=True)
     try:
         with engine.connect().execution_options(isolation_level="REPEATABLE READ") as connection:
@@ -109,6 +109,8 @@ def fingerprints(database, *, tables=None, audit_max=None, legacy_products=False
                 name = connection.dialect.identifier_preparer.quote_identifier(table)
                 where = "WHERE v.id <= :audit_max" if table == "audit_logs" and audit_max is not None else ""
                 record = "to_jsonb(v) - 'paused_at'" if legacy_products and table == "products" else "to_jsonb(v)"
+                if legacy_users and table == "users":
+                    record = "to_jsonb(v) - 'operator_duty'"
                 digest, count = sha256(), 0
                 for row in connection.scalars(text(
                     f'SELECT ({record})::text FROM public.{name} AS v {where} ORDER BY ({record})::text COLLATE "C"'

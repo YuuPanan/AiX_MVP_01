@@ -12,6 +12,7 @@ from tests.aix_workspace_browser import main, sign_in, expect
 def seed_market(client):
     data = setup(client)
     org, seller = create_company(client, data.operator, "Atlas catalog · QA")
+    data.model_seller = seller
     data.models = listings(client, org, seller, data.operator, "QA")
     data.gpus = request(client, "GET", "/market/offers?market=COMPUTE", data.buyer).json()["items"]
     # Coarse synthetic regions, including a pair close enough to overlap on a small screen.

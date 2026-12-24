@@ -2,6 +2,8 @@
 
 从发布工作树启动 Web 和同源 SVG 工作台。迁移、备份和恢复由独立的数据库管理进程执行。试点和沙箱分别配置 PostgreSQL、登录角色和密钥。
 
+当前版本为 `0022`。升级与回退先读[受控试点与商用核验](AIX-受控试点与商用核验.md)。下方 `0016` 及早期回退记录仅供追溯。
+
 ## 本地启动
 
 以下命令从仓库根目录运行，需要 PowerShell 7.2+、Python 3.12+、uv 和 Docker。首次准备本机 Compose 或复用本机数据卷时，在单独窗口输入该实例原有的数据库拥有者密码。首次使用的新卷可以设置新密码。
@@ -48,23 +50,26 @@ $env:AIX_ENV = 'pilot'
 $env:DATABASE_URL_FILE = 'E:\aix-pilot-private\aix-runtime-dsn'
 $env:AIX_TOKEN_PROVIDER_KEY_FILE = 'E:\aix-pilot-private\aix-model-key'
 $env:AIX_CLAMD_PORT = '13310'
-uv run --locked python -m aix operator operator@example.com
+uv run --locked python -m aix operator operator@example.com --duty operations
+uv run --locked python -m aix operator finance@example.com --duty finance
+uv run --locked python -m aix preflight
 uv run --locked python -m aix serve --port 8765
 ```
 
-首次创建运营账号时在终端交互输入密码，后续直接启动 Web。用户通过工作台注册。启动校验试点环境、专用库与运行角色、Alembic 版本、授权模型配置和文件扫描器。沙箱配置、数据库角色或样例模型配置会使检查失败。模型启动检查只校验本地配置。已有本机 ClamAV 时可使用其 `AIX_CLAMD_PORT`，或以 `AIX_CLAMSCAN` 指定可执行文件。 [SVG 工作台](http://127.0.0.1:8765/)
+首次分别创建运营和平台财务账号并交互输入密码，后续直接启动 Web。本地源码和合成配置的预检会提示阻断项，切勿据此开放交易。用户通过工作台注册。启动校验试点环境、专用库与运行角色、Alembic 版本、授权模型配置和文件扫描器。仅开 GPU 可设置 `AIX_MARKET_MODE=compute` 并省略模型配置。合成模型或预置占位配置不能验收为可商用。模型启动检查只校验本地配置。已有本机 ClamAV 时可使用其 `AIX_CLAMD_PORT`，或以 `AIX_CLAMSCAN` 指定可执行文件。 [SVG 工作台](http://127.0.0.1:8765/)
 
 ## 暂停与恢复
 
 | 范围 | 运营工作台入口 | 影响 |
 | --- | --- | --- |
 | 试点接单 | 「待办 → 试点接单」 | 可浏览目录。暂停期间阻止新询价、报价、接报价、履约启动、新交付、GPU 开通和模型调用，隐藏受影响的付款指引。 |
+| 单个市场 | 「待办」里的市场接单控制 | 暂停指定市场新业务，不影响另一市场。仍受全局开关和部署配置限制。 |
 | 单个供应商 | 「供给 → 查看审核资料 → 供应商凭证」 | 暂停该供应商的公开商品和新交易，保留已归档业务记录。恢复仍按供应审核流程检查。 |
 | 单个商品 | 「供给 → 查看审核资料 → 供应商品 → 商品交易」 | 对已发布商品暂停目录与新交易。恢复后继续受供应商状态、商品授权和试点接单状态约束。 |
 
 各入口须填写操作原因，服务端校验运营权限并记录审核或暂停事件。暂停后仍可查看历史订单和账单，验收已交付订单并处理回单、争议、退款及待复核用量。暂停影响叠加，恢复后从目录和原交易详情分别核对状态。
 
-运营接口为 `GET /api/v1/admin/intake`、`PATCH /api/v1/admin/intake`、`POST /api/v1/admin/suppliers/{supplier_id}/review` 和 `PATCH /api/v1/admin/products/{product_id}/pause`。接单与商品接口提交 `paused` 和 `reason`，供应商审核提交 `decision` 和 `reason`。
+分市场接口为 `GET /api/v1/admin/intake/markets` 和 `PATCH /api/v1/admin/intake/markets/{market}`，保存时带上读取时的 `expected_updated_at`。其他运营接口为 `GET /api/v1/admin/intake`、`PATCH /api/v1/admin/intake`、`POST /api/v1/admin/suppliers/{supplier_id}/review` 和 `PATCH /api/v1/admin/products/{product_id}/pause`。接单与商品接口提交 `paused` 和 `reason`，供应商审核提交 `decision` 和 `reason`。
 
 ## 监控与审计
 

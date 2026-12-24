@@ -79,6 +79,20 @@ def run(client, browser, output):
                 if lang == "en":
                     check_labels(page)
                 page.screenshot(path=output / f"{label}-image-{lang}.png")
+                if mobile:
+                    session = page.evaluate("sessionStorage.getItem('aix.token')")
+                    writes = []
+                    page.on("request", lambda r: writes.append(r.method) if r.method not in ("GET", "HEAD") else None)
+                    page.get_by_role("link", name=labels["delivery.desktop_link"], exact=True).click()
+                    page.wait_for_url(base + "/#orders/" + order["id"], timeout=4500)
+                    expect(page.get_by_label(labels["image.prompt"])).to_be_visible()
+                    assert page.evaluate("sessionStorage.getItem('aix.token')") == session and not writes
+                    assert len(page.context.pages) == 1
+                    page.screenshot(path=output / f"main-order-{lang}.png")
+                    page.go_back()
+                    expect(page.get_by_text(labels["delivery.desktop_image"], exact=True)).to_be_visible()
+                    assert page.url == entry + "#orders/" + order["id"] and not writes
+                    print("PASS mobile opens the same desktop order, returns without a write", lang)
                 page.context.close()
                 print("PASS", label, lang, "image model", flush=True)
         assert upstream.calls["synthetic-success"] == 1

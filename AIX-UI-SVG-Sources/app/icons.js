@@ -35,3 +35,5 @@ const paths = {
 export function glyph(name) {
   return `<svg class="aix-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false" aria-hidden="true">${paths[name]}</svg>`;
 }
+
+export const marketIcon = kind => `<span class="market-symbol ${kind === "COMPUTE" ? "rack" : "layers"}" aria-hidden="true"><i></i><i></i><i></i><b></b></span>`;

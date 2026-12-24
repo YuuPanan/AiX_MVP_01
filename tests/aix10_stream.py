@@ -22,6 +22,7 @@ from aix.audit import AuditLog
 from aix.db import engine
 from aix.identity import create_operator
 from aix.main import app
+from aix.settings import WEB_LOOP
 from aix.token import USAGE_ID_HEADER, Usage
 from tests.aix02_authorization import create_company, credentials, funded_order, issue_quote, login, request
 from tests.aix03_trade import mock_provider, product, verify_statement
@@ -103,7 +104,7 @@ def local_web():
         port = listener.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, lifespan="on",
-                                           access_log=False, proxy_headers=False))
+                                           access_log=False, proxy_headers=False, loop=WEB_LOOP))
     worker = Thread(target=server.run, daemon=True)
     worker.start()
     try:

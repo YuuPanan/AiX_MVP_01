@@ -14,12 +14,13 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.types import Receive, Scope, Send
 
+from .adapters.provider import ProviderConfig
 from .db import engine
-from .identity import User
-from .token import (
-    USAGE_ID_HEADER, Message, ProviderConfig, ProviderUsage, Reference, ReviewReason, UsageView,
-    response_identifier, settle_provider_call,
+from .domain.usage import (
+    Message, ProviderUsage, Reference, response_identifier, ReviewReason, USAGE_ID_HEADER, UsageView,
 )
+from .models import User
+from .services.usage import settle_provider_call
 
 
 MAX_STREAM_SECONDS = 45

@@ -93,6 +93,39 @@ def switch(page, language):
     expect(page.locator("html")).to_have_attribute("lang", language)
 
 
+def check_request_filters(page, entry, output):
+    page.goto(entry + "#rfqs")
+    results = page.locator("[data-inquiries]")
+    expect(results.locator(".request-card").first).to_be_visible()
+    buttons = page.locator("[data-state-filter]")
+    submitted = buttons.locator('[data-quick-state="SUBMITTED"]')
+    quoted = buttons.locator('[data-quick-state="QUOTED"]')
+    delayed = []
+    for status in (200, 503):
+        page.route("**/rfqs?*state=QUOTED*", lambda route: delayed.append(route), times=1)
+        with page.expect_request("**/rfqs?*state=QUOTED*"):
+            quoted.click()
+        with page.expect_response("**/rfqs?*state=SUBMITTED*", timeout=5000) as latest:
+            submitted.click()
+        assert latest.value.ok
+        expect(results.locator('[data-state="SUBMITTED"]').first).to_be_visible()
+        with page.expect_response("**/rfqs?*state=QUOTED*"):
+            delayed.pop().fulfill(status=status, json=[])
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        expect(results.locator('.status-pill:not([data-state="SUBMITTED"])')).to_have_count(0)
+        expect(results.locator('[data-state="SUBMITTED"]').first).to_be_visible()
+        expect(submitted).to_have_attribute("aria-pressed", "true")
+        expect(page.locator(".form-error:visible")).to_have_count(0)
+    page.route("**/rfqs?*state=SUBMITTED*", lambda route: route.fulfill(status=503, json={}), times=1)
+    submitted.click()
+    expect(results.locator('[role="alert"]')).to_be_visible()
+    results.locator("[data-retry]").click()
+    expect(results.locator('[data-state="SUBMITTED"]').first).to_be_visible()
+    expect(results.locator('[role="alert"]')).to_have_count(0)
+    capture(page, output, "supplier-last-filter")
+    print("PASS RFQ filters retain the latest selection after delayed success, failure and manual retry")
+
+
 def check_quote(client, data, page, buyer, entry, output):
     rfq = request(client, "POST", "/rfqs", data.buyer, status=201, json={
         "organization_id": data.customer, "product_id": data.product, "requirements": "Local handover · 4 × 12 h",
@@ -328,6 +361,25 @@ def check_analytics(client, data, page, entry, output):
         receipts.get_by_role("button", name=currency, exact=True).click()
         expect(receipts.locator("strong")).to_have_text(f"{total:,.2f} {currency}")
     capture(page, output, "AC02-wallet")
+
+    # Finish both asynchronous panels during a click. The shortcut must stay under the pointer.
+    pending = []
+    for path in ("**/supplier-overview", "**/supplier-analytics?*"):
+        page.route(path, lambda route: pending.append(route), times=1)
+    with page.expect_request("**/supplier-overview"), page.expect_request("**/supplier-analytics?*"):
+        page.goto(entry + "#supply")
+    link = page.locator('.dashboard-links a[href="#monitor"]')
+    link.hover()
+    assert len(pending) == 2
+    page.mouse.down()
+    for route in pending:
+        route.continue_()
+    expect(page.locator(".fleet-inventory")).to_be_visible()
+    expect(page.locator("[data-analysis-results]:not([aria-busy])")).to_be_visible()
+    page.mouse.up()
+    expect(page).to_have_url(entry + "#monitor")
+    expect(page.locator("[data-list]")).to_be_visible()
+
     page.goto(entry + "#supply")
     results = page.locator("[data-analysis-results]")
     period = page.locator("[data-period]")
@@ -613,6 +665,7 @@ def run(client, browser, output):
                 tab.on("console", lambda msg: errors.append(msg.text) if "Missing translation" in msg.text else None)
                 sign_in(tab, entry, account, role)
             page, buyer = (context.pages[0] for context in contexts)
+            check_request_filters(page, entry, directory)
             pending = check_quote(client, data, page, buyer, entry, directory)
             check_monitor(page, entry, directory, data, pending)
             check_gpu_fixture(page, entry, directory, data.opened)

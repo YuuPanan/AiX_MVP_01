@@ -1,13 +1,18 @@
+import { preferences } from "./storage.js";
+import { withDeadline } from "./network.js";
+
 const preference = "aix.language";
 const supported = ["zh-CN", "en"];
-const saved = localStorage.getItem(preference);
+const saved = preferences.getItem(preference);
 export let locale = supported.includes(saved) ? saved : "zh-CN";
 document.documentElement.lang = locale;
 
 async function dictionary(lang) {
-  const response = await fetch(new URL(`./${lang}.json`, import.meta.url));
-  if (!response.ok) throw new Error("Language bundle unavailable");
-  return [lang, await response.json()];
+  return withDeadline(null, 30000, async signal => {
+    const response = await fetch(new URL(`./${lang}.json`, import.meta.url), {signal});
+    if (!response.ok) throw new Error("Language bundle unavailable");
+    return [lang, await response.json()];
+  });
 }
 
 async function loadMessages() {
@@ -73,10 +78,16 @@ export const relativeTime = (value, unit) => msg("@relative", { value, unit });
 export const decimal = value => msg("@decimal", { value: String(value) });
 export const amount = (value, currency) => msg("common.money", { value: decimal(value), currency });
 
+const regions = Object.fromEntries(supported.map(lang => [lang, new Intl.DisplayNames(lang, {type:"region"})]));
+export function countryName(code, lang = locale) {
+  return code === "CN" ? messages[lang]["region.mainland"] : regions[lang].of(code);
+}
+
 function format(template) {
   return template.replace(marker, (_, token) => {
     const [key, data] = token.split("|");
     const params = data ? JSON.parse(decodeURIComponent(data)) : {};
+    if (key === "@region") return countryName(params.code);
     if (key === "@date") return new Intl.DateTimeFormat(locale, dateOptions[params.style]).format(new Date(params.value));
     if (key === "@relative") return new Intl.RelativeTimeFormat(locale).format(params.value, params.unit);
     if (key === "@hours") {
@@ -169,7 +180,7 @@ export function markup(node, source, position = "replace") {
 export function setLanguage(lang) {
   if (!supported.includes(lang) || lang === locale) return;
   locale = lang;
-  localStorage.setItem(preference, lang);
+  preferences.setItem(preference, lang);
   document.documentElement.lang = lang;
   // Never remount forms, replay a request or recreate the session on a language change.
   walk(document, node => {

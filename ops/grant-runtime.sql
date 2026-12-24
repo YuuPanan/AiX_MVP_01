@@ -18,8 +18,10 @@ GRANT SELECT, INSERT, UPDATE ON
 TO :"app_role";
 GRANT DELETE ON auth_sessions, memberships TO :"app_role";
 GRANT SELECT, INSERT ON attachments, audit_logs, rfq_messages, inbox_reads, compute_provisions, compute_sla_events TO :"app_role";
-GRANT SELECT ON alembic_version, pilot_intake TO :"app_role";
-GRANT UPDATE (paused, reason, updated_at) ON pilot_intake TO :"app_role";
+GRANT SELECT ON alembic_version, pilot_intake, market_intake TO :"app_role";
+GRANT SELECT, INSERT ON exception_followups TO :"app_role";
+GRANT UPDATE (owner_id, due_at, next_step, updated_at, version) ON exception_followups TO :"app_role";
+GRANT UPDATE (paused, reason, updated_at) ON pilot_intake, market_intake TO :"app_role";
 GRANT USAGE ON SEQUENCE audit_logs_id_seq, rfq_messages_id_seq TO :"app_role";
 
 COMMIT;

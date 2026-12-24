@@ -11,7 +11,7 @@ from PIL import Image, PngImagePlugin
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aix.attachments import MAX_BYTES, scan_file
+from aix.uploads import MAX_BYTES, scan_file
 from aix.audit import AuditLog
 from aix.db import engine
 from aix.identity import create_operator
@@ -134,7 +134,7 @@ def main():
             uid = request(client, "GET", "/users/me", seller).json()["id"]
             request(client, "DELETE", f"/organizations/{company}/members/{uid}", owner, status=204)
 
-        with patch("aix.attachments.scan_file", revoke_during_scan):
+        with patch("aix.uploads.scan_file", revoke_during_scan):
             upload(png, 404)
         assert read() == old
         pause = "/admin" + product + "/pause"

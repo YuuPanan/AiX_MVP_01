@@ -1,8 +1,11 @@
 import { msg, errorText, markup, setLabel, setText, dateText, decimal, amount } from "./i18n.js";
-import { bindEstimate, fixedDigits, mobileProduct, price, quoteCents, showCover } from "./mobile-trade.js";
-import { renderMarket } from "./market.js";
-import { detailFacts, useRentalWindow } from "./listing.js";
-import { buyerName, quoteBreakdown, usageUnits as units } from "./orders.js";
+import { bindEstimate, fixedDigits, price, quoteCents, usageUnits as units } from "./pricing.js";
+import { mobileProduct } from "./mobile-trade.js";
+import { showCover } from "./product-ui.js";
+import { marketIcon } from "./icons.js";
+import { restriction, eligibilityNote, productPath, requiredRegion, selectedConditions } from "./regions.js";
+import { bindContact, detailFacts, useRentalWindow } from "./listing.js";
+import { buyerName, quoteBreakdown } from "./order-ui.js";
 import { buyerAvatar, markRead, renderInbox, watchMessages } from "./notifications.js";
 import { bindStatusFilters, statusFilters, supplierIcon } from "./supplier-ui.js";
 
@@ -42,12 +45,22 @@ function isoTime(value) {
   return date.toISOString();
 }
 
-async function optionalProduct(ctx, id) {
+async function optionalProduct(ctx, id, required) {
   try {
-    return await ctx.api(`/products/${itemId(id)}`);
+    return await ctx.api(`/products/${itemId(id)}` + (required ? "?required_deployment_country=" + encodeURIComponent(required) : ""));
   } catch (error) {
     if (error.status !== 404) throw error;
     return null;
+  }
+}
+
+function requestPicture(ctx, product) {
+  return `<span class="request-picture">${product ? marketIcon(product.market) : ctx.navigationIcon("rfqs")}</span>`;
+}
+
+function requestCover(element, product) {
+  if (product?.has_cover && product.status === "PUBLISHED" && !product.paused_at) {
+    showCover(element.querySelector(".market-symbol"), product);
   }
 }
 
@@ -72,14 +85,6 @@ function bindPager(ctx, panel, handler) {
     await handler(Number(current.dataset.offset));
     panel.scrollIntoView({ block: "start" });
   });
-}
-
-function productSpec(product) {
-  const spec = product.specification;
-  return product.market === "COMPUTE" ? [
-    [msg("product.gpu_model"), spec.gpu_model], [msg("product.gpu_specs"), msg("product.gpu_summary", { count: spec.gpu_count, memory: spec.vram_gb })],
-    [msg("product.physical_region"), spec.physical_region],
-  ] : [[spec.api_type === "IMAGE" ? msg("product.image_model") : msg("product.model"), spec.model], [msg("product.version"), spec.model_version]];
 }
 
 async function renderTrust(ctx, panel, productId) {
@@ -111,24 +116,25 @@ async function renderTrust(ctx, panel, productId) {
 async function renderProduct(ctx, id) {
   const escape = ctx.escape;
   const { panel } = ctx.mount({
-    title: msg("product.details"), back: "#" + (ctx.marketSearch.returnTo ?? "market"), backLabel: msg("product.back"),
+    title: msg("product.details"), ...ctx.productBack,
   });
-  const product = await ctx.api(`/products/${itemId(id)}`);
+  const product = await ctx.api(productPath(ctx,id));
   const profile = await ctx.api(`/suppliers/${itemId(product.supplier_id)}/public-profile`);
-  const spec = [...productSpec(product), [msg("product.region"), product.service_region]];
   const scheduled = product.market === "COMPUTE" && product.unit === "GPU_HOUR";
   const step = discrete.has(product.unit) ? "1" : "0.001";
   const blocked = product.paused_at || product.status === "DRAFT"
-    ? msg("error.listing_unavailable") : ctx.purchaseBlocked;
+    ? msg("error.listing_unavailable") : restriction(product) || ctx.purchaseBlocked;
   markup(panel, `<section class="stack product-detail">
     <figure class="product-hero"><img src="/mobile/assets/product.jpg" alt="${msg("product.illustration")}"></figure>
     <h2>${escape(product.name)}</h2>
     <p class="product-cost"><strong>${escape(money(product.unit_price, product.currency))}</strong> / ${escape(units[product.unit] ?? product.unit)}</p>
-    <p>${escape(profile.name)}${profile.verified ? ` ${msg("product.authorized")}` : ""}</p>
-    <dl>${spec.map(([label, value]) => `<div><dt>${label}</dt><dd>${escape(value ?? "—")}</dd></div>`).join("")}</dl>
-    <section data-listing-facts></section>
+    <p><a data-seller href="#market/suppliers/${itemId(product.supplier_id)}">${escape(profile.name)}</a>${profile.verified ? ` ${msg("product.authorized")}` : ""}</p>
+    ${eligibilityNote(product)}<section data-listing-facts></section>
+    <div class="item-actions">
+    <button type="button" class="secondary" data-contact>${msg("vendor.contact")}</button>
     ${!blocked ? `<details class="inquiry-details"><summary>${msg("rfq.create")}</summary><form class="stack" data-rfq>
       <p data-procurement-subject>${msg("rfq.buyer", { name: ctx.organizationName })}</p>
+      ${requiredRegion(selectedConditions(ctx,id).required_deployment_country)}
       ${scheduled ? `
         <label>${msg("product.count")}<input type="number" name="gpu_count" min="1" max="10000" value="${escape(product.specification.gpu_count)}" required></label>
         <label>${msg("rfq.hours")}<input type="number" name="duration_hours" min="1" max="2160" value="24" required></label>
@@ -139,16 +145,28 @@ async function renderProduct(ctx, id) {
       <label>${msg("rfq.requirements")}<textarea name="requirements" maxlength="3000" ${scheduled ? "" : "required"}></textarea></label>
       <button type="submit" class="primary">${msg("rfq.send")}</button>
     </form></details>` : `<button type="button" class="primary" data-blocked-inquiry>${msg("rfq.create")}</button>`}
+    </div>
     <details class="record" data-trust><summary>${msg("trust.profile")}</summary>
       <div class="stack" data-trust-content><p role="status">${msg("trust.loading")}</p></div>
     </details>
   </section>`, "beforeend");
 
   const hero = panel.querySelector(".product-hero");
-  void detailFacts(ctx, product, panel);
   showCover(hero.querySelector("img"), product);
   panel.querySelector("[data-blocked-inquiry]")?.addEventListener("click", () => ctx.showPurchaseIssue(blocked));
   const form = panel.querySelector("[data-rfq]");
+  bindContact(ctx,panel,product.supplier_id,id,() => {
+    if (blocked) return ctx.showPurchaseIssue(blocked);
+    form.closest("details").open = true;
+    ctx.notify(msg("vendor.first_item"));
+    form.elements.requirements.focus();
+  });
+  await detailFacts(ctx, product, panel, units[product.unit] ?? product.unit);
+  if (!ctx.current()) return;
+  if (form && location.hash.endsWith("/quote")) {
+    form.closest("details").open = true;
+    form.scrollIntoView({block: "center"});
+  }
   if (scheduled) useRentalWindow(ctx, form);
   if (form) bindEstimate(form, product, scheduled);
   if (form) ctx.bind(form, async (fields) => {
@@ -202,6 +220,21 @@ async function renderRfqList(ctx, route, system = false) {
   let loadVersion = 0;
   async function load(state, offset = 0, rfqId = "") {
     const version = ++loadVersion;
+    results.setAttribute("aria-busy", "true");
+    if (requests && !rfqId) results.replaceChildren();
+    try {
+      await renderRows(version, state, offset, rfqId);
+    } catch (error) {
+      if (!ctx.current() || version !== loadVersion) return;
+      if (!requests || rfqId) throw error;
+      markup(results, `<p role="alert" class="form-error">${escape(errorText(error))}</p>
+        <button type="button" class="secondary" data-retry>${msg("workspace.retry")}</button>`);
+      results.querySelector("[data-retry]").onclick = () => load(state, offset);
+    } finally {
+      if (version === loadVersion) results.removeAttribute("aria-busy");
+    }
+  }
+  async function renderRows(version, state, offset, rfqId) {
     let items;
     if (rfqId) {
       const rfq = await ctx.api(ctx.scoped(`/rfqs/${itemId(rfqId)}`)).catch((error) => {
@@ -213,6 +246,7 @@ async function renderRfqList(ctx, route, system = false) {
       const params = { limit: pageSize + 1, offset, ...(state && { state }) };
       items = await ctx.api(ctx.scoped("/rfqs", params));
     }
+    if (!ctx.current() || version !== loadVersion) return;
     const count = items.length;
     items = items.slice(0, pageSize);
     const products = await Promise.all([...new Set(items.map((rfq) => rfq.product_id))].map(async (id) => [id, await optionalProduct(ctx, id)]));
@@ -227,11 +261,11 @@ async function renderRfqList(ctx, route, system = false) {
         const unit = units[product?.unit] ?? (rfq.compute_schedule ? msg("unit.gpu_hour") : "");
         return `<article class="record request-card">
           <a href="#${route}/${itemId(rfq.id)}">
-            ${supplierIcon("quote")}
+            ${requestPicture(ctx, product)}
             <div><h2>${escape(product?.name ?? msg("rfq.reference", { id: rfq.id.slice(0, 8) }))}</h2>
               <span>${rfq.compute_schedule ? msg("rfq.schedule", { count: rfq.compute_schedule.gpu_count, hours: rfq.compute_schedule.duration_hours })
                 : `${decimal(price(rfq.quantity))} ${escape(unit)}`}</span>
-              <small>${escape(rfq.id.slice(0, 8).toUpperCase())} · ${time(rfq.created_at)}</small>
+              <small>${escape(rfq.id.slice(0, 8).toUpperCase())} <time datetime="${escape(rfq.created_at)}">${time(rfq.created_at)}</time></small>
             </div>
             <span class="status-pill" data-state="${escape(rfq.state)}">${escape(rfqStates[rfq.state] ?? rfq.state)}</span>
           </a></article>`;
@@ -244,6 +278,7 @@ async function renderRfqList(ctx, route, system = false) {
       </article>`;
     }).join("") || `<p>${messages ? msg("rfq.no_messages") : quotes ? msg("rfq.no_quotes") : msg("rfq.empty")}</p>`}
     ${rfqId ? "" : pager(offset, count)}`);
+    results.querySelectorAll(".request-picture").forEach((el,i) => requestCover(el, byId.get(items[i].product_id)));
     if (!rfqId) bindPager(ctx, results, (next) => load(activeState, next));
   }
   const form = panel.querySelector("[data-state-filter]");
@@ -269,8 +304,8 @@ async function renderRfqList(ctx, route, system = false) {
       if (cancel.disabled) event.preventDefault();
     });
     dialog.addEventListener("close", () => trigger.focus());
-    ctx.bind(form, ({ state }) => load(state));
-    if (requests) bindStatusFilters(form, () => form.requestSubmit());
+    if (requests) bindStatusFilters(form, state => load(state));
+    else ctx.bind(form, ({ state }) => load(state));
     ctx.bind(query, async ({ rfq_id }) => {
       const id = rfq_id.trim();
       if (!id) throw new Error(msg("rfq.id_required"));
@@ -290,15 +325,16 @@ function rfqSummary(ctx, rfq, product, quotes) {
   const escape = ctx.escape;
   const name = product?.name ?? quotes[0]?.snapshot.name ?? msg("rfq.reference", { id: rfq.id.slice(0, 8) });
   const schedule = rfq.compute_schedule;
+  const required = requiredRegion(rfq.required_deployment_country);
   if (ctx.role === "supplier") {
     const unit = units[product?.unit ?? quotes[0]?.snapshot.unit] ?? (schedule ? msg("unit.gpu_hour") : "");
     return `<section class="request-summary">
-      <div class="request-title">${supplierIcon("request")}<div>
+      <div class="request-title">${requestPicture(ctx, product)}<div>
         <h2>${escape(name)}</h2><p>${msg("rfq.quantity", { quantity: decimal(price(rfq.quantity)), unit })}</p>
         <strong>${escape(rfqStates[rfq.state] ?? rfq.state)}</strong>
       </div></div>
       <h3>${msg("rfq.requirements")}</h3>
-      <div class="request-requirements">
+      <div class="request-requirements">${required}
         ${schedule ? `<p>${msg("rfq.schedule", { count: schedule.gpu_count, hours: schedule.duration_hours })}<br>
           ${msg("time.range", { start: time(schedule.starts_at), end: time(schedule.ends_at) })}</p>` : ""}
         ${rfq.requirements ? `<p>${escape(rfq.requirements)}</p>` : ""}
@@ -308,7 +344,7 @@ function rfqSummary(ctx, rfq, product, quotes) {
   }
   return `<section class="record stack">
     <h2>${escape(name)}</h2><p>${escape(rfqStates[rfq.state] ?? rfq.state)}</p>
-    <p class="muted">${msg("rfq.id")} <code>${escape(rfq.id)}</code></p>
+    <p class="muted">${msg("rfq.id")} <code>${escape(rfq.id)}</code></p>${required}
     <p>${msg("rfq.quantity", { quantity: decimal(rfq.quantity), unit: units[product?.unit ?? quotes[0]?.snapshot.unit] ?? (schedule ? msg("unit.gpu_hour") : "") })}</p>
     ${schedule ? `<p>${msg("rfq.schedule", { count: schedule.gpu_count, hours: schedule.duration_hours })}<br>
       ${msg("time.range", { start: time(schedule.starts_at), end: time(schedule.ends_at) })}</p>` : ""}
@@ -324,7 +360,7 @@ async function renderRfq(ctx, id, route) {
     back: `#${route}`, backLabel: route === "quotes" ? msg("quote.back") : msg("quote.back_rfqs"),
   });
   const rfq = await ctx.api(ctx.scoped(path));
-  const [quotes, product] = await Promise.all([ctx.api(ctx.scoped(`${path}/quotes`)), optionalProduct(ctx, rfq.product_id)]);
+  const [quotes, product] = await Promise.all([ctx.api(ctx.scoped(`${path}/quotes`)), optionalProduct(ctx, rfq.product_id, rfq.required_deployment_country)]);
   const canQuote = ctx.role === "operator" || (ctx.role === "supplier" && ctx.organizationId === rfq.supplier_organization_id);
   const canAccept = ctx.role === "buyer" && ctx.organizationId === rfq.buyer_organization_id && rfq.state === "QUOTED";
   let matchingOrder;
@@ -342,11 +378,14 @@ async function renderRfq(ctx, id, route) {
         let unavailable = "";
         if (rfq.state === "QUOTED" && quote.state === "SENT") {
           if (!product) unavailable = msg("quote.unavailable");
-          else if (product.version !== quote.snapshot.product_version) unavailable = msg("error.product_changed");
+          else if (restriction(product)) unavailable = restriction(product);
+          else if (product.version !== quote.snapshot.product_version ||
+            (canAccept && (product.eligibility?.deployment_country ?? null) !== (quote.snapshot.deployment_country ?? null)))
+            unavailable = msg("error.product_changed");
           else if (Date.parse(quote.expires_at) <= Date.now()) unavailable = msg("quote.expired");
         }
         return `<article class="record stack">
-        <h3>${escape(money(quote.amount, quote.snapshot.currency))}</h3>
+        <h3>${escape(amount(quote.amount, quote.snapshot.currency))}</h3>
         <p>${escape(money(quote.snapshot.unit_price, quote.snapshot.currency))} / ${escape(units[quote.snapshot.unit] ?? quote.snapshot.unit)}</p>
         ${quoteBreakdown(quote.snapshot, quote.id, escape)}
         <p>${escape(quote.snapshot.terms)}</p>
@@ -360,7 +399,8 @@ async function renderRfq(ctx, id, route) {
       }).join("") || (canQuote ? `<p>${msg("quote.none_sent")}</p>` : `<p>${msg("quote.pending")}</p>`)}
       ${rfq.state === "ACCEPTED" ? `<a href="#orders${matchingOrder ? "/" + itemId(matchingOrder.id) : ""}" class="secondary">${msg("quote.order")}</a>` : ""}
     </section>
-    ${canQuote && product && ["SUBMITTED", "QUOTED"].includes(rfq.state) ? `<section class="record stack quote-editor"><h2>${msg("quote.prepare")}</h2>
+    ${canQuote && product && restriction(product) && ["SUBMITTED", "QUOTED"].includes(rfq.state) ? eligibilityNote(product) : ""}
+    ${canQuote && product && !restriction(product) && ["SUBMITTED", "QUOTED"].includes(rfq.state) ? `<section class="record stack quote-editor"><h2>${msg("quote.prepare")}</h2>
       <form class="stack" data-quote>
         <label>${msg("quote.price", { currency: product.currency })}<input name="unit_price" type="number" min="0.00000001" step="any" value="${escape(product.unit_price)}" required></label>
         <div class="fee-editor">
@@ -384,6 +424,7 @@ async function renderRfq(ctx, id, route) {
       <button type="submit" class="secondary">${msg("quote.decline")}</button>
     </form></details>` : ""}
   </div>`, "beforeend");
+  if (ctx.role === "supplier") requestCover(panel.querySelector(".request-picture"), product);
   const refreshQuotes = () => {
     ctx.notify("");
     return ctx.refresh();
@@ -656,7 +697,6 @@ async function renderThread(ctx, id) {
 }
 
 export function renderTrade(ctx, page, id) {
-  if (page === "market") return renderMarket(ctx, id);
   if (ctx.mobile) {
     if (page === "product" && id) return mobileProduct(ctx, id, location.hash.split("/")[2] === "quote", renderTrust);
   }

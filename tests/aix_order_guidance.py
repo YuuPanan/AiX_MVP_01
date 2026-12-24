@@ -8,8 +8,7 @@ if os.environ.get("AIX_QA_BROWSER_DEPS"):
     sys.path.insert(0, os.environ["AIX_QA_BROWSER_DEPS"])
 from playwright.sync_api import sync_playwright
 
-source = Path(__file__).resolve().parents[1] / "AIX-UI-SVG-Sources"
-app = source / "app"
+app = Path(__file__).resolve().parents[1] / "AIX-UI-SVG-Sources/app"
 
 
 def check(browser):
@@ -17,24 +16,23 @@ def check(browser):
     page.route("**/*", lambda route: route.abort())
     page.route("http://127.0.0.1/", lambda route: route.fulfill(
         content_type="text/html", body='<main class="board-body"></main>'))
-    for module in ("orders.js", "supplier-ui.js", "i18n.js", "zh-CN.json", "en.json"):
+    for module in ("orders.js", "order-ui.js", "product-ui.js", "pricing.js", "supplier-ui.js",
+                   "icons.js", "network.js", "storage.js", "i18n.js", "zh-CN.json", "en.json"):
         page.route(f"http://127.0.0.1/{module}", lambda route: route.fulfill(
             content_type="application/json" if route.request.url.endswith(".json") else "text/javascript",
             path=app / route.request.url.rsplit("/", 1)[-1]))
     page.goto("http://127.0.0.1/")
     page.add_style_tag(path=app / "source.css")
-    page.evaluate("""async art => {
+    page.evaluate("""async () => {
         const {renderOrders} = await import("/orders.js");
         const panel = document.querySelector("main");
         window.render = async ({state, role, order, receipts = [], usage = [], mobile = false, provision = null,
                                 actorRole, organizationId, list, attachments = []}) => {
             const ctx = {
-                role, actorRole, mobile, organizationId: organizationId ?? (role === "supplier" ? "vendor" : "client"),
+                role, actorRole, mobile, opsState: {}, organizationId: organizationId ?? (role === "supplier" ? "vendor" : "client"),
                 supplierView: {}, viewSignal: new AbortController().signal, current: () => true,
                 modelAttempts: new Map(), escape: String, scoped: path => path, bind() {},
-                mount: file => ({
-                    panel, svg: new DOMParser().parseFromString(art[file], "image/svg+xml").documentElement
-                }),
+                mount: () => ({panel}),
                 api: path => {
                     if (path === "/orders") return list.map(item => ({...item, created_at: new Date(), snapshot:{name:item.id}}));
                     if (path === "/organizations/client/supplier-orders") {
@@ -62,8 +60,7 @@ def check(browser):
             panel.replaceChildren();
             await renderOrders(ctx, list ? null : "local");
         };
-    }""", {p.relative_to(source).as_posix(): p.read_text("utf-8")
-           for p in [*source.glob("aix_wallet_v2_*.svg"), source / "prototype_screens/prototype_supplier_04_04_my_orders.svg"]})
+    }""")
 
     def view(state, role, hint, section, order=None, **kwargs):
         page.evaluate("fixture => render(fixture)", dict(state=state, role=role, order=order or {}, **kwargs))
@@ -101,7 +98,9 @@ def check(browser):
     assert not page.get_by_role("button", name="提交交付凭证").count()
     image = dict(credit, market="TOKEN_API", snapshot={"name": "图片", "unit": "IMAGE", "specification": {"api_type": "IMAGE"}})
     view("FULFILLING", "buyer", "主站", "当前操作", image, mobile=True)
-    assert page.get_by_role("link", name="打开主站").get_attribute("href") == "/"
+    original = page.get_by_role("link", name="在主站打开本订单", exact=True)
+    assert original.get_attribute("href") == "/#orders/local"
+    assert original.get_attribute("target") is None
     assert not page.get_by_role("button", name="生成图片").count()
     view("FULFILLING", "buyer", "生成图片", "当前操作", image)
     assert page.get_by_role("button", name="生成图片").is_visible()

@@ -14,7 +14,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from aix.db import engine
+from aix.errors import BusinessError
 from aix.identity import create_operator
+from aix.services.usage import settle_provider_call
 from aix.main import app
 from tests.aix02_authorization import authorize, create_company, credentials, funded_order, issue_quote, login, request
 from tests.aix03_trade import queue, verify_statement
@@ -104,7 +106,7 @@ def check_limits(client, order, buyer, upstream):
     print("PASS input caps: per-message chars, total chars, message count and output tokens reject before upstream/usage")
 
 
-def check_overlap(client, order, buyer, upstream):
+def check_overlap(client, order, buyer, upstream, other_order_id):
     key, response_id = str(uuid4()), f"mock-held-{uuid4()}"
     upstream.responses.append(("hold", response_id))
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -117,6 +119,15 @@ def check_overlap(client, order, buyer, upstream):
             assert len(rows) == 1 and rows[0]["status"] == "PENDING" and rows[0]["amount"] is None
             assert repeated.headers["X-AIX-Usage-ID"] == rows[0]["id"]
             assert len(upstream.calls) == 1
+            with Session(engine()) as db:
+                try:
+                    settle_provider_call(db, None, other_order_id, rows[0]["id"], elapsed_ms=0, response_id=None)
+                except BusinessError as error:
+                    assert error.status_code == 404
+                else:
+                    raise AssertionError("The usage service accepted another order's pending call")
+            assert usage(client, order, buyer) == rows
+            print("PASS a mismatched internal settlement leaves pending usage and both orders intact")
         finally:
             upstream.release.set()
         accepted = future.result(timeout=12).json()
@@ -265,7 +276,10 @@ def main():
         operator = login(client, account)
         order, buyer = buy_model(client, operator)
         check_limits(client, order, buyer, upstream)
-        recorded = check_overlap(client, order, buyer, upstream)
+        with patch.dict(environ):
+            other, _ = buy_model(client, operator)
+        assert order["id"] != other["id"]
+        recorded = check_overlap(client, order, buyer, upstream, other["id"])
         check_profile(client, order, buyer, upstream, recorded)
         check_timeout(client, order, buyer, operator, upstream)
         check_tracing(client, order, buyer, operator, upstream, recorded)

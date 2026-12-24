@@ -86,7 +86,7 @@ def review(client, path, operator, *, status=200, decision="APPROVE"):
 
 def confirmation(reference, attachment, amount, currency):
     return {"external_reference": reference, "evidence_ref": attachment["reference"],
-            "amount": str(amount), "currency": currency}
+            "amount": str(amount), "currency": currency, "received_at": datetime.now(UTC).isoformat()}
 
 
 def refund_confirmation(client, path, operator, proof, *, status=200):

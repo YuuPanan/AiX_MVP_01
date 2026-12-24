@@ -1,5 +1,5 @@
 import { amount, decimal, errorText, markup, msg, setText } from "./i18n.js";
-import { usageUnits } from "./orders.js";
+import { usageUnits } from "./pricing.js";
 import { trend } from "./supplier-ui.js";
 
 const metrics = { revenue: msg("analytics.revenue"), orders: msg("analytics.orders"), usage: msg("analytics.usage") };

@@ -1,4 +1,4 @@
-"""Serve the user-supplied SVG workbench alongside the business API."""
+"""Serve the workbench and its runtime assets alongside the business API."""
 
 from pathlib import Path
 
@@ -7,11 +7,13 @@ from fastapi.responses import FileResponse
 
 DESIGN_DIR = Path(__file__).resolve().parent.parent / "AIX-UI-SVG-Sources"
 APP_ASSETS = dict.fromkeys(
-    ("main.js", "i18n.js", "trade.js", "orders.js", "supplier.js", "analytics.js", "monitor.js", "notifications.js"),
+    ("main.js", "network.js", "storage.js", "i18n.js", "trade.js", "orders.js", "supplier.js", "analytics.js", "monitor.js", "notifications.js",
+     "compare.js", "solutions.js", "regions.js", "wallet.js", "operations.js", "region-review.js",
+     "navigation.js", "product-ui.js", "pricing.js", "order-ui.js"),
     "text/javascript",
 )
 APP_ASSETS["source.css"] = "text/css"
-APP_ASSETS["design.css"] = APP_ASSETS["market.css"] = "text/css"
+APP_ASSETS["buyer.css"] = APP_ASSETS["design.css"] = APP_ASSETS["market.css"] = "text/css"
 APP_ASSETS["market.js"] = APP_ASSETS["listing.js"] = "text/javascript"
 APP_ASSETS["icons.js"] = APP_ASSETS["market-search.js"] = "text/javascript"
 APP_ASSETS["land.json"] = "application/json"
@@ -37,29 +39,13 @@ MOBILE_ARTWORK = {
     "minus.svg",
     "plus.svg",
 }
+# Full-screen mockups stay in the design sources, never in the public icon list.
 ARTWORK = {
-    "aix_buyer_region_filtered_marketplace.svg",
     "aix_monitor_icon.svg",
     "aix_monitor_icon_active.svg",
     "aix_notifications_icon.svg",
     "aix_notifications_icon_active.svg",
-    "aix_product_details_reviews_unified.svg",
-    "aix_supplier_messages_unified.svg",
     "aix_supplier_icons.svg",
-    "aix_supplier_buyer_chat_unified.svg",
-    "aix_wallet_v2_01_home.svg",
-    "aix_wallet_v2_03_contract_protection.svg",
-    "aix_wallet_v2_04_protected_payment.svg",
-    "aix_wallet_v2_05_order_control.svg",
-    "aix_wallet_v2_06_acceptance_settlement.svg",
-    "prototype_screens/prototype_quote_01_phone_01_quote_requests.svg",
-    "prototype_screens/prototype_quote_02_phone_02_review_quote.svg",
-    "prototype_screens/prototype_supplier_01_01_supplier_home.svg",
-    "prototype_screens/prototype_supplier_04_04_my_orders.svg",
-    "prototype_screens/prototype_supplier_05_05_order_monitor.svg",
-    "prototype_screens/prototype_supplier_06_06_my_products.svg",
-    "prototype_screens/prototype_supplier_09_09_notifications.svg",
-    "prototype_screens/prototype_supplier_10_10_profile_and_settings.svg",
 }
 PORTAL_HEADERS = {
     "Content-Security-Policy": (

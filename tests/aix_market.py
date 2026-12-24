@@ -31,7 +31,7 @@ def listings(client, org, seller, operator, tag):
                 "rate_unit": rate, "input_price": incoming, "output_price": outgoing}
         sku = request(client, "POST", "/products", seller, status=201, json={
             "supplier_id": supplier, "name": f"Atlas {tag} · {index+1}", "market": "TOKEN_API",
-            "specification": {"model": "Atlas-32B", "model_version": f"v{index+1}", "api_type": "TEXT"},
+            "specification": {"model": "Atlas-32B", "model_version": "v1", "api_type": "TEXT"},
             "unit": "TOKEN", "currency": currency, "unit_price": "0.00000078", "service_region": "SG",
             "market_info": info,
         }).json()

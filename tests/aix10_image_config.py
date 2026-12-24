@@ -7,9 +7,9 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
-from fastapi import HTTPException
 
-from aix.token import image_provider_settings, provider_settings
+from aix.adapters.provider import image_provider_settings, provider_settings
+from aix.errors import BusinessError
 from tests.aix10_second_profiles import expect_rejection, expect_start, settings_with
 from tests.scratch import verify_scratch
 
@@ -78,7 +78,7 @@ def main():
                 for lookup, wrong_modality in ((provider_settings, image_id), (image_provider_settings, product_a)):
                     try:
                         lookup(wrong_modality)
-                    except HTTPException as error:
+                    except BusinessError as error:
                         assert error.status_code == 503
                     else:
                         raise AssertionError("Provider unexpectedly resolved across model types")

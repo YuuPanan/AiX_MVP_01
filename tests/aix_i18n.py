@@ -77,7 +77,7 @@ def main():
             assert not re.search(r"[{}]", re.sub(tokens, "", text)), key
     scripts = "\n".join(p.read_text(encoding="utf-8") for p in UI.glob("*.js"))
     direct = set(re.findall(r"""\b(?:msg|t)\(["']([a-z][\w.]*\w)["']""", scripts))
-    trust = set(re.findall(r'metric\("(\w+)"', (ROOT / "aix/trust.py").read_text(encoding="utf-8")))
+    trust = set(re.findall(r'metric\("(\w+)"', (ROOT / "aix/services/metrics.py").read_text(encoding="utf-8")))
     required = direct | set(DETAIL_CODES.values()) | set(STATUS_CODES.values())
     required.update(f"trust.{kind}.{metric}" for metric in trust for kind in ("definition", "metric"))
     assert not required - en.keys(), required - en.keys()

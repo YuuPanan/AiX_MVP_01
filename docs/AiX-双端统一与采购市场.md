@@ -67,7 +67,9 @@
 
 | 入口 | 代码与请求（接口前缀 `/api/v1`） | 当前行为 |
 |---|---|---|
-| `#market`、`#market/suppliers`、`#market/solutions` | `market.js` 调用 `GET /market/directory`、`GET /market/featured?tab=…` | 导航定位到供应商与方案区。用户选择供应商后带其 ID 进入对应市场。选择行业先看场景简介，再筛选相应市场。仅买方工作区。 |
+| `#market` | `market.js` 调用 `GET /market/directory`、`GET /market/featured?tab=…` | 采购首页。供应商快捷筛选保留对应 ID。“全部供应商”和“更多方案”分别进入以下两页。 |
+| `#market/suppliers` | `market.js` 的 `renderSuppliers` 使用 `GET /market/suppliers`、`GET /market/directory` 与 `GET /market/offers` | 买方供应商列表和报价比较。供应商主页沿用 `#market/suppliers/{id}`。 |
+| `#market/solutions` | `main.js` 直接加载 `solutions.js`，使用 `GET /market/directory` 和两种市场的 `GET /market/offers` | 买方方案对比。行业、模型和用量选择驱动 API 与 GPU 估算，按商品进入详情或询价。 |
 | `#market/api`、`#market/gpu` | `GET /market/offers`，`market=TOKEN_API` 或 `COMPUTE`，返回 `items / total / unmapped` | 共用 `q / service_region / physical_region / currency / unit / supplier_id / industry`，每页 25 项。`q` 搜商品、供应商、模型或 GPU 型号。服务地区为目录值，部署地区和型号可输入。 |
 | `#product/{id}`、移动 `#product/{id}/quote` | `trade.js`、`mobile-trade.js` 和 `listing.js`，沿用 `GET /products/{id}` 及封面、凭证和历史服务指标。 | 对比以 `ids` 重新读取仍可见商品。已撤销或暂停的商品标记不可用。所选时段可订为 0 时明确说明。对比和详情给出报价计算规则。商品详情保留原计费价。选中租期可带到询价，提交仍走 `POST /rfqs`。 |
 | `#supply/{supplier_id}/{product_id}` | `supplier.js` 调用 `PATCH /suppliers/{supplier_id}/products/{product_id}/market-info`，新建草稿沿用 `POST /products`。 | 管理者通过现有组织和商品权限检查。省略字段保留，显式 `null` 清除。操作记入审计。封面沿用 `/suppliers/{id}/products/{product_id}/cover` 上传、扫描、重编码和归属检查。 |

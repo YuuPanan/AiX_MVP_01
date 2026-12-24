@@ -2,27 +2,29 @@
 
 from collections import defaultdict
 from datetime import UTC, timedelta
-from decimal import Decimal
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import AwareDatetime
-from sqlalchemy import Numeric, case, func, literal, select
+from sqlalchemy import and_, exists, func, literal, select
 
-from .audit import AuditLog, audit
-from .catalog import (
-    Currency, Industry, Market, MarketInfo, Name, PriceBound, Product, ProductView,
-    RateUnit, Region, Supplier, SupplierEvidence, filtered_products, published_products,
+from .audit import audit
+from .db import utcnow
+from .dependencies import CurrentUser, DB, PriceBound
+from .domain.catalog import Currency, Industry, Market, MarketInfo, Name, ProductView, RateUnit, Region, RIGHTS_KIND
+from .domain.compute import free_cards
+from .domain.regions import COUNTRIES, RegionCode
+from .models import AuditLog, Order, Organization, Product, Resource, RFQ, Supplier, SupplierEvidence
+from .services.catalog import (
+    filtered_products, managed_product, monthly_estimate, preferred_products, price_group, published_products,
 )
-from .covers import managed_product
-from .db import DB, utcnow
-from .fulfillment import Resource, free_cards, occupied_periods
-from .identity import CurrentUser
-from .procurement import RFQ
+from .services.metrics import compute_metrics, ObservationWindow, token_metrics, WINDOW_DAYS
+from .services.regions import annotate_regions
+from .services.reservations import occupied_periods
 
 router = APIRouter(tags=["Market"])
 Volume = Annotated[int | None, Query(ge=0, le=999_999_999_999_999)]
-Sort = Literal["name", "price_asc", "price_desc", "estimate_asc", "estimate_desc"]
+Sort = Literal["name", "supplier", "price_asc", "price_desc", "estimate_asc", "estimate_desc"]
 
 
 class Offer(ProductView):
@@ -43,18 +45,6 @@ def edit_market_info(supplier_id: str, product_id: str, body: MarketInfo, db: DB
     return product
 
 
-def monthly_estimate(inputs: int, outputs: int):
-    # PostgreSQL NUMERIC handles both sorting and display. A NULL component propagates.
-    info = Product.market_info
-    scale = case(
-        {"MILLION_TOKEN": Decimal("0.000001"), "THOUSAND_TOKEN": Decimal("0.001"), "SINGLE_TOKEN": Decimal(1)},
-        value=info["rate_unit"].as_string(),
-    )
-    incoming = info["input_price"].as_string().cast(Numeric)
-    outgoing = info["output_price"].as_string().cast(Numeric)
-    return func.round((incoming * inputs + outgoing * outputs) * scale, 2)
-
-
 def annotate_capacity(db, rows, start, end, now):
     products = {p.id: p for p in rows}
     if not products:
@@ -68,7 +58,7 @@ def annotate_capacity(db, rows, start, end, now):
                Resource.rights_valid_until, SupplierEvidence.valid_until)
         .join(Product, Product.id == Resource.product_id)
         .join(SupplierEvidence, SupplierEvidence.id == Product.publication_evidence_id)
-        .where(Resource.product_id.in_(products))
+        .where(Resource.product_id.in_(products), Resource.product_version == Product.version)
     )
     eligible = {}
     for asset in assets:
@@ -100,7 +90,7 @@ def offers(
     starts_at: AwareDatetime | None = None, duration_hours: Annotated[int | None, Query(ge=1, le=2160)] = None,
     q: Annotated[str | None, Query(max_length=120)] = None, industry: Industry | None = None,
     supplier_id: Annotated[str | None, Query(max_length=36)] = None,
-    mapped_only: bool = False,
+    mapped_only: bool = False, required_deployment_country: RegionCode | None = None,
     ids: Annotated[str | None, Query(max_length=250)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 25, offset: Annotated[int, Query(ge=0)] = 0,
 ):
@@ -108,6 +98,7 @@ def offers(
         raise HTTPException(403, "Buyer workspace required")
     query = filtered_products(market, service_region, physical_region, gpu_model, currency, unit,
                               min_price, max_price, sort, q)
+    query = preferred_products(query, user)
     if ids is not None:
         query = query.where(Product.id.in_(ids.split(",")))
     if supplier_id:
@@ -149,17 +140,20 @@ def offers(
                 raise HTTPException(422, "Compute schedule exceeds the supported date range") from None
             if starts_at <= now:
                 raise HTTPException(422, "Compute schedule must start in the future")
+    if sort == "supplier":
+        query = query.order_by(Supplier.name, Supplier.id)
     if sort.startswith("estimate_"):
         if currency is None or monthly_input is None or rate_unit is None:
             raise HTTPException(422, "Estimate sorting requires currency, rate basis and both volumes")
         order = estimate.asc() if sort == "estimate_asc" else estimate.desc()
-        query = query.order_by(order.nulls_last())
+        query = query.order_by(*price_group(), order.nulls_last())
     query = query.add_columns(estimate, func.count().over()).order_by(Product.name, Product.id)
     data = db.execute(query.limit(limit).offset(offset)).all()
     total = data[0][2] if data else 0
     if offset and not data:
         total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
     rows = []
+    annotate_regions(db, user, [row[0] for row in data], required_deployment_country)
     for product, cost, _ in data:
         item = Offer.model_validate(product)
         if cost is not None:
@@ -170,11 +164,68 @@ def offers(
     return {"total": total, "items": rows, "unmapped": unmapped}
 
 
+@router.get("/market/suppliers")
+def supplier_cards(
+    db: DB, user: CurrentUser, supplier_id: Annotated[str | None, Query(max_length=36)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=12)] = 3,
+):
+    if user.workspace != "buyer":
+        raise HTTPException(403, "Buyer workspace required")
+    now = utcnow()
+    visible = preferred_products(published_products(now), user)
+    if supplier_id:
+        visible = visible.where(Product.supplier_id == supplier_id)
+    products = visible.with_only_columns(
+        Product.id, Product.supplier_id, Product.version, Product.service_region, Product.has_cover.label("cover"),
+    ).subquery()
+    query = select(
+        Supplier.id, Supplier.name, Supplier.market, Supplier.introduction, Organization.registration_country,
+        func.count().label("products"), func.min(products.c.id).filter(products.c.cover).label("cover_id"),
+        func.array_agg(func.distinct(products.c.service_region)).label("regions"), func.count().over(),
+    ).join(Organization, Organization.id == Supplier.organization_id).join(
+        products, products.c.supplier_id == Supplier.id,
+    ).group_by(Supplier.id, Organization.id).order_by(Supplier.name, Supplier.id)
+    rows = db.execute(query.limit(limit).offset(offset)).all()
+    window = ObservationWindow(start=now - timedelta(days=WINDOW_DAYS), end=now)
+    cards = []
+    for row in rows:
+        # Use the same observation definitions as Trust, scoped to currently public versions.
+        scope = (Order.supplier_id == row.id, exists(select(products.c.id).where(
+            products.c.id == Order.snapshot["product_id"].as_string(),
+            products.c.version == Order.snapshot["product_version"].as_integer(),
+        )))
+        measure = compute_metrics if row.market == "COMPUTE" else token_metrics
+        _, _, metrics = measure(db, scope, window)
+        cards.append({
+            "id": row.id, "name": row.name, "market": row.market,
+            "registration_country": row.registration_country if row.registration_country in COUNTRIES else None,
+            "service_regions": sorted(row.regions), "product_count": row.products, "cover_id": row.cover_id,
+            "evidence": RIGHTS_KIND[row.market], "window_days": WINDOW_DAYS,
+            "metrics": {m.key: m.value for m in metrics},
+        })
+    if supplier_id and cards:
+        cards[0]["introduction"] = rows[0].introduction
+        # Aggregate verified capacity by public location. Never expose resource IDs or evidence references.
+        if cards[0]["market"] == "COMPUTE":
+            pools = select(Resource.physical_region.label("region"), Resource.gpu_model.label("model"),
+                           func.sum(Resource.gpu_count).label("cards")).join(products, and_(
+                               products.c.id == Resource.product_id, products.c.version == Resource.product_version,
+                           )).where(Resource.verified_at.is_not(None), Resource.rights_valid_until > now
+                           ).group_by(Resource.physical_region, Resource.gpu_model).order_by(
+                               Resource.physical_region, Resource.gpu_model)
+            cards[0]["locations"] = [dict(row) for row in db.execute(pools).mappings()]
+        else:
+            region = Product.market_info["deployment_region"].as_string()
+            locations = visible.with_only_columns(region.label("region")).where(region.is_not(None)).distinct()
+            cards[0]["locations"] = [{"region": name} for name in sorted(db.scalars(locations))]
+    return {"items": cards, "total": rows[0][-1] if rows else 0}
+
+
 @router.get("/market/directory")
 def directory(db: DB, user: CurrentUser, market: Market | None = None):
     if user.workspace != "buyer":
         raise HTTPException(403, "Buyer workspace required")
-    visible = published_products()
+    visible = preferred_products(published_products(), user)
     if market:
         visible = visible.where(Product.market == market)
     spec = Product.specification
@@ -190,6 +241,8 @@ def directory(db: DB, user: CurrentUser, market: Market | None = None):
     prices = db.execute(select(base.c.currency, base.c.unit, func.min(base.c.unit_price), func.max(base.c.unit_price))
                         .group_by(base.c.currency, base.c.unit))
     return {
+        "supplier_regions": user.supplier_regions,
+        "deployment_countries": COUNTRIES,
         "suppliers": [{"id": sid, "name": name, "market": kind} for sid, name, kind in vendors],
         "service_regions": sorted({s for s, _, _ in regions if s}),
         "physical_regions": sorted({r for _, r, _ in regions if r}),
@@ -202,7 +255,7 @@ def directory(db: DB, user: CurrentUser, market: Market | None = None):
 def featured(db: DB, user: CurrentUser, tab: Literal["popular", "low", "performance", "latest"]):
     if user.workspace != "buyer":
         raise HTTPException(403, "Buyer workspace required")
-    query = published_products()
+    query = preferred_products(published_products(), user)
     if tab == "popular":
         recent = select(RFQ.product_id, func.count().label("requests")).where(
             RFQ.created_at >= utcnow() - timedelta(days=30)
@@ -216,7 +269,7 @@ def featured(db: DB, user: CurrentUser, tab: Literal["popular", "low", "performa
     else:
         # Rank within comparable groups. Interleave groups by rank, never by raw price across currencies.
         if tab == "low":
-            group = (Product.currency, Product.unit)
+            group = price_group()
             value = Product.unit_price.asc()
         else:
             group = (Product.market,)
@@ -226,4 +279,6 @@ def featured(db: DB, user: CurrentUser, tab: Literal["popular", "low", "performa
             value = capacity.desc()
         rank = func.row_number().over(partition_by=group, order_by=(value, Product.id))
         query = query.order_by(rank, *group)
-    return list(db.scalars(query.order_by(Product.name, Product.id).limit(4)))
+    products = list(db.scalars(query.order_by(Product.name, Product.id).limit(4)))
+    annotate_regions(db, user, products)
+    return products

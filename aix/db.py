@@ -2,9 +2,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from functools import lru_cache
 from os import environ
-from typing import Annotated
 
-from fastapi import Depends
 from sqlalchemy import URL, create_engine, event, make_url, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import ArgumentError
@@ -35,6 +33,24 @@ def database_url() -> URL:
     ):
         raise RuntimeError("DATABASE_URL must select the pilot PostgreSQL database aix with a pilot role")
     return url.set(drivername="postgresql+psycopg")
+
+
+class SchemaMismatch(RuntimeError):
+    pass
+
+
+def verify_schema(db: Connection | Session, expected: str) -> None:
+    # A second Alembic head is a mismatch even if the first row is the expected revision.
+    heads = db.execute(text("SELECT version_num FROM public.alembic_version LIMIT 2")).scalars().all()
+    if heads != [expected]:
+        raise SchemaMismatch("Pilot database must be at the release Alembic revision")
+    controls = db.scalar(text("""
+        SELECT EXISTS (SELECT FROM public.pilot_intake WHERE id = 1 AND paused IS NOT NULL)
+            AND (SELECT count(*) FROM public.market_intake
+                 WHERE market IN ('TOKEN_API', 'COMPUTE') AND paused IS NOT NULL) = 2
+    """))
+    if not controls:
+        raise SchemaMismatch("Pilot intake control is unavailable")
 
 
 def verify_runtime_role(connection: Connection) -> None:
@@ -88,6 +104,3 @@ def engine() -> Engine:
 def database() -> Iterator[Session]:
     with Session(engine()) as session:
         yield session
-
-
-DB = Annotated[Session, Depends(database)]

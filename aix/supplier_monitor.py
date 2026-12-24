@@ -7,19 +7,19 @@ from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 from sqlalchemy import case, func, literal, select, union_all
 
-from .audit import AuditLog
-from .catalog import Product, Supplier, published_products
-from .db import DB, utcnow
-from .fulfillment import (
-    Provision, ProvisionView, Reservation, ReservationView, Resource, SLAEvent, blocking_reservations, reservation_status,
+from .audit import SYSTEM_ACTIONS
+from .db import utcnow
+from .dependencies import CurrentUser, DB
+from .domain.compute import ProvisionView, ReservationView
+from .domain.trade import ComputeScheduleView, ShortText, StatementView
+from .models import (
+    AuditLog, Order, Payment, Product, Provision, Reservation, Resource, RFQ, SLAEvent, Supplier, Usage,
 )
-from .identity import CurrentUser, require_role
-from .messages import SYSTEM_ACTIONS
-from .procurement import (
-    ComputeScheduleView, Order, Payment, RFQ, SELLERS, ShortText, StatementView, order_refunds,
-    pending_receipt_amount, statement,
-)
-from .token import Usage
+from .services.accounts import require_role
+from .services.billing import order_refunds, pending_receipt_amount, statement
+from .services.catalog import published_products
+from .services.orders import SELLERS
+from .services.reservations import blocking_reservations, reservation_status
 
 router = APIRouter(prefix="/organizations/{organization_id}", tags=["Supplier monitor"])
 Category = Literal["ORDERS", "QUOTES", "SYSTEM"]
@@ -79,12 +79,12 @@ def supplier_overview(organization_id: str, db: DB, user: CurrentUser) -> Suppli
         Supplier.organization_id == organization_id,
     ).with_only_columns(Product.id)))
     resources = {}
-    inventory = select(Resource, Product.name).join(Product).join(Supplier).where(
+    inventory = select(Resource, Product.name, Product.version).join(Product).join(Supplier).where(
         Supplier.organization_id == organization_id, Product.market == "COMPUTE",
     ).order_by(Resource.gpu_count.desc(), Product.name, Resource.id)
-    for resource, name in db.execute(inventory):
+    for resource, name, version in db.execute(inventory):
         status = "READY"
-        if resource.verified_at is None:
+        if resource.verified_at is None or resource.product_version != version:
             status = "UNVERIFIED"
         elif resource.rights_valid_until <= now:
             status = "EXPIRED"

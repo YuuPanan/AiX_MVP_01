@@ -3,13 +3,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier, Event
-from time import monotonic
+from time import perf_counter
 from unittest.mock import patch
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aix import catalog
+from aix.services import catalog
 from aix.audit import AuditLog
 from aix.db import engine
 from aix.identity import create_operator
@@ -47,9 +47,9 @@ def report_burst(name, released, responses):
 
 def timed_post(client, call):
     path, headers, body = call
-    start = monotonic()
+    start = perf_counter()
     response = client.post(f"/api/v1{path}", headers=headers, json=body, timeout=24)
-    return response, start, monotonic()
+    return response, start, perf_counter()
 
 
 def assert_trade(client, company, buyer, rfq_id, quotes, accepted, attempts):
@@ -108,7 +108,7 @@ def quote_race(client, workers):
 
         def mark_release():
             nonlocal released
-            released = monotonic()
+            released = perf_counter()
 
         ready = Barrier(workers, action=mark_release, timeout=10)
 

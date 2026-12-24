@@ -14,7 +14,8 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import ProgrammingError, TimeoutError as PoolTimeout
+from sqlalchemy.orm import Session
 
 from tests.aix07_recovery import PROFILE, PYTHON, ROOT, clean_env, read_target
 
@@ -89,9 +90,27 @@ def exercise_web(env, runtime, fixtures, output, provider_key):
             }, ready.text
             index = client.get("/")
             assert index.status_code == 200 and "AIX" in index.text and "Content-Security-Policy" in index.headers
-            artwork = client.get("/source/design/aix_buyer_region_filtered_marketplace.svg")
-            assert artwork.status_code == 200 and artwork.headers["content-type"] == "image/svg+xml"
-            print(f"PASS python -m aix serve --port {port}: workbench, source SVG, liveness and readiness are 200")
+            for script in (ROOT / "AIX-UI-SVG-Sources/app").glob("*.js"):
+                served = client.get(f"/source/app/{script.name}")
+                assert served.status_code == 200 and served.content == script.read_bytes(), script.name
+                assert "javascript" in served.headers["content-type"]
+            # Design boards contain simulated phone controls. Only individual icons belong on the site.
+            design = ROOT / "AIX-UI-SVG-Sources"
+            icons = {"aix_supplier_icons.svg", "aix_monitor_icon.svg", "aix_monitor_icon_active.svg",
+                     "aix_notifications_icon.svg", "aix_notifications_icon_active.svg"}
+            for path in design.rglob("*.svg"):
+                relative = path.relative_to(design).as_posix()
+                if relative.startswith("app/mobile-assets/"):
+                    url = "/mobile/assets/" + path.name
+                else:
+                    url = "/source/design/" + relative
+                    if relative not in icons:
+                        assert client.get(url).status_code == client.head(url).status_code == 404, relative
+                        continue
+                icon = client.get(url)
+                assert icon.status_code == 200 and icon.headers["content-type"] == "image/svg+xml", relative
+                assert icon.content == path.read_bytes() and b"9:41" not in icon.content, relative
+            print(f"PASS python -m aix serve --port {port}: workbench, icons, isolated design boards and readiness")
 
             status_path = "/api/v1/admin/system/status"
             assert client.get(status_path).status_code == 401
@@ -153,6 +172,38 @@ def scanner_unavailable(env):
     print("PASS after startup: scanner failure returns readiness 503 while liveness stays 200")
 
 
+def multiple_revisions(env, owner):
+    """An extra version row must never pass readiness. The synthetic change stays uncommitted."""
+    with patch.dict("os.environ", env, clear=True):
+        from aix.db import database
+        from aix.main import create_app
+
+        app = create_app()
+        engine = create_engine(owner, hide_parameters=True)
+        try:
+            with TestClient(app, raise_server_exceptions=False) as client, engine.connect() as connection, Session(connection) as session:
+                assert connection.scalar(text("SHOW cluster_name")) == "aix_local_regression"
+                assert client.get("/readyz").status_code == 200
+                app.dependency_overrides[database] = lambda: session
+                session.execute(text("INSERT INTO public.alembic_version (version_num) VALUES ('qa_second_head')"))
+                assert session.scalar(text("SELECT count(*) FROM public.alembic_version")) == 2
+                response = client.get("/readyz")
+                assert response.status_code == 503 and response.json()["checks"]["database"] == "unavailable", response.text
+                session.rollback()
+                assert connection.scalar(text("SELECT count(*) FROM public.alembic_version")) == 1
+                with patch.object(session, "execute", side_effect=PoolTimeout("synthetic-pool-timeout")):
+                    for path in ("/readyz", "/healthz"):
+                        result = client.get(path)
+                        assert result.status_code == 503, (path, result.status_code)
+                        assert "synthetic-pool-timeout" not in result.text
+                app.dependency_overrides.clear()
+                assert client.get("/healthz").status_code == 200
+                assert client.get("/readyz").status_code == 200
+        finally:
+            engine.dispose()
+    print("PASS revision and pool failures report 503 without exposing parameters, recovery restores readiness")
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     for flag in ("settings", "fixture", "output-dir"):
@@ -178,10 +229,11 @@ def main():
         start_checks(env, owner, db_secret)
         exercise_web(env, runtime, fixtures, output, provider_key)
         scanner_unavailable(env)
+        multiple_revisions(env, owner)
     finally:
         db_secret.unlink()
         provider_secret.unlink()
-    print("AIX-07 Web and runtime regression: 5 passed, 0 failed, 0 skipped")
+    print("AIX-07 Web and runtime regression: 6 passed, 0 failed, 0 skipped")
 
 
 if __name__ == "__main__":

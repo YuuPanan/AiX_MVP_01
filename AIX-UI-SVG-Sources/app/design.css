@@ -150,3 +150,60 @@ body[data-mode=supplier] .dashboard-caption time { margin-right: 6px; }
   body[data-mode=supplier] .analysis-tabs { flex-basis: 100%; }
   body[data-mode=supplier] .analysis-tabs button { padding-inline: 4px; white-space: normal; }
 }
+
+
+/* Platform operations, shared by the desktop and mobile entry points. */
+.ops-work, .ops-intake, .case-filters, .case-follow, .ops-region {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0;
+}
+:is(.ops-work, .ops-region, .ops-directory) :is(.record, details, form, label, input, select) {
+  min-width: 0; max-width: 100%; overflow-wrap: anywhere;
+}
+:is(.ops-work, .ops-region, .ops-directory) :is(h2, p, small) { margin: 0; overflow-wrap: anywhere; }
+.ops-head strong { color: var(--muted); font-size: var(--small); }
+.ops-intake { grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); align-items: start; gap: 12px; }
+.ops-intake .record, .ops-work [data-checks] { margin: 0; padding: 8px 16px; }
+.ops-intake .record > p[role] { min-height: 44px; display: flex; align-items: center; }
+.ops-work [data-report] { padding-block: 8px; overflow-wrap: anywhere; }
+.ops-work [data-report] ul { margin: 8px 0 0; padding-inline-start: 20px; }
+.ops-region select { text-overflow: ellipsis; }
+.ops-region [data-selection] { display: block; margin-top: 4px; color: var(--muted); font-weight: 500; }
+:is(.ops-work, .ops-region) summary { cursor: pointer; min-height: 44px; padding: 10px 0; font-weight: 650; }
+.ops-intake summary::marker { color: var(--success); }
+.ops-intake [data-state=closed] summary, .case-late { color: var(--danger); }
+.ops-intake [data-state=closed] summary::marker { color: currentColor; }
+.ops-intake details[open] > :not(summary) { margin-bottom: 12px; }
+.case-filters { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.case-filters button {
+  display: grid; align-content: space-between; gap: 6px; text-align: start; min-width: 0;
+  padding: 16px 20px; color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--surface); font-weight: 600; font-size: var(--text); overflow-wrap: anywhere;
+}
+.case-filters button[aria-pressed=true] { background: var(--ink); color: white; border-color: var(--ink); }
+.case-filters button:hover { border-color: var(--accent); }
+.case-filters b { font-size: 28px; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.case-filters button[aria-pressed=true] b { color: #ff914d; }
+.case-toolbar { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; }
+.case-toolbar label { flex: 1 1 240px; }
+.ops-work .case-toolbar label { max-width: 480px; }
+.case-toolbar [data-total] { flex: 1; padding-block: 10px; }
+.case-item { display: flex; flex-direction: column; align-items: start; gap: 10px; }
+.case-item > * { min-width: 0; max-width: 100%; }
+.case-head, .case-owner { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; justify-content: space-between; width: 100%; }
+.case-head span { font-weight: 650; color: var(--accent-ink); background: var(--active-bg); padding: 4px 10px; border-radius: 8px; }
+.case-follow { width: 100%; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); gap: 8px; }
+.case-follow summary { text-decoration: underline; text-underline-offset: 4px; }
+.case-follow .case-next { white-space: pre-wrap; }
+.ops-region { max-width: 840px; margin-inline: auto; }
+.ops-region .record { padding: 16px 20px; }
+.ops-region .region-choices { max-height: min(38dvh, 320px); }
+body label.staff-check { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+body label.staff-check input { flex: none; width: 22px; height: 22px; min-height: 22px; margin: 0; accent-color: var(--ink); }
+@media (max-width: 680px) {
+  .case-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .case-filters button, .ops-region .record { padding: 12px; }
+  .case-filters b { font-size: 24px; }
+  .ops-work .case-toolbar label { flex-basis: 100%; max-width: none; }
+  .ops-intake { gap: 6px; }
+  .ops-intake .record { padding-block: 4px; }
+}

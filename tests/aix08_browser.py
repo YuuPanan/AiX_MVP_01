@@ -8,16 +8,12 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
-from socket import socket
-from threading import Thread
-from time import monotonic, sleep
 from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
 from playwright.sync_api import expect, sync_playwright
 from sqlalchemy.orm import Session
-import uvicorn
 
 from tests.aix07_recovery import PROFILE, ROOT, clean_env
 from tests.scratch import verify_scratch
@@ -168,6 +164,8 @@ def create_order(buyer, seller, ops, sku, evidence_dir, *, verify_pause, mobile=
     expect(buyer.locator("#notice")).to_contain_text(ui("workspace.inquiry_sent"))
     button(buyer, ui("quote.refresh")).click()
     expect(button(buyer, ui("quote.accept"))).to_be_visible()
+    heading = buyer.locator(f'article.record:has([data-accept-quote="{offered["id"]}"]) > h3')
+    expect(heading).to_have_text(ui("common.money", value=expected[0], currency=expected[1]))
     expect(buyer.locator("#notice")).to_be_hidden()
     requests = []
 
@@ -378,7 +376,7 @@ def verify_refund(buyer, ops, client, order, buyer_headers):
     confirm_button = ops.get_by_role("button", name=ui("refund.verify"), exact=True, include_hidden=True)
     ops.locator("details").filter(has=confirm_button).locator("summary").click()
     confirmation = form(ops, ui("refund.verify"))
-    fill(confirmation, external_reference=f"local-refund-{uuid4()}", amount="3.00", currency=order["currency"])
+    fill(confirmation, external_reference=f"local-refund-{uuid4()}", received_at=local_time(), amount="3.00", currency=order["currency"])
     file(confirmation, "compute-synthetic-refund")
     submit(ops, ui("refund.verify"), f"{refund_path}/confirm", 422)
     expect(confirmation.get_by_role("alert")).to_contain_text(ui("error.refund_mismatch"))
@@ -535,8 +533,8 @@ def main():
         if not 1024 <= int(settings["scanner"]) <= 65535 or int(settings["scanner"]) in {13310, 13311}:
             parser.error("Select a dedicated loopback browser QA scanner")
         verify_scratch("DATABASE_URL", "aix", "aix_regression")
-        from aix.main import app
         from tests.aix03_trade import mock_provider
+        from tests.aix10_stream import local_web
 
         def synthetic(config, messages, maximum):
             if messages[-1].content == "AIX08 simulate timeout":
@@ -544,30 +542,15 @@ def main():
             return mock_provider(config, messages, maximum)
 
         args.output_dir.mkdir()
-        with socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-        base = f"http://127.0.0.1:{port}"
-        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, lifespan="on",
-                                               access_log=False, proxy_headers=False))
-        thread = Thread(target=server.run, daemon=True)
         with (patch("aix.token.call_provider", side_effect=synthetic),
               patch("httpx.stream", side_effect=AssertionError("Upstream HTTP blocked in browser QA")),
-              httpx.Client(base_url=base, trust_env=False, timeout=10) as client):
-            thread.start()
-            try:
-                deadline = monotonic() + 15
-                while not server.started and thread.is_alive() and monotonic() < deadline:
-                    sleep(0.05)
-                assert server.started and client.get("/readyz").status_code == 200
-                for entry in ("/", "/source/", "/mobile/"):
-                    assert client.get(entry).status_code == 200, entry
-                results = run_browser(base, client, args.browser, args.output_dir, mobile=args.mobile)
-                (args.output_dir / "evidence.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-            finally:
-                server.should_exit = True
-                thread.join(10)
-                assert not thread.is_alive(), "Browser QA server did not stop"
+              local_web() as client):
+            client.timeout = 10
+            base = str(client.base_url).rstrip("/")
+            for entry in ("/", "/source/", "/mobile/"):
+                assert client.get(entry).status_code == 200, entry
+            results = run_browser(base, client, args.browser, args.output_dir, mobile=args.mobile)
+            (args.output_dir / "evidence.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

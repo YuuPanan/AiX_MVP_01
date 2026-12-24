@@ -84,7 +84,7 @@ def check(page, entry, client, *, operator=False):
 
     page.route("**/*", respond)
     if not operator:
-        page.route("**/orders.js", lambda route: route.abort(), times=1)
+        page.route("**/navigation.js", lambda route: route.abort(), times=1)
     page.goto("http://127.0.0.1" + entry)
     if not operator:
         login = page.locator("[data-auth=login]")
@@ -153,7 +153,7 @@ def check(page, entry, client, *, operator=False):
         return
     expect(page).to_have_url("http://127.0.0.1" + entry + "#market")
     assert nav.locator(":scope > a").evaluate_all("links => links.map(link => link.hash)") == [
-        "#market", "#rfqs", "#orders", "#wallet",
+        "#market", "#market/suppliers", "#market/solutions", "#rfqs", "#orders", "#wallet",
     ]
     page.locator("a[data-market=COMPUTE]").click()
     expect(page).to_have_url("http://127.0.0.1" + entry + "#market/gpu")

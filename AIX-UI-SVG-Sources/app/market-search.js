@@ -1,10 +1,50 @@
-import { msg, markup, setLabel } from "./i18n.js";
+import { msg, markup, setLabel, errorText } from "./i18n.js";
 import { rates, industries, marketPath } from "./listing.js";
-import { fixedDigits, price } from "./mobile-trade.js";
-import { usageUnits } from "./orders.js";
+import { fixedDigits, price, usageUnits, localTime } from "./pricing.js";
+import { regionOption } from "./regions.js";
 import { glyph } from "./icons.js";
 
 export const markets = { TOKEN_API: msg("store.api"), COMPUTE: msg("store.gpu") };
+export const groupIcons = {
+  games: "gamepad-2", marketing: "megaphone", design: "pencil-ruler", mobility: "car-front",
+  ai: "code-xml", training: "layers", other: "layout-grid",
+};
+export const guides = {
+  games: msg("guide.games"), marketing: msg("guide.marketing"), design: msg("guide.design"),
+  mobility: msg("guide.mobility"), ai: msg("guide.ai"), training: msg("guide.training"), other: msg("guide.other"),
+};
+
+export function failure(node, error, retry) {
+  markup(node, `<p class="form-error" role="alert">${errorText(error)}</p>
+    <button type="button" class="secondary" data-retry>${msg("workspace.retry")}</button>`);
+  node.querySelector("[data-retry]").onclick = retry;
+}
+
+export function marketPage(render) {
+  return async (ctx, id) => {
+    const {panel, header} = ctx.mount();
+    panel.classList.add("store");
+    const scroll = panel.closest(".board-scroll");
+    const previous = ctx.marketSearch.productReturn;
+    delete ctx.marketSearch.productReturn;
+    panel.addEventListener("click", event => {
+      if (event.target.closest('a[href^="#product/"]')) {
+        ctx.marketSearch.productReturn = {from:location.hash, top:scroll.scrollTop};
+      }
+    });
+    markup(panel, `<p class="empty-state" role="status">${msg("market.searching")}</p>`);
+    panel.prepend(header);
+    try {
+      await render(ctx, panel, id);
+      if (ctx.current() && previous?.from === location.hash) scroll.scrollTop = previous.top;
+    } catch (error) {
+      if (!ctx.current()) return;
+      failure(panel, error, ctx.refresh);
+      panel.prepend(header);
+    }
+  };
+}
+
 const tokenUnits = ["TOKEN", "INPUT_TOKEN", "OUTPUT_TOKEN", "IMAGE", "REQUEST", "SECOND"];
 const gpuUnits = ["GPU_HOUR", "INSTANCE", "RESERVATION", "SERVICE"];
 const validPrice = /^\d{1,12}(?:\.\d{1,8})?$/;
@@ -60,11 +100,13 @@ function advanced(escape, market, directory, query) {
     </div>
   </div>
   <p class="filter-hint" data-price-note>${gpu ? msg("market.sort_hint") : msg("store.monthly_hint")}</p>
-  <details class="filter-more" ${query.starts_at || query.supplier_id || query.industry ? "open" : ""}>
+  <details class="filter-more" ${query.starts_at || query.supplier_id || query.industry || query.required_deployment_country ? "open" : ""}>
     <summary>${gpu ? msg("store.rental_more") : msg("store.more")}</summary>
     <div class="filter-extra">
       ${gpu ? `<label>${msg("rfq.local_start")}<input name="starts_at" type="datetime-local"></label>
         <label>${msg("rfq.hours")}<input name="duration_hours" type="number" min="1" max="2160" step="1"></label>` : ""}
+      ${select("required_deployment_country", msg("region.required"), Object.fromEntries(
+        [...new Set([...(directory.deployment_countries ?? []), query.required_deployment_country].filter(Boolean))].map(code => [code,regionOption(code)])))}
       ${select("supplier_id", msg("store.vendor"), vendors)}
       ${select("industry", msg("listing.industry"), industries)}
     </div>
@@ -144,12 +186,7 @@ function values(fields) {
   return params;
 }
 
-function localTime(iso) {
-  const dt = new Date(iso);
-  return new Date(dt.getTime() - dt.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-}
-
-export function searchForm(ctx, form, directory, market, state, apply) {
+export function searchForm(ctx, form, directory, market, state, apply, changeMarket) {
   const home = !apply;
   markup(form, `<div class="search-bar">
     <select name="market" aria-label="${msg("market.selector")}">${options({COMPUTE:msg("market.gpu"), TOKEN_API:msg("market.model_api")}, market, false)}</select>
@@ -202,6 +239,7 @@ export function searchForm(ctx, form, directory, market, state, apply) {
     if (!box.hidden) f.service_region.focus({preventScroll:true});
   };
   f.market.onchange = () => {
+    if (changeMarket) return changeMarket(f.market.value);
     if (!home) return ctx.route(marketPath(f.market.value));
     state.market = market = f.market.value;
     state.query = {};
