@@ -78,7 +78,12 @@ def run(client, browser, out):
                 if "\ue000" in p.locator("body").inner_text():
                     issues.append("missing message")
                 size = p.locator("h1").first.evaluate("e=>parseFloat(getComputedStyle(e).fontSize)")
-                if not 28 <= size <= 32:
+                if mobile and label in ("profile", "settings"):
+                    # Both workspaces use the compact, centered mobile profile header.
+                    header = p.locator(".figma-header h1")
+                    expect(header).to_have_css("font-size", "18px" if width <= 360 else "20px")
+                    expect(header).to_have_css("text-align", "center")
+                elif not 28 <= size <= 32:
                     issues.append(f"page heading {size}px")
                 results[key + "/" + label] = issues
                 if issues:

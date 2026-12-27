@@ -341,31 +341,6 @@ body[data-mode=buyer] .buyer-resources [data-telemetry] { background: var(--tint
 }
 
 
-/* Buyer account */
-body[data-mode=buyer] .buyer-profile { display: grid; grid-template-columns: minmax(0,1fr); width: min(100%,800px); margin-inline: auto; container-type: inline-size; }
-.buyer-profile .profile-account { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 18px; }
-.buyer-profile .profile-account > div { display: block; }
-.buyer-profile .profile-account .buyer-avatar { background: #ebedeb; color: #474c49; width: 74px; font-size: 1.65rem; }
-.buyer-profile .buyer-role { display: inline-block; margin-top: 6px; color: var(--accent-ink); }
-.buyer-profile .profile-menu { padding-block: 6px; }
-.buyer-profile .profile-menu :is(a,summary) { font-weight: 500; font-size: 1.0625rem; min-height: 64px; padding: 12px; }
-.buyer-profile .profile-menu :is(a,summary) small { font-weight: normal; font-size: var(--small); }
-.buyer-profile .profile-menu .nav-icon { color: var(--muted); }
-.buyer-profile .profile-menu [data-preferences] { background: var(--active-bg); border-radius: 12px; margin-block: 6px; border: 0; font-weight: 650; }
-.buyer-profile .profile-menu [data-preferences] small { display: block; }
-.buyer-profile .profile-menu [data-preferences]::after { color: var(--accent); }
-.buyer-profile .language-setting { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.buyer-profile .language-setting select { width: auto; }
-@container(max-width: 480px) {
-  .buyer-profile .profile-account { grid-template-columns: auto minmax(0,1fr); gap: 12px; }
-  .buyer-profile .profile-account [data-logout] { grid-area: auto / 1 / auto / -1; }
-  .buyer-profile .profile-account .buyer-avatar { width: 52px; font-size: 1.25rem; }
-  .buyer-profile .profile-menu { padding-inline: 10px; }
-  .buyer-profile .profile-menu :is(a,summary) { padding: 10px; }
-  .buyer-profile .profile-menu summary small { display: none; }
-}
-
-
 /* Supplier and product details */
 .vendor-back { display: inline-flex; align-items: center; min-height: 44px; margin-bottom: 12px; }
 .vendor-intro { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: stretch; gap: 28px; }

@@ -17,8 +17,8 @@ from tests.aix_market_browser import full
 from tests.aix_workspace_browser import expect, main, sign_in, sign_out
 
 
-def buyer_data(client):
-    d = prepare(client)
+def buyer_data(client, data=None):
+    d = prepare(client, data)
     now = datetime.now(UTC)
     d.empty = credentials()
     request(client, "POST", "/auth/register", status=201, json=d.empty)

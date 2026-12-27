@@ -134,7 +134,19 @@ def profile(p, entry, data, folder):
     menu = p.locator("[data-buyer-menu]")
     expect(menu.locator(":scope > *")).to_have_count(6)
     expect(p.locator(".profile-account")).to_contain_text(data.buyer_account["email"])
-    expect(p.locator(".profile-account .buyer-avatar")).not_to_be_empty()
+    expect(p.locator(".profile-account .profile-monogram")).not_to_be_empty()
+    if "/mobile/" in entry:
+        expect(p.locator(".profile-cover")).to_contain_text("采购")
+        expect(p.locator(".wordmark")).to_have_count(1)
+        expect(p.locator(".profile-cover .wordmark")).to_have_attribute("href", "#market")
+        for target in ("messages", "orders"):
+            p.locator(f'.profile-actions a[href="#{target}"]').click()
+            expect(p.locator("body")).to_have_attribute("data-page", target)
+            p.locator('.workspace a[href="#profile"]').click()
+            expect(menu).to_be_visible()
+    else:
+        account = p.locator(".profile-account").bounding_box()
+        assert menu.bounding_box()["x"] >= account["x"] + account["width"]
     check_layout(p)
     shot(p, folder, "profile")
     menu.locator("summary").first.click()

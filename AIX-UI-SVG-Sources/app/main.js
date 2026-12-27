@@ -386,10 +386,14 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
     !options.some((option) => option.organization_id === ctx.organizationId && option.mode === "supplier");
   const canPurchase = ctx.isPersonal && !ctx.hasCompanies && ctx.role === "supplier" &&
     !options.some((option) => option.mode === "buyer");
-  const { panel } = await ctx.mount({ title: msg("nav.profile") });
   const supplier = ctx.role === "supplier";
   const buyer = ctx.role === "buyer";
-  const password = `<details><summary>${supplier || buyer ? supplierIcon("security") : ""}${buyer ? `${msg("buyerprofile.security")}<small>${msg("account.change_password")}</small>` : msg("account.change_password")}</summary><form data-password-change>
+  const trading = supplier || buyer;
+  const singleWorkspace = trading && ctx.mobile && options.length === 1;
+  const { panel } = await ctx.mount({ title: msg("nav.profile"),
+    ...(buyer ? { back: "#market", backLabel: msg("workspace.back_market") } : {}) });
+  const password = `<details><summary>${trading ? supplierIcon("security") : ""}${buyer ? msg("buyerprofile.security") : msg("account.change_password")}</summary><form data-password-change>
+        ${buyer ? `<strong>${msg("account.change_password")}</strong>` : ""}
         <label>${msg("account.current_password")}<input type="password" name="current_password" autocomplete="current-password" required></label>
         <label>${msg("account.new_password")}<input type="password" name="new_password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
         <button type="submit" class="primary">${msg("account.save_password")}</button>
@@ -397,23 +401,20 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
   const company = organization ? `<strong>${escape(organization.name)}</strong>
         <p class="muted">${msg("account.registration", { country: organization.registration_country || msg("account.missing"), role: organization.role === "OWNER" ? msg("account.owner") : modeLabels[ctx.role] })}</p>`
         : `<p class="muted">${ctx.hasCompanies ? msg("account.company_hint") : msg("account.no_company")}</p>`;
-  const invite = organization?.role === "OWNER" ? `<details><summary>${supplier ? ctx.navigationIcon("team") + msg("profile.team") : msg("account.invite")}</summary><form data-team="invite">
+  const invite = organization?.role === "OWNER" ? `<details><summary>${trading ? ctx.navigationIcon("team") + msg("profile.team") : msg("account.invite")}</summary><form data-team="invite">
         <label>${msg("account.invitee")}<input name="email" type="email" maxlength="254" required></label>
         <label>${msg("account.role")}<select name="role"><option value="BUYER">${msg("role.buyer")}</option><option value="SUPPLIER">${msg("account.supply")}</option><option value="FINANCE">${msg("role.finance")}</option></select></label>
         <button type="submit" class="primary">${msg("account.generate_invite")}</button></form>
         <p data-invitation role="status" class="notice" hidden></p></details>` : "";
-  const singleSupplier = supplier && ctx.mobile && options.length === 1;
-  markup(panel, `<div class="profile-page${supplier ? " supplier-profile" : buyer ? " buyer-profile" : ""}">
+  markup(panel, `<div class="profile-page${trading ? ` workspace-profile ${ctx.role}-profile` : ""}">
     <section class="panel profile-section">
-      ${supplier && ctx.mobile ? `<div class="profile-cover">AI<span>X</span><small>${singleSupplier ? msg("account.workspace") + " · " : ""}${modeLabels.supplier}</small></div>` : ""}
+      ${trading && ctx.mobile ? `<div class="profile-cover"><small>${singleWorkspace ? msg("account.workspace") + " · " : ""}${modeLabels[ctx.role]}</small></div>` : ""}
       <div class="profile-account">
-        ${buyer ? `<span class="buyer-avatar" aria-hidden="true">${buyerInitials(user.email)}</span>` : ""}
-        ${supplier ? `<span class="profile-monogram" aria-hidden="true">${ctx.isPersonal ? buyerInitials(user.email) : initials(ctx.organizationName)}</span>` : ""}
-        <div><h2>${supplier || buyer ? escape(ctx.organizationName) : msg("account.account")}</h2><p class="profile-email">${escape(user.email)}</p>
-        ${buyer ? `<span class="buyer-role">${modeLabels.buyer}</span>` : ""}
+        ${trading ? `<span class="profile-monogram" aria-hidden="true">${ctx.isPersonal ? buyerInitials(user.email) : initials(ctx.organizationName)}</span>` : ""}
+        <div><h2>${trading ? escape(ctx.organizationName) : msg("account.account")}</h2><p class="profile-email">${escape(user.email)}</p>
         ${user.is_operator ? `<p class="muted">${user.operator_duty === "finance" ? msg("staff.finance") :
             user.operator_duty === "operations" ? msg("staff.operations") : msg("account.operator")}</p>` : ""}</div>
-        ${supplier && ctx.mobile ? `<div class="profile-actions">
+        ${trading && ctx.mobile ? `<div class="profile-actions">
           <a class="secondary" href="#messages" aria-label="${msg("nav.messages")}">${supplierIcon("messages")}</a>
           <a class="secondary" href="#orders">${msg("nav.orders")}</a></div>` : ""}
         <button type="button" class="secondary" data-logout>${msg("account.sign_out")}</button></div>
@@ -421,17 +422,17 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
       <label class="language-setting">${msg("account.language")}
         <select data-language><option value="zh-CN" lang="zh-CN">简体中文</option><option value="en" lang="en">English</option></select>
       </label>
-      ${supplier || buyer ? "" : password}
+      ${trading ? "" : password}
     </section>
-    ${ctx.organizationId && !singleSupplier && (!buyer || options.length > 1) ? `<section class="panel profile-section"><h2>${msg("account.workspace")}</h2>
+    ${ctx.organizationId && !singleWorkspace ? `<section class="panel profile-section"><h2>${msg("account.workspace")}</h2>
       ${options.length > 1 ? `<div class="profile-controls"><label>${msg("account.switch")}<select data-workspace>
         ${options.map((option) => `<option value="${escape(workspaceKey(option))}"${option.organization_id === ctx.organizationId && option.mode === ctx.role ? " selected" : ""}>${escape(option.personal ? ctx.hasCompanies ? msg("account.personal_history") : msg("account.personal") : option.name)} · ${modeLabels[option.mode]}</option>`).join("")}
-      </select></label></div>` : `<p>${supplier ? modeLabels.supplier : escape(ctx.organizationName) + (ctx.isPersonal ? "" : " · " + modeLabels[ctx.role])}</p>`}
+      </select></label></div>` : `<p>${trading ? modeLabels[ctx.role] : escape(ctx.organizationName) + (ctx.isPersonal ? "" : " · " + modeLabels[ctx.role])}</p>`}
     </section>` : ""}
     ${buyer ? `<section class="panel profile-menu" data-buyer-menu>
       <details><summary>${supplierIcon("personal")}${msg("buyerprofile.info")}</summary>
         <div data-account-info><p>${escape(user.email)} · ${modeLabels.buyer}</p>${company}</div></details>
-      <a href="#profile/regions" data-preferences>${supplierIcon("sort")}<span>${msg("buyerprofile.pref")}<small>${msg("region.title")}</small></span></a>
+      <a href="#profile/regions" data-preferences title="${msg("region.title")}">${supplierIcon("sort")}${msg("buyerprofile.pref")}</a>
       <a href="#wallet">${supplierIcon("payment")}${msg("buyerprofile.wallet")}</a>
       <details data-notice-settings><summary>${supplierIcon("bell")}${msg("buyerprofile.notifications")}</summary>
         <label>${msg("buyerprofile.default")}<select data-inbox-default>
@@ -474,6 +475,7 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
       ${company}
       ${invite}
     </section>`}</div>`);
+  panel.querySelector(".profile-cover")?.prepend(logo);
   panel.querySelector("[data-preferences]")?.addEventListener("click", () => { ctx.marketSearch.regionReturn = "profile"; });
   const inbox = panel.querySelector("[data-inbox-default]");
   if (inbox) {

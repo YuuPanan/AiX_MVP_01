@@ -9,8 +9,8 @@ from tests.aix_market_browser import seed_market, shot
 from tests.aix_workspace_browser import expect, main, sign_in
 
 
-def schedule(client, data):
-    start = datetime.now(UTC).replace(microsecond=0) + timedelta(days=6)
+def schedule(client, data, *, start=None):
+    start = start or datetime.now(UTC).replace(microsecond=0) + timedelta(days=6)
     quote = issue_quote(
         client,
         {
@@ -33,7 +33,7 @@ def schedule(client, data):
         status=201,
         json={
             "resource_id": window["resource_id"],
-            "instance_reference": "QA-stage-two",
+            "instance_reference": "QA-stage-two-" + window["order_id"][:8],
             "starts_at": window["starts_at"],
             "ends_at": window["ends_at"],
             "delivery_owner": "QA operations",

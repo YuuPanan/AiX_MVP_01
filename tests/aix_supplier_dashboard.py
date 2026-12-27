@@ -21,7 +21,7 @@ def seed(client, account):
     with Session(engine()) as db, db.begin():
         create_operator(db, **admin)
     operator = login(client, admin)
-    org, owner = create_company(client, operator, "星桥算力 · 本机演示")
+    org, owner = create_company(client, operator, "星桥算力 · 合成演示")
     invitation = request(client, "POST", f"/organizations/{org}/invitations", owner, status=201,
                          json={"email": account["email"], "role": "SUPPLIER"}).json()
     request(client, "POST", "/auth/register", status=201,
@@ -67,7 +67,7 @@ def seed(client, account):
         (2, 6, 18, 80, "confirmed"), (1, 8, 72, 60, "confirmed"), (0, 12, 120, 36, "hold"),
         (2, 4, 32, 12, "inquiry"),
     ):
-        body = {"organization_id": customer, "product_id": products[pool], "requirements": "本机合成测试",
+        body = {"organization_id": customer, "product_id": products[pool], "requirements": "隔离演示 · 合成排期",
                 "compute_schedule": {"starts_at": (start + timedelta(hours=offset)).isoformat(),
                                      "duration_hours": duration, "gpu_count": count}}
         if state == "inquiry":

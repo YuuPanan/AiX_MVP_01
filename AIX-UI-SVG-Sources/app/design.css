@@ -10,7 +10,7 @@
   --pad: clamp(16px, 2.4vw, 36px); --screen-pad: max(var(--pad), (100% - 1400px) / 2);
   --font: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
 }
-body, body[data-mode="supplier"] {
+body, body[data-mode="supplier"], body:has(.buyer-profile) {
   font: 400 var(--text)/1.5 var(--font); color: var(--ink); background: var(--page);
   --paper: var(--page); --ink: #161616; --muted: #5e6064; --line: #e2e2e2;
   --peach: var(--active-bg); --charcoal: var(--action); --accent-ink: #b53d08;

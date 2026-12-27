@@ -12,8 +12,9 @@ from tests.aix_supplier_v02_browser import capture, setup
 from tests.aix_workspace_browser import expect, main, sign_in
 
 
-def prepare(client):
-    data = setup(client)
+def prepare(client, data=None):
+    if data is None:
+        data = setup(client)
     now = datetime.now(UTC)
 
     def payment_order(day):
