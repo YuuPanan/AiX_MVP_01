@@ -7,8 +7,8 @@ from fastapi.responses import FileResponse
 
 DESIGN_DIR = Path(__file__).resolve().parent.parent / "AIX-UI-SVG-Sources"
 APP_ASSETS = dict.fromkeys(
-    ("main.js", "network.js", "storage.js", "i18n.js", "trade.js", "orders.js", "supplier.js", "analytics.js", "monitor.js", "notifications.js",
-     "compare.js", "solutions.js", "regions.js", "wallet.js", "operations.js", "region-review.js",
+    ("main.js", "network.js", "storage.js", "i18n.js", "trade.js", "orders.js", "purchase-orders.js", "supplier.js", "analytics.js", "monitor.js", "notifications.js",
+     "compare.js", "solutions.js", "regions.js", "wallet.js", "operations.js", "region-review.js", "catalog-checks.js",
      "navigation.js", "product-ui.js", "pricing.js", "order-ui.js"),
     "text/javascript",
 )

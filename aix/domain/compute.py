@@ -31,16 +31,19 @@ class ProvisionView(ProvisionInput):
     recorded_at: AwareDatetime
 
 
-class ReservationView(BaseModel):
+class ComputeReservationSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    status: Literal["HELD", "CONFIRMED", "EXPIRED", "RELEASED", "PROVISIONED"]
+    expires_at: AwareDatetime
+
+
+class ReservationView(ComputeReservationSummary):
     order_id: str
     resource_id: str
     gpu_count: int
     starts_at: AwareDatetime
     ends_at: AwareDatetime
-    expires_at: AwareDatetime
-    status: Literal["HELD", "CONFIRMED", "EXPIRED", "RELEASED", "PROVISIONED"]
 
 
 def free_cards(count: int, starts_at: datetime, ends_at: datetime, periods) -> int:

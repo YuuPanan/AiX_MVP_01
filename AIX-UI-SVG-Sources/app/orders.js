@@ -4,9 +4,13 @@ import { showCover } from "./product-ui.js";
 import { bindStatusFilters, statusFilters } from "./supplier-ui.js";
 import { usageUnits } from "./pricing.js";
 import {
+  orderPages, purchaseBoard, purchaseSummary, runningResources, receiptFields, bindReceipt, purchaseFacts, bindPurchaseFacts,
+} from "./purchase-orders.js";
+import {
   status, reservationLabels, timelineLabels, orderStates, date, short, orderStatus, buyerName, pair,
   capacityReviewReasons, usageLabels, reviewReasons, pager, records, sideNames, personalSides, followOrders,
-  supplierOrderCard, quoteBreakdown, usageRows, orderSteps, input, currencyField, amountAttrs
+  supplierOrderCard, reservationWarning, watchOrderHolds, watchDeadlines, holdDeadline, hasExpiredHold,
+  quoteBreakdown, usageRows, orderSteps, input, currencyField, amountAttrs
 } from "./order-ui.js";
 
 const labelRef = (kind) => ({
@@ -27,13 +31,13 @@ function serviceProgress(order, window) {
   const start = Date.parse(period.starts_at);
   const end = Date.parse(period.ends_at);
   const now = Date.now();
-  if (now < start) return `<p class="muted">${msg("buyerorder.notstarted")}</p>`;
+  if (now < Math.max(start, Date.parse(window.opened_at))) return `<p class="muted">${msg("buyerorder.notstarted")}</p>`;
   const elapsed = Math.max(0, Math.min(now,end) - Math.max(start,Date.parse(window.opened_at)));
-  const hours = ms => decimal(Math.floor(ms / 360000) / 10);
-  const percent = Math.round(100 * elapsed / (end - start));
+  const hours = ms => decimal(Math.floor(ms / 36000) / 100);
+  const percent = Math.round(1000 * elapsed / (end - start)) / 10;
   return `<div class="service-progress" data-window>
     <span>${msg("buyerorder.elapsed")}</span>
-    <strong>${msg("buyerorder.run",{elapsed:hours(elapsed),total:hours(end-start)})} · ${percent}%</strong>
+    <strong>${msg("buyerorder.run",{elapsed:hours(elapsed),total:hours(end-start)})} · ${decimal(percent)}%</strong>
     <progress value="${percent}" max="100" aria-label="${msg("buyerorder.elapsed")}"></progress>
   </div>`;
 }
@@ -51,7 +55,8 @@ function purchaseCard(order, escape) {
   const contract = order.contract_version ? msg("contract.version") + " · " + escape(order.contract_version) : "";
   const completed = order.state === "COMPLETED";
   return `<article class="record purchase-card" data-order-id="${escape(order.id)}" data-stage="${escape(order.state)}">
-    <header><small>${msg("order.id")} · ${escape(order.id)}</small><span class="order-state">${orderStatus(order)}</span></header>
+    <header><small>${msg("order.id")} · ${escape(order.id)}</small><span class="order-state" data-order-status>${orderStatus(order)}</span></header>
+    ${reservationWarning(order)}
     <div class="purchase-item">
       <div class="purchase-picture">${marketIcon(order.market)}</div>
       <div><h2>${escape(info.name)}</h2>
@@ -97,15 +102,22 @@ export async function renderOrders(ctx, id, target) {
   const supplier = ctx.role === "supplier";
   const query = supplier ? ctx.supplierView.orders ??= { offset: 0 }
     : buyer ? ctx.supplierView.purchases ??= { offset: 0 } : { offset: 0 };
+  const filterMarkup = `<label>${msg("order.status_label")}<select name="state"><option value="">${msg("order.all_states")}</option>${orderStates.map((state) => `<option value="${state}">${status(state)}</option>`).join("")}</select></label>`;
+  if (buyer && !query.state) return purchaseBoard(ctx, panel, query, filterMarkup, renderOrder);
   if (buyer) panel.classList.add("purchase-list");
   markup(panel, `<div class="stack">
     ${supplier ? statusFilters(msg("order.status_label"), { "": msg("rfq.all"),
       ...Object.fromEntries(orderStates.map(state => [state, status(state)])) }, ["", "FULFILLING", "COMPLETED"])
-      : `<label>${msg("order.status_label")}<select name="state"><option value="">${msg("order.all_states")}</option>${orderStates.map((state) => `<option value="${state}">${status(state)}</option>`).join("")}</select></label>`}
+      : filterMarkup}
     ${supplier ? '<small data-synced></small>' : ""}
     <p data-error role="alert" hidden></p><div class="stack" data-results></div>${pager}</div>`, "beforeend");
   const path = supplier ? `/organizations/${encodeURIComponent(ctx.organizationId)}/supplier-orders` : "/orders";
-  panel.querySelector("select").value = query.state ?? "";
+  const select = panel.querySelector("select");
+  select.value = query.state ?? "";
+  const watchHolds = watchOrderHolds(ctx, panel);
+  const empty = () => query.state
+    ? `${msg("order.empty_filtered", { state: status(query.state) })} <button class="secondary" type="button" data-reset-orders>${msg("market.reset")}</button>`
+    : ctx.isPersonal ? msg("order.empty_personal") : msg("order.empty_company");
   const load = (background = false) => records(ctx, panel, path, query, (order) => {
     if (supplier) return supplierOrderCard(order, ctx.escape);
     if (!currentOrder(ctx, order)) return "";
@@ -113,12 +125,14 @@ export async function renderOrders(ctx, id, target) {
     const info = order.snapshot;
     return `<article class="record" data-order-id="${ctx.escape(order.id)}">
       <h2>${ctx.escape(info.name)}</h2>
-      <p>${ctx.escape(orderStatus(order))} · ${ctx.escape(amount(order.amount, order.currency))}</p>
+      <p><span data-order-status>${ctx.escape(orderStatus(order))}</span> · ${ctx.escape(amount(order.amount, order.currency))}</p>
+      ${reservationWarning(order)}
       ${buyerName(info) ? `<p class="muted">${msg("rfq.buyer", { name: buyerName(info) })}</p>` : ""}
       <p class="muted">${short(order.id)} · ${date(order.created_at)}</p>
       <div class="actions"><a class="secondary" href="#orders/${encodeURIComponent(order.id)}">${msg("quote.order")}</a>
       </div></article>`;
-  }, ctx.isPersonal ? msg("order.empty_personal") : msg("order.empty_company"), items => {
+  }, empty(), items => {
+    watchHolds(items);
     if (!buyer || !items) return;
     for (const item of items) {
       if (!item.has_cover) continue;
@@ -129,10 +143,17 @@ export async function renderOrders(ctx, id, target) {
   const filter = (value) => {
     query.offset = 0;
     query.state = value || undefined;
+    if (buyer && !value) return ctx.refresh();
     void load();
   };
   if (supplier) bindStatusFilters(panel, filter);
-  else panel.querySelector("select").onchange = event => filter(event.target.value);
+  else select.onchange = event => filter(event.target.value);
+  panel.addEventListener("click", event => {
+    if (!event.target.closest("[data-reset-orders]")) return;
+    select.value = "";
+    select.dispatchEvent(new Event("change"));
+    (panel.querySelector('[data-quick-state=""]') ?? select).focus();
+  });
   if (supplier) panel.addEventListener("click", (event) => {
     const link = event.target.closest(".inspect-order");
     if (link) ctx.supplierView.fromOrder = link.closest("article").dataset.orderId;
@@ -232,8 +253,8 @@ function mountOrder(ctx, order) {
     : order.state === "PAYMENT_PENDING" ? msg("order.payment_title")
     : ["DELIVERED", "ACCEPTED", "COMPLETED", "CANCELLED", "DISPUTED"].includes(order.state)
       ? msg("order.settlement_title") : msg("order.fulfillment_title");
-  if (ctx.role === "operator" && ctx.opsState.fromCase === order.id) return ctx.mount({ title, back: "#ops", backLabel: msg("nav.tasks") });
-  return ctx.mount({ title, back: "#orders", backLabel: msg("order.back") });
+  if (ctx.role === "operator" && ctx.opsState.fromCase === order.id) return ctx.mount({ loading: true, title, back: "#ops", backLabel: msg("nav.tasks") });
+  return ctx.mount({ loading: true, title, back: "#orders", backLabel: msg("order.back") });
 }
 
 async function maybe(ctx, path) {
@@ -245,12 +266,26 @@ async function maybe(ctx, path) {
   }
 }
 
-async function renderOrder(ctx, id, target) {
+async function orderHistory(ctx, path, buyer) {
+  const history = [];
+  while (ctx.current()) {
+    const page = await ctx.api(ctx.scoped(`${path}/timeline`, {
+      limit: 100, after_id: history.at(-1)?.id, include_receipts: buyer || undefined,
+    }));
+    history.push(...page);
+    if (page.length < 100) break;
+  }
+  return history;
+}
+
+async function renderOrder(ctx, id, target, slot) {
   const orderPath = `/orders/${encodeURIComponent(id)}`;
   const computePath = `/compute/orders/${encodeURIComponent(id)}`;
   const order = await ctx.api(ctx.scoped(orderPath));
   if (order.id !== id || !currentOrder(ctx, order)) throw Object.assign(new Error(msg("order.denied")), { status: 404 });
-  const { panel } = mountOrder(ctx, order);
+  if (!ctx.current()) return;
+  if (slot && slot.item.state !== order.state) throw Object.assign(new Error(msg("purchase.changed")), { status: 409 });
+  const { panel } = slot ?? mountOrder(ctx, order);
   const { escape } = ctx;
   const platform = ctx.role === "operator";
   const operator = platform && ctx.duty !== "finance";
@@ -259,6 +294,19 @@ async function renderOrder(ctx, id, target) {
   const supplier = ctx.role === "supplier" && ctx.organizationId === order.supplier_organization_id;
   const finance = ctx.role === "finance" && ctx.organizationId === order.buyer_organization_id;
   const compute = order.market === "COMPUTE";
+  if (slot?.kind === "running") {
+    const provision = compute ? await maybe(ctx, ctx.scoped(`${computePath}/provisioning`)) : null;
+    const metrics = compute ? null : await ctx.api(ctx.scoped("/usage/summary", { order_id: id }));
+    if (!ctx.current()) return;
+    if (provision?.opened_at) {
+      const period = order.snapshot.compute_schedule ?? provision;
+      const start = Math.max(Date.parse(period.starts_at), Date.parse(provision.opened_at));
+      slot.watch([start, Date.parse(period.ends_at)].filter(t => t > Date.now()), slot.reload);
+    }
+    markup(panel, purchaseSummary(ctx, order, provision, servicePeriod(order, provision))
+      + runningResources(ctx, order, provision, metrics, serviceProgress(order, provision)));
+    return;
+  }
   const scheduledCompute = compute && Boolean(order.snapshot.compute_schedule || order.compute_reservation);
   const capacityReview = order.compute_capacity_review;
   const tokenOrder = order.market === "TOKEN_API";
@@ -273,14 +321,15 @@ async function renderOrder(ctx, id, target) {
   const usePath = ctx.scoped(usagePath, { order_id: order.id, limit: 200 });
   const mayReadPayment = platform || buyer || finance;
   const [files, timeline, reservation, provision, receipts, usage] = await Promise.all([
-    ctx.api(ctx.scoped(`${orderPath}/attachments`, { limit: 100 })),
-    ctx.api(ctx.scoped(`${orderPath}/timeline`, { limit: 100 })),
+    orderPages(ctx, `${orderPath}/attachments`),
+    orderHistory(ctx, orderPath, buyer),
     compute && order.compute_reservation ? maybe(ctx, `${computePath}/reservation`) : null,
     compute && !["CONTRACT_PENDING", "PAYMENT_PENDING", "PAID"].includes(order.state)
       ? maybe(ctx, `${computePath}/provisioning`) : null,
     mayReadPayment ? ctx.api(ctx.scoped(`${orderPath}/payment-receipts`, { limit: 50 })) : [],
     tokenOrder ? ctx.api(usePath) : [],
   ]);
+  if (!ctx.current()) return;
   const attachments = files.filter(({kind}) => verifyFunds || (kind !== "BANK_CREDIT" &&
     (mayReadPayment || !["PAYMENT", "REFUND"].includes(kind))));
   const activeReceipt = receipts.find((receipt) => receipt.state === "PENDING");
@@ -307,8 +356,13 @@ async function renderOrder(ctx, id, target) {
   const missingCredit = active && !order.payment?.bank_credited_at;
   const unsettledUsage = usage.some((entry) => ["REVIEW_REQUIRED", "PENDING"].includes(entry.status));
   const rejectedReceipt = receipts.find((receipt) => receipt.state === "REJECTED");
-  const reservationExpired = reservation?.status === "EXPIRED";
-  const paymentInstructions = mayReadPayment && contractConfirmed && !capacityReview && (!scheduledCompute ||
+  // The second read can cross the hold deadline after the order summary was fetched.
+  const summaryOrder = reservation ? { ...order, compute_reservation: reservation } : order;
+  let reservationExpired = hasExpiredHold(summaryOrder);
+  const summaryText = () => sideNames[ctx.role]
+    ? msg("order.role_summary", { role: sideNames[ctx.role], id: short(order.id), state: orderStatus(summaryOrder) })
+    : msg("order.summary", { id: short(order.id), detail: orderStatus(summaryOrder) });
+  const paymentInstructions = !reservationExpired && mayReadPayment && contractConfirmed && !capacityReview && (!scheduledCompute ||
     (reservation && !["EXPIRED", "RELEASED"].includes(reservation.status))) ? contract.payment_instructions : null;
   const contractFile = contract && attachments.find((attachment) => attachment.reference === contract.evidence_ref);
   const actionHandlers = [];
@@ -361,9 +415,10 @@ async function renderOrder(ctx, id, target) {
       }
     }
   }
-  if (reservationExpired && ["CONTRACT_PENDING", "PAYMENT_PENDING"].includes(order.state)) {
-    actions += `<p class="notice">${msg("payment.expired", { note: contractConfirmed ? msg("payment.paid_hint") : msg("payment.check_window") })}</p>`;
-    if (operator) actions += form("", msg("payment.update"), change(`${computePath}/reservation`, undefined, msg("payment.updated")));
+  const deadline = holdDeadline(summaryOrder);
+  if (!slot && (reservationExpired || Number.isFinite(deadline))) {
+    actions += `<p class="notice" role="status" data-hold-expired${reservationExpired ? "" : " hidden"}>${msg("payment.expired", { note: contractConfirmed ? msg("payment.paid_hint") : msg("payment.check_window") })}</p>`;
+    if (operator && reservationExpired) actions += form("", msg("payment.update"), change(`${computePath}/reservation`, undefined, msg("payment.updated")));
   }
   if (order.state === "PAYMENT_PENDING") {
     if (rejectedReceipt && !awaitingCredit) {
@@ -387,22 +442,25 @@ async function renderOrder(ctx, id, target) {
       actions += form(textarea("note", msg("payment.return_reason")), msg("payment.return"), change(reviewPath,
         (fields) => ({ decision: "REJECT", note: fields.note }), msg("payment.returned_status")), "secondary");
     } else if (awaitingCredit) {
-      actions += `<p class="muted">${reservationExpired ? msg("payment.capacity_submitted") : msg("payment.submitted")}</p>`;
+      actions += `<p class="muted" data-credit-pending>${reservationExpired && !slot ? msg("payment.capacity_submitted") : msg("payment.submitted")}</p>`;
     } else if ((buyer || finance) && contractConfirmed && (paymentInstructions || scheduledCompute)) {
-      actions += paymentInstructions ? `<p>${msg("payment.instructions")}</p>
-        <dl>${pair(msg("payment.due"), amount(order.amount, order.currency), escape)}
+      actions += paymentInstructions ? `<p data-payment-instructions>${msg("payment.instructions")}</p>
+        <dl data-payment-instructions>${pair(msg("payment.due"), amount(order.amount, order.currency), escape)}
         ${pair(msg("contract.instructions"), paymentInstructions, escape)}</dl>` :
-        `<p class="muted">${msg("payment.closed")}</p>`;
-      actions += form(input("channel", msg("payment.channel"), "required maxlength=160") + input("external_reference", msg("payment.transaction_id"), "required maxlength=160") + fileField(msg("attachment.receipt")),
+        slot && reservationExpired ? "" : `<p class="muted">${msg("payment.closed")}</p>`;
+      const file = fileField(msg("attachment.receipt"));
+      const fields = slot ? receiptFields(file) : input("channel", msg("payment.channel"), "required maxlength=160")
+        + input("external_reference", msg("payment.transaction_id"), "required maxlength=160") + file;
+      actions += form(fields,
         paymentInstructions ? msg("payment.submit") : msg("payment.submit_paid"), change(`${orderPath}/payment-receipts`, async (fields, el) => ({
-          channel: fields.channel, external_reference: fields.external_reference, amount: order.amount,
+          channel: fields.channel_name ?? fields.channel, external_reference: fields.external_reference, amount: order.amount,
           currency: order.currency, evidence_ref: (await upload(fields, el, "PAYMENT")).reference,
         }), msg("payment.submitted")));
     } else if (!reservationExpired) {
       if (buyer || finance) {
         actions += `<p class="muted">${msg("payment.unavailable")}</p>`;
       } else {
-        actions += `<p class="muted">${msg("payment.pending")}</p>`;
+        actions += `<p class="muted" data-payment-instructions>${msg("payment.pending")}</p>`;
       }
     }
   }
@@ -789,21 +847,29 @@ async function renderOrder(ctx, id, target) {
     details.push([msg("product.gpu_model"), modelSpec.gpu_model], [msg("product.physical_region"), modelSpec.physical_region],
       [msg("product.region"), order.snapshot.service_region]);
   }
+  if (slot && compute) {
+    details.push([msg("order.instance"), provision?.instance_reference], [msg("buyerorder.gpu"), provision?.opened_at ? decimal(provision.gpu_count) : "—"],
+      [msg("order.provisioned"), date(provision?.opened_at)]);
+  }
   if (order.snapshot.terms) details.push([msg("order.terms"), order.snapshot.terms]);
   if (reservation) {
-    details.push([msg("order.reservation_status"), reservationLabels[reservation.status]],
+    details.push([msg("order.reservation_status"), reservationLabels[reservation.status], "hold"],
       [msg("order.reserved"), msg("order.schedule", { count: reservation.gpu_count, start: date(reservation.starts_at), end: date(reservation.ends_at) })]);
     if (["HELD", "EXPIRED"].includes(reservation.status)) details.push([msg("order.expires"), date(reservation.expires_at)]);
   }
   if (provision) details.push([msg("order.instance"), provision.instance_reference], [msg("order.provisioned"), date(provision.opened_at)], [msg("provisioning.lead"), provision.delivery_owner]);
   if (contract) {
     details.push([msg("contract.version"), contract.version]);
-    if (order.state !== "CONTRACT_PENDING") details.push([msg("contract.buyer"), confirmation(contract.buyer_confirmed_at)], [msg("contract.supplier"), confirmation(contract.supplier_confirmed_at)]);
+    if (order.state !== "CONTRACT_PENDING" || slot) details.push([msg("contract.buyer"), confirmation(contract.buyer_confirmed_at)], [msg("contract.supplier"), confirmation(contract.supplier_confirmed_at)]);
     if (paymentInstructions && (platform || ((buyer || finance) && (activeReceipt || order.payment)))) {
-      details.push([msg("contract.instructions"), paymentInstructions]);
+      details.push([msg("contract.instructions"), paymentInstructions, "instructions"]);
     }
   }
   if (order.payment) details.push([msg("order.verified_at"), date(order.payment.verified_at)], [msg("order.credited_at"), date(order.payment.bank_credited_at)]);
+  const orderFacts = () => details.map(([key, value, kind]) => {
+    if (reservationExpired && kind === "instructions") return "";
+    return pair(key, reservationExpired && kind === "hold" ? reservationLabels.EXPIRED : value, escape);
+  }).join("");
   const actionTitle = order.state === "PAYMENT_PENDING" ? mayReadPayment ? msg("order.receipts") : msg("order.payment_status") : msg("order.next");
   const nextStep = () => {
     const state = order.state;
@@ -852,7 +918,43 @@ async function renderOrder(ctx, id, target) {
     return [msg("order.guide.latest"), "history"];
   };
 
-  markup(panel, `<div class="stack order-detail">
+  const statement = `<section class="record stack purchase-statement"><h2 data-step="bill" tabindex="-1">${supplier ? msg("nav.sales_billing") : msg("billing.statement")}</h2><dl>
+      ${bill.buyer_title ? pair(msg("billing.buyer"), buyerName(order.snapshot) ?? bill.buyer_title, escape) : ""}
+      ${pair(supplier ? msg("billing.total") : msg("billing.due"), amount(bill.amount, bill.currency), escape)}${pair(msg("resource.verified"), amount(bill.verified_paid, bill.currency), escape)}
+      ${pair(msg("fleet.unverified"), amount(bill.pending_verification, bill.currency), escape)}
+      ${pair(msg("payment.status.refunded"), amount(bill.verified_refunded, bill.currency), escape)}${pair(msg("billing.payment_status"), status(bill.payment_status), escape)}</dl>
+      ${(!ctx.mobile || supplier || slot) && bill.billed_images != null ? `<dl data-image-statement>${imageBillDetails(bill)}</dl>` : ""}
+      ${download(ctx.scoped(`${orderPath}/statement.csv`), `aix-statement-${order.id}.csv`, msg("billing.download"))}</section>`;
+  const fileList = attachments.length ? `${attachments.map((item) => `<div class="attachment-row">
+      <div><strong>${escape(labelRef(item.kind))}</strong><span>${escape(item.filename)}</span></div>
+      ${downloadAttachment(item, provision?.opening_attachment_id === item.id ? msg("order.download_proof") : msg("order.download_file", { name: labelRef(item.kind) }))}</div>`).join("")}` : "";
+  const history = timeline.length ? `<ol class="event-timeline">${timeline.map((event, index) => {
+        const note = event.action === "order.delivered" ? event.details?.summary :
+          event.action === "COMPUTE_CAPACITY_REVIEW" ? capacityReviewReasons[event.details?.reason] : null;
+        const org = event.details?.organization_id;
+        const party = event.action === "contract.confirmed" && org && (
+          org === order.buyer_organization_id ? msg("event.buyer_confirmed")
+            : org === order.supplier_organization_id ? msg("event.supplier_confirmed") : null);
+        const review = event.action === "payment_receipt.reviewed" && (event.details?.state === "REJECTED"
+          ? msg("payment.returned_status") : msg("purchase.approved"));
+        const rejected = event.action === "refund.reviewed" && event.details?.state === "REJECTED";
+        const title = rejected ? msg("purchase.refund_rejected") : party || review || timelineLabels[event.action] || event.action;
+        return `<li data-event-id="${event.id}"><div class="event-heading"><strong>${escape(title)}${event.details?.to_state === "CANCELLED" ? ` · ${msg("event.canceled")}` : ""}</strong>
+          ${index === timeline.length - 1 ? `<small>${msg("progress.latest")}</small>` : ""}</div>
+          <time datetime="${escape(event.created_at)}">${date(event.created_at)}</time>
+          ${note ? `<p>${escape(note)}</p>` : ""}</li>`;
+      }).join("")}</ol>` : `<p class="muted">${msg("monitor.no_activity")}</p>`;
+  if (slot) {
+    const facts = `<dl data-order-facts>${orderFacts()}</dl>${quoteBreakdown(order.snapshot, order.quote_id, escape)}
+      ${compute ? `<p class="muted">${msg("buyerorder.missing")}</p>` : ""}`;
+    markup(panel, `${purchaseSummary(ctx, summaryOrder, provision, servicePeriod(order, reservation))}
+      <p class="purchase-warning" role="status" data-hold-expired${reservationExpired ? "" : " hidden"}>
+        ${msg("payment.expired", { note: awaitingCredit ? msg("payment.capacity_submitted") : contractConfirmed ? msg("payment.paid_hint") : msg("payment.check_window") })}</p>
+      <div class="purchase-columns"><section class="record stack purchase-payment">
+        <h2 data-step="actions" tabindex="-1">${actionTitle}</h2>${actions}</section>${statement}</div>
+      ${purchaseFacts(ctx, order, reservation, contractFile, downloadAttachment, facts, fileList, history)}`);
+    bindPurchaseFacts(panel);
+  } else markup(panel, `<div class="stack order-detail">
     <nav class="actions" aria-label="${msg("order.navigation")}">${ctx.role === "finance" || ctx.duty === "finance" ? "" :
       `<a href="#rfqs/${encodeURIComponent(order.rfq_id)}">${msg("order.related")}</a>`}
       ${supplier ? `<a class="secondary inspect-order" href="#monitor/${encodeURIComponent(order.id)}">${msg("monitor.inspect")}</a>` : ""}
@@ -861,46 +963,27 @@ async function renderOrder(ctx, id, target) {
       ${buyer ? `<p class="muted">${msg("order.id")} · ${escape(order.id)}</p>
         <p>${msg("buyerorder.supplier")} · ${escape(order.snapshot.supplier_organization_name) || msg("common.not_provided")}</p>` : ""}
       <p class="order-total">${msg("billing.total")} <strong>${escape(amount(order.amount, order.currency))}</strong></p>
-      <p>${sideNames[ctx.role] ? msg("order.role_summary", { role: sideNames[ctx.role], id: short(order.id), state: orderStatus(order) })
-        : msg("order.summary", { id: short(order.id), detail: orderStatus(order) })}</p>
+      <p data-order-status>${summaryText()}</p>
       ${order.snapshot.buyer_organization_name ? `<p data-procurement-subject>${msg("rfq.buyer", { name: buyerName(order.snapshot) })}</p>` : ""}
       ${contractFile ? downloadAttachment(contractFile, msg("order.download_contract")) : ""}</section>
     ${orderSteps(order)}
     ${buyer && compute ? buyerResources(order,provision,escape) : ""}
     <div class="order-guide"><p aria-live="polite"></p><button type="button" class="secondary"></button></div>
     ${actions ? `<section class="record stack"><h2 data-step="actions" tabindex="-1">${actionTitle}</h2>${actions}</section>` : ""}
-    <section class="record"><h2>${msg("order.info")}</h2><dl>${details.map(([key, value]) => pair(key, value, escape)).join("")}</dl>
+    <section class="record"><h2>${msg("order.info")}</h2><dl data-order-facts>${orderFacts()}</dl>
       ${quoteBreakdown(order.snapshot, order.quote_id, escape)}</section>
-    <section class="record stack"><h2 data-step="bill" tabindex="-1">${supplier ? msg("nav.sales_billing") : msg("billing.statement")}</h2><dl>
-      ${bill.buyer_title ? pair(msg("billing.buyer"), buyerName(order.snapshot) ?? bill.buyer_title, escape) : ""}
-      ${pair(supplier ? msg("billing.total") : msg("billing.due"), amount(bill.amount, bill.currency), escape)}${pair(msg("resource.verified"), amount(bill.verified_paid, bill.currency), escape)}
-      ${pair(msg("fleet.unverified"), amount(bill.pending_verification, bill.currency), escape)}
-      ${pair(msg("payment.status.refunded"), amount(bill.verified_refunded, bill.currency), escape)}${pair(msg("billing.payment_status"), status(bill.payment_status), escape)}</dl>
-      ${(!ctx.mobile || supplier) && bill.billed_images != null ? `<dl data-image-statement>${imageBillDetails(bill)}</dl>` : ""}
-      ${download(ctx.scoped(`${orderPath}/statement.csv`), `aix-statement-${order.id}.csv`, msg("billing.download"))}</section>
-    ${attachments.length ? `<section class="record stack"><h2>${msg("order.attachments")}</h2>${attachments.map((item) => `<div class="attachment-row">
-      <div><strong>${escape(labelRef(item.kind))}</strong><span>${escape(item.filename)}</span></div>
-      ${downloadAttachment(item, provision?.opening_attachment_id === item.id ? msg("order.download_proof") : msg("order.download_file", { name: labelRef(item.kind) }))}</div>`).join("")}</section>` : ""}
+    ${statement}
+    ${fileList ? `<section class="record stack"><h2>${msg("order.attachments")}</h2>${fileList}</section>` : ""}
     ${tokenOrder ? `<section class="record stack"><h2 data-step="usage" tabindex="-1">${msg("usage.title")}</h2>
       <p class="muted">${msg("usage.per_request", { note: imageOrder && !ctx.mobile ? msg("usage.image_summary") : msg("usage.summary") })}</p>
       <ul data-model-usage>${usageRows(usage, escape, operator)}</ul>${reconcile}</section>` : ""}
     ${afterSale.length ? `<details class="record"><summary data-step="support">${msg("order.after_sales")}</summary><div class="stack">${afterSale.join("")}</div></details>` : ""}
     <details class="record"><summary data-step="history">${msg("order.progress")}</summary>
-      <ol class="event-timeline">${timeline.map((event, index) => {
-        const note = event.action === "order.delivered" ? event.details?.summary :
-          event.action === "COMPUTE_CAPACITY_REVIEW" ? capacityReviewReasons[event.details?.reason] : null;
-        const org = event.details?.organization_id;
-        const party = event.action === "contract.confirmed" && org && (
-          org === order.buyer_organization_id ? msg("event.buyer_confirmed")
-            : org === order.supplier_organization_id ? msg("event.supplier_confirmed") : null);
-        return `<li><div class="event-heading"><strong>${escape(party || timelineLabels[event.action] || event.action)}</strong>
-          ${index === timeline.length - 1 && timeline.length < 100 ? `<small>${msg("progress.latest")}</small>` : ""}</div>
-          <time datetime="${escape(event.created_at)}">${date(event.created_at)}</time>
-          ${note ? `<p>${escape(note)}</p>` : ""}</li>`;
-      }).join("")}</ol>
+      ${history}
     </details>
   </div>`);
   function updateGuide() {
+    if (slot) return;
     const [message, step] = nextStep();
     const target = panel.querySelector(`[data-step="${step}"]`);
     const button = panel.querySelector(".order-guide button");
@@ -913,12 +996,28 @@ async function renderOrder(ctx, id, target) {
     };
   }
   updateGuide();
+  if (!reservationExpired && Number.isFinite(deadline)) {
+    // A full page refresh here would discard a receipt or other in-progress form.
+    const watch = slot?.watch ?? watchDeadlines(ctx);
+    watch([deadline], () => {
+      reservationExpired = true;
+      panel.querySelector("[data-hold-expired]").hidden = false;
+      for (const node of panel.querySelectorAll("[data-payment-instructions]")) node.remove();
+      const pending = panel.querySelector("[data-credit-pending]");
+      if (pending && !slot) setText(pending, msg("payment.capacity_submitted"));
+      const submit = panel.querySelector('form:has([name=channel]) button[type=submit]');
+      if (submit && !submit.disabled) setText(submit, verifyFunds ? msg("payment.verify") : msg("payment.submit_paid"));
+      setText(panel.querySelector("[data-order-status]"), slot ? orderStatus(summaryOrder) : summaryText());
+      markup(panel.querySelector("[data-order-facts]"), orderFacts());
+      updateGuide();
+    });
+  }
   if (buyer && (target === "bill" || target === "manage")) {
     const section = panel.querySelector(target === "bill" ? '[data-step="bill"]' : ".order-guide button");
     section.focus({preventScroll:true});
     section.closest("section.record,.order-guide").scrollIntoView({block:"start"});
   }
-  panel.querySelector("[data-order-refresh]").onclick = () => {
+  if (!slot) panel.querySelector("[data-order-refresh]").onclick = () => {
     ctx.notify("");
     void ctx.refresh();
   };
@@ -939,7 +1038,21 @@ async function renderOrder(ctx, id, target) {
       el.elements.prompt.value = previous.prompt;
       if (el.elements.stream) el.elements.stream.checked = Boolean(previous.streamed);
     }
-    ctx.bind(el, actionHandlers[Number(el.dataset.orderAction)]);
+    const handler = actionHandlers[Number(el.dataset.orderAction)];
+    if (el.querySelector("[data-drop-receipt]")) {
+      bindReceipt(el);
+      ctx.bind(el, async (fields, form) => {
+        const submit = el.querySelector("[type=submit]");
+        el.setAttribute("aria-busy", "true");
+        setText(submit, msg("purchase.submitting"));
+        try {
+          await handler(fields, form);
+        } finally {
+          el.removeAttribute("aria-busy");
+          setText(submit, !reservationExpired && paymentInstructions ? msg("payment.submit") : msg("payment.submit_paid"));
+        }
+      });
+    } else ctx.bind(el, handler);
     const clearAttachment = el.querySelector("[data-clear-attachment]");
     if (clearAttachment) {
       const fileInput = el.elements.file;

@@ -543,6 +543,13 @@ async function suppliers(ctx, panel, target) {
   });
   panel.querySelector("[data-vprev]")?.addEventListener("click", () => { state.offset -= 3; ctx.refresh(); });
   panel.querySelector("[data-vnext]")?.addEventListener("click", () => { state.offset += 3; ctx.refresh(); });
+  const grid = panel.querySelector(".vendor-grid");
+  const scroll = panel.closest(".board-scroll");
+  const position = state.listPosition;
+  delete state.listPosition;
+  grid.onclick = event => {
+    if (event.target.closest(".vendor-card")) state.listPosition = {top:scroll.scrollTop, left:grid.scrollLeft};
+  };
   const table = panel.querySelector(".vendor-offers");
   panel.querySelector("[data-inquire]").onclick = () => {
     table.scrollIntoView({block:"start"});
@@ -554,10 +561,14 @@ async function suppliers(ctx, panel, target) {
   table.addEventListener("click", e => {
     if (e.target.closest('a[href^="#product/"]')) ctx.marketSearch[kind].query = filters.query;
   });
-  return browse(ctx, table, directory, kind, filters, value => {
+  await browse(ctx, table, directory, kind, filters, value => {
     state.market = value;
     ctx.refresh();
   });
+  if (position && ctx.current()) {
+    grid.scrollLeft = position.left;
+    scroll.scrollTop = position.top;
+  }
 }
 
 export const renderSuppliers = marketPage(suppliers);

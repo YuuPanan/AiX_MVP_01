@@ -562,7 +562,7 @@ async function render() {
   logo.href = "#home";
   delete document.body.dataset.mode;
   document.body.dataset.page = active ? "loading" : "auth";
-  let home, productBack;
+  let home, productBack, loadingPanel;
   const current = () => currentRoot === root && session === active;
   try {
     if (!active) {
@@ -694,7 +694,7 @@ async function render() {
       mobile: mobile && role !== "operator",
       mount: (options = {}) => {
         if (menuScreen) return menuScreen;
-        if (links.tabs && !mobile) options = { ...options, title: links.title };
+        if (links.tabs) options = { ...options, title: links.title };
         if (role === "supplier" && !options.back && !["supply", "messages"].includes(page)) options = { ...options, back: "#supply", backLabel: msg("supplier.back") };
         let screen;
         if (!mobile || role === "operator" || store || page === "product") {
@@ -707,6 +707,11 @@ async function render() {
           screen = { panel, header: root.querySelector(".figma-header") };
         }
         if (links.tabs) markup(screen.panel, links.tabs, "beforeend");
+        if (options.loading) {
+          screen.panel.setAttribute("aria-busy", "true");
+          markup(screen.panel, `<p class="loading" role="status" data-page-loading>${msg("common.loading")}</p>`, "beforeend");
+          loadingPanel = screen.panel;
+        }
         return screen;
       },
       mountMobile: (options) => mountMobile(root, { ...links, ...options }),
@@ -787,6 +792,11 @@ async function render() {
       const shell = await workspaceReady;
       if (current()) shell ? render() : location.reload();
     });
+  } finally {
+    if (loadingPanel) {
+      loadingPanel.querySelector("[data-page-loading]")?.remove();
+      loadingPanel.removeAttribute("aria-busy");
+    }
   }
 }
 

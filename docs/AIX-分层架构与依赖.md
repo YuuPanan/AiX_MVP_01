@@ -70,12 +70,12 @@ flowchart TD
 
 | 指标 | 分层前 | 分层后 |
 |---|---:|---:|
-| Python 模块含迁移入口 | 26 | 64 |
-| Python 项目内直接导入关系 | 123 | 298 |
+| Python 模块含迁移入口 | 26 | 65 |
+| Python 项目内直接导入关系 | 123 | 314 |
 | 除应用组装入口外，直接引用路由模块的关系 | 65 | 0 |
 | 处于循环引用中的 Python 模块 | 9 | 0 |
 | 迁移入口可达的项目模块，含入口本身 | 24 | 9 |
-| JavaScript 模块 | 18 | 26 |
+| JavaScript 模块 | 18 | 27 |
 | 除主入口外直接引用订单页的模块 | 7 | 0 |
 | 登录入口依赖的脚本含导航 | 18 | 7 |
 | 上述脚本的未压缩字节数 | 385,620 | 75,111 |
@@ -154,7 +154,7 @@ python -B -m tests.aix_schema
 
 ## 逐文件索引
 
-表中接口数按 OpenAPI 公开的方法与路径组合统计，共 105 条路径、128 项操作和 146 个数据结构。`portal.py` 额外提供静态入口，不在业务操作数中。依赖指向实际源文件，包入口包括为集中注册而导入的映射。
+表中接口数按 OpenAPI 公开的方法与路径组合统计，共 107 条路径、130 项操作和 147 个数据结构。`portal.py` 额外提供静态入口，不在业务操作数中。依赖指向实际源文件，包入口包括为集中注册而导入的映射。
 
 ### 后端、迁移与共享规则
 
@@ -165,7 +165,7 @@ python -B -m tests.aix_schema
 | [covers](../aix/covers.py) | HTTP 接口 | 校验并处理商品封面，核对上传前后身份 | 3 |
 | [dependencies](../aix/dependencies.py) | HTTP 接口 | 解析会话、工作台、组织范围及运营身份，注入数据库会话 | — |
 | [error_codes](../aix/error_codes.py) | HTTP 接口 | API 错误码与双语提示映射 | — |
-| [fulfillment](../aix/fulfillment.py) | HTTP 接口 | 算力资源登记、权属核验、实际开通及 SLA 事件 | 9 |
+| [fulfillment](../aix/fulfillment.py) | HTTP 接口 | 算力资源登记、换证、权属核验、实际开通及 SLA 事件 | 10 |
 | [identity](../aix/identity.py) | HTTP 接口 | 注册、登录、个人身份、成员、企业及邀请 | 19 |
 | [market](../aix/market.py) | HTTP 接口 | 市场目录、双市场检索与特定租期可用报价 | 5 |
 | [messages](../aix/messages.py) | HTTP 接口 | 询价会话、工作台消息与已读状态 | 5 |
@@ -173,7 +173,7 @@ python -B -m tests.aix_schema
 | [portal](../aix/portal.py) | HTTP 接口 | 注册桌面、移动入口及允许公开的静态资源 | — |
 | [procurement](../aix/procurement.py) | HTTP 接口 | 采购接口参数、授权依赖、展示模型、读查询和账单导出 | 30 |
 | [purchasing](../aix/purchasing.py) | HTTP 接口 | 企业采购分析、预算及分币种 Wallet 接口 | 4 |
-| [regions](../aix/regions.py) | HTTP 接口 | 用户偏好、组织目录、地区政策及供应范围管理 | 7 |
+| [regions](../aix/regions.py) | HTTP 接口 | 用户偏好、组织目录、地区政策、供应范围与商品复核 | 8 |
 | [supplier_analytics](../aix/supplier_analytics.py) | HTTP 接口 | 供应侧业务统计与分析 | 1 |
 | [supplier_monitor](../aix/supplier_monitor.py) | HTTP 接口 | 供应侧订单、资源和履约监控 | 5 |
 | [token](../aix/token.py) | HTTP 接口 | 文本模型调用、用量查询和人工复核 | 5 |
@@ -202,6 +202,7 @@ python -B -m tests.aix_schema
 | [services.accounts](../aix/services/accounts.py) | 应用服务 | 账户凭据、主体角色和可选工作台 | — |
 | [services.after_sales](../aix/services/after_sales.py) | 应用服务 | 争议、退款申请及确认、全额退款后的算力复核 | — |
 | [services.billing](../aix/services/billing.py) | 应用服务 | 核验付款、账单金额和支付状态、图片计量归集 | — |
+| [services.catalog_review](../aix/services/catalog_review.py) | 应用服务 | 按买方、商品、部署地区和租期复核交易前提 | — |
 | [services.catalog](../aix/services/catalog.py) | 应用服务 | 商品发布条件、授权证据、供应访问与接单开关 | — |
 | [services.documents](../aix/services/documents.py) | 应用服务 | 解析附件引用，核对订单、供应商和附件种类 | — |
 | [services.metrics](../aix/services/metrics.py) | 应用服务 | 计算供应商可公开的真实服务指标 | — |
@@ -236,7 +237,8 @@ python -B -m tests.aix_schema
 | [mobile-trade.js](../AIX-UI-SVG-Sources/app/mobile-trade.js) | 业务页面 | 移动商品及询价表单 | — |
 | [monitor.js](../AIX-UI-SVG-Sources/app/monitor.js) | 业务页面 | 供应端监控与履约信息 | — |
 | [notifications.js](../AIX-UI-SVG-Sources/app/notifications.js) | 业务页面 | 工作台通知与会话列表 | — |
-| [operations.js](../AIX-UI-SVG-Sources/app/operations.js) | 业务页面 | 异常、岗位、接单和安装状态 | region-review.js |
+| [operations.js](../AIX-UI-SVG-Sources/app/operations.js) | 业务页面 | 异常、岗位、接单和安装状态 | region-review.js、catalog-checks.js |
+| [catalog-checks.js](../AIX-UI-SVG-Sources/app/catalog-checks.js) | 业务页面 | 查询商品、组织条件、上游和可订卡数 | — |
 | [region-review.js](../AIX-UI-SVG-Sources/app/region-review.js) | 业务页面 | 按组织和商品复核地区依据与版本 | — |
 | [orders.js](../AIX-UI-SVG-Sources/app/orders.js) | 业务页面 | 订单、履约详情及运营处理 | — |
 | [solutions.js](../AIX-UI-SVG-Sources/app/solutions.js) | 业务页面 | 方案与估算对照，按页面加载 | — |

@@ -171,10 +171,16 @@ async def fixture(part:str, request:Request):
         if len(calls)==1: return JSONResponse({"detail":"QA mock rejection"},422)
         return JSONResponse({"id":rfq_id},201)
     if part=="rfqs":
-        state=request.query_params.get("state")
+        buyer_state=request.query_params.get("buyer_status")
+        state=buyer_state or request.query_params.get("state")
+        exact=request.query_params.get("rfq_id")
         offset=int(request.query_params.get("offset",0))
         limit=int(request.query_params.get("limit",25))
-        matches=[item for item in inquiries if not state or item["state"]==state]
+        matches=[item for item in inquiries if state in (None,"ALL",item["state"]) and (not exact or item["id"]==exact)]
+        if buyer_state:
+            matches=[dict(item,overview=dict(total=len(matches),status=item["state"],quoted_until=None,
+                                            supplier_name=product["supplier_name"], product_name=product["name"],
+                                            unit=product["unit"], market=product["market"])) for item in matches]
         return matches[offset:offset+limit]
     if part==f"rfqs/{rfq_id}" and request.query_params.get("organization_id")==qa_id:
         return rfq
@@ -554,10 +560,16 @@ try:
             target = tab.locator(f'a[href="#rfqs/{rfq_id}"]')
             expect(target).to_have_count(0)
             check_phone_layout(tab)
-            next_page.click()
+            # The compact workspace pages five inquiries at a time. Keep the target on the last page.
+            for step in range(5):
+                next_page.click()
+                expect(tab.locator("[data-inquiry]").first).to_have_attribute("data-inquiry",inquiries[(step+1)*5]["id"])
             expect(target).to_be_visible()
             expect(next_page).to_be_disabled()
-            tab.get_by_role("button", name="上一页", exact=True).click()
+            previous = tab.get_by_role("button", name="上一页", exact=True)
+            for step in reversed(range(5)):
+                previous.click()
+                expect(tab.locator("[data-inquiry]").first).to_have_attribute("data-inquiry",inquiries[step*5]["id"])
             expect(next_page).to_be_enabled()
             expect(target).to_have_count(0)
             trigger = tab.get_by_role("button", name="精确筛选询价", exact=True)
@@ -608,7 +620,8 @@ try:
             expect(dialog).to_be_hidden()
             expect(trigger).to_be_focused()
             expect(target).to_be_visible()
-            expect(tab.get_by_role("link", name="查看询价", exact=True)).to_have_count(1)
+            expect(tab.locator("[data-inquiry]")).to_have_count(1)
+            expect(target).to_contain_text("查看询价详情")
             expect(next_page).to_have_count(0)
 
             filter_state.click()

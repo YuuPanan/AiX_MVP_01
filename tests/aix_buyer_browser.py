@@ -223,6 +223,24 @@ def supplier_page(p, width, folder):
     expect(p.locator(".vendor-cover img").first).to_be_attached()
     expect(nav).to_have_attribute("aria-current", "page")
     expect(p.locator("tr[data-product-item]").first).to_be_visible()
+    if width in (320, 390):
+        card = p.locator(".vendor-card").last
+        grid = p.locator(".vendor-grid")
+        for back in ("history", "link"):
+            card.evaluate("e => e.scrollIntoView({block:'center', inline:'end', behavior:'instant'})")
+            left, top = grid.evaluate("e => [e.scrollLeft, e.closest('.board-scroll').scrollTop]")
+            assert left > 0
+            card.click()
+            expect(p.locator("[data-portfolio]")).to_be_visible()
+            if back == "history":
+                p.go_back()
+            else:
+                p.locator(".vendor-back").click()
+            expect(p.locator("tr[data-product-item]").first).to_be_visible()
+            p.wait_for_function("""([x,y]) => {
+                const grid = document.querySelector('.vendor-grid');
+                return Math.abs(grid.scrollLeft-x) <= 2 && Math.abs(grid.closest('.board-scroll').scrollTop-y) <= 2;
+            }""", arg=[left, top])
     choose = p.locator("[data-inquire]")
     for lang, label in (("zh", "选择商品询价"), ("en", "Choose a product for inquiry")):
         expect(choose).to_have_text(label)
@@ -348,6 +366,20 @@ def solutions(p, data, folder, send):
     form.locator("[name=model]").select_option(data.models[0]["id"])
     form.locator("[name=gpu]").select_option(data.plans[0]["id"])
     expect(api).to_contain_text("$54.00")
+    expect(gpu).to_contain_text("$1,512.00")
+    for name in ("model", "gpu"):
+        field = form.locator(f"[name={name}]")
+        expect(field).to_have_attribute("aria-describedby", "plan-" + name)
+        expect(form.locator("#plan-" + name)).to_have_text(field.locator("option:checked").text_content())
+    # An invalid estimate must not leave the previous product beside the new selection.
+    form.locator("[name=gpu_count]").fill("0")
+    expect(gpu).to_have_count(0)
+    choice = form.locator("[name=gpu]")
+    choice.select_option(data.plans[1]["id"])
+    expect(form.locator("#plan-gpu")).to_have_text(choice.locator("option:checked").text_content())
+    expect(gpu).to_have_count(0)
+    choice.select_option(data.plans[0]["id"])
+    form.locator("[name=gpu_count]").fill("1")
     expect(gpu).to_contain_text("$1,512.00")
     expect(p.locator("[data-match] .blocked").first).to_be_attached()
     check_layout(p)

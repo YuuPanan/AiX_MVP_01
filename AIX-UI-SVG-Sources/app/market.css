@@ -260,7 +260,7 @@ body:is([data-page="market"], [data-page^="market/"]) #content { background: var
   .catalog-amount { font-size: 1.0625rem; }
   .offer-results .store-tabs { padding: 0; border: none; }
   .offer-results .store-heading h2 { width: 100%; }
-  .offer-results .store-heading select[name=sort] { flex: 1 1 155px; }
+  .offer-results .store-heading select[name=sort] { flex: 1 1 15rem; }
   .selection-bar { gap: 8px 16px; }
   .selection-bar strong { font-size: var(--small); }
   .store .market-dialog { padding: 14px; }

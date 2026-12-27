@@ -64,6 +64,7 @@ def main():
         single = request(client, "GET", endpoint, ops).json()
         assert single["markets"]["COMPUTE"]["matched"] == 1 and single["markets"]["TOKEN_API"]["paused"]
         assert "catalog" not in single["blockers"] and "provider" not in single["blockers"]
+        assert single["markets"]["COMPUTE"]["verified_matches"] == 0 and single["provider"] is None
         with patch("aix.readiness.scan_file", side_effect=BusinessError(503, "Down")):
             assert "scanner" in request(client, "GET", endpoint, ops).json()["blockers"]
         with patch.dict(environ, AIX_REQUIRE_VERIFIED_REGIONS="1", AIX_SCAN_MODE="bundled"):
@@ -77,6 +78,7 @@ def main():
             })
             # Only the server bundle can get past identity. Even then no check grants a trial or live launch.
             staged = request(client, "GET", endpoint, ops).json()
+            assert staged["markets"]["COMPUTE"]["verified_matches"] == 1
             if staged["runtime_sha256"]:
                 assert staged["status"] == "site_review_required" and staged["blockers"] == []
             else:

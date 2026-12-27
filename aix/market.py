@@ -1,7 +1,6 @@
 """Published offers and non-binding purchasing estimates. No order writes here."""
 
-from collections import defaultdict
-from datetime import UTC, timedelta
+from datetime import timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
@@ -12,15 +11,15 @@ from .audit import audit
 from .db import utcnow
 from .dependencies import CurrentUser, DB, PriceBound
 from .domain.catalog import Currency, Industry, Market, MarketInfo, Name, ProductView, RateUnit, Region, RIGHTS_KIND
-from .domain.compute import free_cards
 from .domain.regions import COUNTRIES, RegionCode
-from .models import AuditLog, Order, Organization, Product, Resource, RFQ, Supplier, SupplierEvidence
+from .domain.trade import rental_window
+from .models import AuditLog, Order, Organization, Product, Resource, RFQ, Supplier
 from .services.catalog import (
     filtered_products, managed_product, monthly_estimate, preferred_products, price_group, published_products,
 )
 from .services.metrics import compute_metrics, ObservationWindow, token_metrics, WINDOW_DAYS
 from .services.regions import annotate_regions
-from .services.reservations import occupied_periods
+from .services.reservations import capacity_snapshot
 
 router = APIRouter(tags=["Market"])
 Volume = Annotated[int | None, Query(ge=0, le=999_999_999_999_999)]
@@ -43,40 +42,6 @@ def edit_market_info(supplier_id: str, product_id: str, body: MarketInfo, db: DB
     audit(db, user, "product", product.id, "product.market_info_updated")
     db.commit()
     return product
-
-
-def annotate_capacity(db, rows, start, end, now):
-    products = {p.id: p for p in rows}
-    if not products:
-        return
-    for row in rows:
-        row.registered_gpus = 0
-        if start and row.unit == "GPU_HOUR":
-            row.available_gpus = 0
-    assets = db.execute(
-        select(Resource.id, Resource.product_id, Resource.gpu_count, Resource.verified_at,
-               Resource.rights_valid_until, SupplierEvidence.valid_until)
-        .join(Product, Product.id == Resource.product_id)
-        .join(SupplierEvidence, SupplierEvidence.id == Product.publication_evidence_id)
-        .where(Resource.product_id.in_(products), Resource.product_version == Product.version)
-    )
-    eligible = {}
-    for asset in assets:
-        product = products[asset.product_id]
-        product.registered_gpus += asset.gpu_count
-        if (product.available_gpus is not None and asset.verified_at and asset.rights_valid_until >= end
-                and asset.valid_until and asset.valid_until >= end):
-            eligible[asset.id] = asset
-    if not eligible:
-        return
-    periods = defaultdict(list)
-    for row in occupied_periods(db, list(eligible), start, end, now):
-        periods[row.resource_id].append(row)
-    for asset in eligible.values():
-        # An order is allocated to one resource, never the sum of disjoint pools.
-        free = free_cards(asset.gpu_count, start, end, periods[asset.id])
-        product = products[asset.product_id]
-        product.available_gpus = max(product.available_gpus, free)
 
 
 @router.get("/market/offers")
@@ -133,13 +98,7 @@ def offers(
         if (starts_at is None) != (duration_hours is None):
             raise HTTPException(422, "Specify both rental start and duration")
         if starts_at:
-            try:
-                starts_at = starts_at.astimezone(UTC)
-                end = starts_at + timedelta(hours=duration_hours)
-            except OverflowError:
-                raise HTTPException(422, "Compute schedule exceeds the supported date range") from None
-            if starts_at <= now:
-                raise HTTPException(422, "Compute schedule must start in the future")
+            starts_at, end = rental_window(starts_at, duration_hours, now)
     if sort == "supplier":
         query = query.order_by(Supplier.name, Supplier.id)
     if sort.startswith("estimate_"):
@@ -160,7 +119,10 @@ def offers(
             item.monthly_estimate = format(cost, ".2f")
         rows.append(item)
     if market == "COMPUTE":
-        annotate_capacity(db, rows, starts_at, end, now)
+        pools = capacity_snapshot(db, rows, starts_at, end, now)
+        for row in rows:
+            row.registered_gpus = pools[row.id].registered
+            row.available_gpus = pools[row.id].available
     return {"total": total, "items": rows, "unmapped": unmapped}
 
 

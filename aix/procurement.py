@@ -7,11 +7,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from .db import utcnow
 from .dependencies import CurrentUser, DB, FinanceOperator, Operator
+from .domain.compute import ComputeReservationSummary
 from .domain.trade import (
     AcceptanceInput, BillingStatement, ComputeScheduleView, ContractConfirmation, ContractInput, csv_cell,
     DisputeInput, DisputeResolution, ImageStatementView, Notes, PaymentInput,
@@ -19,7 +20,7 @@ from .domain.trade import (
     RefundReview, ReorderInput, RFQDeclineInput, RFQInput, ShortText, StatementView,
 )
 from .models import (
-    AuditLog, Contract, Dispute, Order, Payment, PaymentReceipt, Product, Provision, Quote, Refund, RFQ,
+    AuditLog, Contract, Dispute, Order, Payment, PaymentReceipt, Product, Provision, Quote, Refund, Reservation, RFQ,
     Supplier,
 )
 from .services import after_sales, quotes, settlement
@@ -29,10 +30,20 @@ from .services.billing import (
 )
 from .services.catalog import paused_markets, published_products
 from .services.orders import get_order, get_rfq, may_read_private_order_docs, visible_to
-from .services.reservations import compute_reservation_allows_payment, reservation_view
+from .services.reservations import compute_reservation_allows_payment, reservation_summary
 
 router = APIRouter(tags=["procurement"])
 RFQState = Literal["SUBMITTED", "QUOTED", "ACCEPTED", "REJECTED"]
+
+
+class RFQOverview(BaseModel):
+    status: str
+    quoted_until: datetime | None
+    supplier_name: str
+    product_name: str
+    market: str
+    unit: str
+    total: int
 
 
 class RFQView(BaseModel):
@@ -48,6 +59,7 @@ class RFQView(BaseModel):
     compute_schedule: ComputeScheduleView | None
     state: str
     created_at: datetime
+    overview: RFQOverview | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class QuoteView(BaseModel):
@@ -89,6 +101,7 @@ class ServiceWindow(BaseModel):
 
 
 class OrderListItem(OrderView):
+    compute_reservation: ComputeReservationSummary | None
     payment_pending_verification: bool
     service_window: ServiceWindow | None
     contract_version: str | None
@@ -162,13 +175,6 @@ class StatementListItem(StatementView):
     buyer_account_type: str | None = None
 
 
-class ComputeReservationSummary(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    status: Literal["HELD", "CONFIRMED", "EXPIRED", "RELEASED", "PROVISIONED"]
-    expires_at: AwareDatetime
-
-
 class OrderDetail(OrderView):
     contract: ContractView | None
     payment: PaymentView | None
@@ -214,6 +220,8 @@ def reorder(order_id: str, payload: ReorderInput, db: DB, user: CurrentUser) -> 
 @router.get("/rfqs", response_model=list[RFQView])
 def list_rfqs(db: DB, user: CurrentUser, organization_id: str | None = None, state: RFQState | None = None,
               product_id: ShortText | None = None, supplier_id: ShortText | None = None,
+              open_window: bool = False, rfq_id: ShortText | None = None,
+              buyer_status: Literal["ALL", "SUBMITTED", "QUOTED", "ACCEPTED", "REJECTED", "EXPIRED"] | None = None,
               limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0)] = 0):
     query = visible_to(select(RFQ), RFQ, user, organization_id)
     if product_id is not None:
@@ -222,7 +230,36 @@ def list_rfqs(db: DB, user: CurrentUser, organization_id: str | None = None, sta
         query = query.where(RFQ.product_id.in_(select(Product.id).where(Product.supplier_id == supplier_id)))
     if state is not None:
         query = query.where(RFQ.state == state)
-    return db.scalars(query.order_by(RFQ.created_at.desc(), RFQ.id).limit(limit).offset(offset)).all()
+    if rfq_id is not None:
+        query = query.where(RFQ.id == rfq_id)
+    now = utcnow()
+    if open_window:
+        query = query.where(quotes.open_rfq_window(now))
+    query = query.order_by(RFQ.created_at.desc(), RFQ.id)
+    if buyer_status is None:
+        return db.scalars(query.limit(limit).offset(offset)).all()
+    if user.workspace != "buyer":
+        raise HTTPException(403, "Buyer workspace required")
+
+    # Filter before paging. One expired version must not hide another valid offer.
+    deadline = (select(func.max(Quote.expires_at))
+                .where(Quote.rfq_id == RFQ.id, Quote.state == "SENT").scalar_subquery())
+    expired = or_(
+        and_(RFQ.state.in_(("SUBMITTED", "QUOTED")), ~quotes.open_rfq_window(now)),
+        and_(RFQ.state == "QUOTED", or_(deadline.is_(None), deadline <= now)),
+    )
+    effective = case((expired, "EXPIRED"), else_=RFQ.state)
+    if buyer_status != "ALL":
+        query = query.where(effective == buyer_status)
+    query = (query.join(Product, Product.id == RFQ.product_id).join(Supplier, Supplier.id == Product.supplier_id)
+             .add_columns(effective, deadline, Supplier.name, Product.name, Product.market, Product.unit, func.count().over()))
+    return [
+        RFQView.model_validate(rfq).model_copy(update={
+            "overview": RFQOverview(status=label, quoted_until=until, supplier_name=supplier,
+                                    product_name=name, market=market, unit=unit, total=total)
+        })
+        for rfq, label, until, supplier, name, market, unit, total in db.execute(query.limit(limit).offset(offset))
+    ]
 
 
 @router.get("/rfqs/{rfq_id}", response_model=RFQView)
@@ -271,26 +308,29 @@ def list_orders(db: DB, user: CurrentUser, organization_id: str | None = None, s
         Product.id == Order.snapshot["product_id"].as_string(),
         Product.version == Order.snapshot["product_version"].as_integer(), Product.has_cover,
     ).exists()
-    query = select(Order, pending_receipt_amount().is_not(None), Provision, Contract.version, cover).select_from(
-        Order
-    ).outerjoin(Provision, Provision.order_id == Order.id).outerjoin(Contract, Contract.order_id == Order.id)
+    query = (select(Order, pending_receipt_amount().is_not(None), Provision, Contract.version, cover, Reservation)
+             .select_from(Order)
+             .outerjoin(Provision, Provision.order_id == Order.id)
+             .outerjoin(Contract, Contract.order_id == Order.id)
+             .outerjoin(Reservation, Reservation.order_id == Order.id))
     query = visible_to(query, Order, user, organization_id)
     if rfq_id is not None:
         query = query.where(Order.rfq_id == rfq_id)
     if state is not None:
         query = query.where(Order.state == state)
     rows = db.execute(query.order_by(Order.created_at.desc(), Order.id).limit(limit).offset(offset))
+    now = utcnow()
     return [{**OrderView.model_validate(order).model_dump(), "payment_pending_verification": pending,
+             "compute_reservation": reservation_summary(hold, now),
              "service_window": provision, "contract_version": version, "has_cover": has_cover}
-            for order, pending, provision, version, has_cover in rows]
+            for order, pending, provision, version, has_cover, hold in rows]
 
 
 def compute_reservation_summary(db: Session, order: Order) -> ComputeReservationSummary | None:
     if "compute_schedule" not in order.snapshot:
         return None
 
-    reservation = reservation_view(db, order)
-    return ComputeReservationSummary.model_validate(reservation) if reservation is not None else None
+    return reservation_summary(db.get(Reservation, order.id), utcnow())
 
 
 def visible_contract(
@@ -362,11 +402,18 @@ def read_order(order_id: str, db: DB, user: CurrentUser, organization_id: str | 
 @router.get("/orders/{order_id}/timeline", response_model=list[TimelineEvent])
 def order_timeline(order_id: str, db: DB, user: CurrentUser,
                    limit: Annotated[int, Query(ge=1, le=100)] = 50,
-                   after_id: Annotated[int, Query(ge=0)] = 0, organization_id: str | None = None):
+                   after_id: Annotated[int, Query(ge=0)] = 0, organization_id: str | None = None,
+                   include_receipts: bool = False):
     order = get_order(db, user, order_id, organization_id=organization_id)
-    events = db.scalars(select(AuditLog).where(AuditLog.entity_type == "order", AuditLog.entity_id == order_id,
-                                              AuditLog.id > after_id).order_by(AuditLog.id).limit(limit)).all()
-    if may_read_private_order_docs(order, user):
+    private = may_read_private_order_docs(order, user)
+    source = and_(AuditLog.entity_type == "order", AuditLog.entity_id == order_id)
+    if include_receipts and private:
+        # Receipt reviews are separate audit entities. Keep the same cursor and event order.
+        receipts = select(PaymentReceipt.id).where(PaymentReceipt.order_id == order.id)
+        source = or_(source, and_(AuditLog.entity_type == "payment_receipt", AuditLog.entity_id.in_(receipts),
+                                  AuditLog.action.in_(("payment_receipt.submitted", "payment_receipt.reviewed"))))
+    events = db.scalars(select(AuditLog).where(source, AuditLog.id > after_id).order_by(AuditLog.id).limit(limit)).all()
+    if private:
         return events
     return [
         TimelineEvent.model_validate(event).model_copy(update={"details": None})

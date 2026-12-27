@@ -115,7 +115,7 @@ function currentPolicy(ctx, subject, policy) {
 
 export async function renderRegions(ctx) {
   const back = ctx.marketSearch.regionReturn ?? "profile";
-  const {panel} = ctx.mount({title:msg("region.title"), back:"#" + back});
+  const {panel} = ctx.mount({loading:true, title:msg("region.title"), back:"#" + back});
   const {countries, choices, subject_id, policy} = await ctx.api("/users/me/supplier-regions");
   if (!ctx.current()) return;
   markup(panel, `<form class="region-editor" data-regions>

@@ -1,9 +1,9 @@
 from decimal import Decimal
 from typing import Annotated, Literal
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
-from fastapi import APIRouter, HTTPException
-from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
+from fastapi import APIRouter, Header, HTTPException
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -11,9 +11,9 @@ from .audit import audit
 from .db import utcnow
 from .dependencies import CurrentUser, DB, Operator
 from .domain.compute import Label, ProvisionInput, ProvisionView, ReservationView
-from .models import Contract, Payment, Product, Provision, Reservation, Resource, SLAEvent, Supplier
+from .models import Contract, Payment, Product, Provision, Reservation, Resource, SLAEvent, Supplier, SupplierEvidence
 from .services.billing import flag_compute_capacity_review, require_verified_credit
-from .services.catalog import check_supplier_access, get_supplier, require_open_intake
+from .services.catalog import check_supplier_access, get_supplier, ownership_limit, require_open_intake
 from .services.documents import require_order_attachment, require_supplier_attachment
 from .services.orders import get_order, require_no_approved_refund, require_order_authorization, require_order_state
 from .services.reservations import (
@@ -44,8 +44,18 @@ class ResourceView(ResourceInput):
     verified_by: str | None
 
 
+class EvidenceReplacement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    product_version: Annotated[int, Field(strict=True, ge=1)]
+    expected_valid_until: AwareDatetime
+    ownership_id: UUID
+    benchmark_id: UUID
+
+
 class VerificationInput(BaseModel):
     note: Note
+    expected_valid_until: AwareDatetime | None = None
     product_version: Annotated[int, Field(strict=True, ge=1)] | None = None
 
 
@@ -103,11 +113,14 @@ def refresh_reservation(order_id: UUID, db: DB, user: Operator):
     return reservation
 
 
-def require_resource_documents(db: Session, supplier: Supplier, ownership_reference: str, benchmark_reference: str) -> None:
-    ownership = require_supplier_attachment(db, supplier, ownership_reference)
-    benchmark = require_supplier_attachment(db, supplier, benchmark_reference)
+def require_resource_documents(db: Session, supplier: Supplier, resource: ResourceInput | Resource) -> None:
+    ownership = require_supplier_attachment(db, supplier, resource.ownership_reference)
+    benchmark = require_supplier_attachment(db, supplier, resource.benchmark_reference)
     if ownership is None or benchmark is None or ownership.sha256 == benchmark.sha256:
         raise HTTPException(422, "Distinct ownership and benchmark attachments are required")
+    limit = ownership_limit(db, supplier.id, resource.ownership_reference, utcnow())
+    if limit is not None and resource.rights_valid_until > limit:
+        raise HTTPException(409, "Resource evidence is unavailable or out of date")
 
 
 def check_resource_spec(resource: ResourceInput | Resource, product: Product) -> None:
@@ -122,22 +135,28 @@ def check_resource_spec(resource: ResourceInput | Resource, product: Product) ->
 
 
 @router.post("/compute/resources", response_model=ResourceView, status_code=201)
-def register_resource(body: ResourceInput, db: DB, user: CurrentUser):
+def register_resource(
+    body: ResourceInput, db: DB, user: CurrentUser,
+    idempotency_key: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None,
+):
     product = db.get(Product, str(body.product_id))
     if product is None or product.market != "COMPUTE":
         raise HTTPException(404, "Compute product not found")
-    supplier = get_supplier(db, product.supplier_id)
+    supplier = get_supplier(db, product.supplier_id, lock=True)
     check_supplier_access(db, user, supplier)
+    db.refresh(product, with_for_update={"read": True})
+    values = body.model_dump(exclude={"product_id"})
+    # The supplier lock serializes retries. A key identifies a submission, never a physical GPU or a proof file.
+    resource_id = str(uuid5(body.product_id, str(idempotency_key)) if idempotency_key else uuid4())
+    if idempotency_key and (existing := db.get(Resource, resource_id)):
+        if existing.product_id != product.id or any(getattr(existing, key) != value for key, value in values.items()):
+            raise HTTPException(409, "Resource evidence changed")
+        return existing
     check_resource_spec(body, product)
     if body.rights_valid_until <= utcnow():
         raise HTTPException(422, "Resource rights have expired")
-    require_resource_documents(db, supplier, body.ownership_reference, body.benchmark_reference)
-    row = Resource(
-        id=str(uuid4()),
-        product_id=product.id,
-        product_version=product.version,
-        **body.model_dump(exclude={"product_id"}),
-    )
+    require_resource_documents(db, supplier, body)
+    row = Resource(id=resource_id, product_id=product.id, product_version=product.version, **values)
     db.add(row)
     audit(db, user, "compute_resource", row.id, "REGISTERED")
     db.commit()
@@ -153,14 +172,56 @@ def list_resources(product_id: UUID, db: DB, user: CurrentUser):
     return db.scalars(select(Resource).where(Resource.product_id == product.id).order_by(Resource.id)).all()
 
 
+def locked_pool(db, resource_id, user):
+    link = db.execute(select(Product.id, Product.supplier_id).join(Resource).where(
+        Resource.id == str(resource_id),
+    )).one_or_none()
+    if not link:
+        raise HTTPException(404, "Compute resource not found")
+    # Use the same lock order as reservation writers and evidence withdrawal.
+    supplier = get_supplier(db, link.supplier_id, lock=True)
+    check_supplier_access(db, user, supplier)
+    product = db.get(Product, link.id, with_for_update={"read": True})
+    return supplier, product, db.get(Resource, str(resource_id), with_for_update=True)
+
+
+@router.post("/compute/resources/{resource_id}/evidence", response_model=ResourceView)
+def replace_expired_evidence(resource_id: UUID, body: EvidenceReplacement, db: DB, user: CurrentUser):
+    if user.is_operator:
+        raise HTTPException(403, "Supplier workspace required")
+    supplier, product, row = locked_pool(db, resource_id, user)
+    now = utcnow()
+    if (row.rights_valid_until > now or body.expected_valid_until != row.rights_valid_until
+            or product.version != body.product_version):
+        raise HTTPException(409, "Resource evidence changed")
+    check_resource_spec(row, product)
+    rights = db.get(SupplierEvidence, str(body.ownership_id))
+    report = db.get(SupplierEvidence, str(body.benchmark_id))
+    if (not rights or rights.supplier_id != supplier.id or rights.kind != "COMPUTE_RIGHTS"
+            or not rights.reviewed_at or rights.revoked_at or not rights.valid_until or rights.valid_until <= now
+            or not report or report.supplier_id != supplier.id or report.kind != "BENCHMARK"
+            or report.revoked_at or report.valid_until and report.valid_until <= now):
+        raise HTTPException(409, "Resource evidence is unavailable or out of date")
+    audit(db, user, "compute_resource", row.id, "EVIDENCE_REPLACED", {
+        "previous_ownership": row.ownership_reference, "previous_benchmark": row.benchmark_reference,
+        "previous_expiry": row.rights_valid_until.isoformat(), "previous_verifier": row.verified_by,
+        "previous_review": row.verified_at.isoformat() if row.verified_at else None,
+        "ownership_id": rights.id, "benchmark_id": report.id, "product_version": product.version,
+    })
+    row.ownership_reference = rights.reference
+    row.benchmark_reference = report.reference
+    row.rights_valid_until = min(rights.valid_until, report.valid_until or rights.valid_until)
+    row.verified_at = row.verified_by = None
+    require_resource_documents(db, supplier, row)
+    db.commit()
+    return row
+
+
 @router.post("/compute/resources/{resource_id}/verification", response_model=ResourceView)
 def verify_resource(resource_id: UUID, body: VerificationInput, db: DB, user: Operator):
-    product_id = db.scalar(select(Resource.product_id).where(Resource.id == str(resource_id)))
-    if not product_id:
-        raise HTTPException(404, "Compute resource not found")
-    # Lock in the same order as reservation writers. Rechecking a pool keeps its identity and existing holds.
-    product = db.get(Product, product_id, with_for_update={"read": True})
-    row = db.get(Resource, str(resource_id), with_for_update=True)
+    supplier, product, row = locked_pool(db, resource_id, user)
+    if body.expected_valid_until and row.rights_valid_until != body.expected_valid_until:
+        raise HTTPException(409, "Resource evidence changed")
     prior = row.product_version
     if body.product_version != product.version and (body.product_version is not None or prior != product.version):
         raise HTTPException(409, "Resource must be reviewed against current product version")
@@ -169,7 +230,7 @@ def verify_resource(resource_id: UUID, body: VerificationInput, db: DB, user: Op
     if row.rights_valid_until <= utcnow():
         raise HTTPException(409, "Resource rights have expired")
     check_resource_spec(row, product)
-    require_resource_documents(db, get_supplier(db, product.supplier_id), row.ownership_reference, row.benchmark_reference)
+    require_resource_documents(db, supplier, row)
     row.product_version = product.version
     row.verified_by = user.id
     row.verified_at = utcnow()

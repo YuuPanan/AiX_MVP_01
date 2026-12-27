@@ -10,7 +10,7 @@ from sqlalchemy import case, func, literal, select, union_all
 from .audit import SYSTEM_ACTIONS
 from .db import utcnow
 from .dependencies import CurrentUser, DB
-from .domain.compute import ProvisionView, ReservationView
+from .domain.compute import ComputeReservationSummary, ProvisionView, ReservationView
 from .domain.trade import ComputeScheduleView, ShortText, StatementView
 from .models import (
     AuditLog, Order, Payment, Product, Provision, Reservation, Resource, RFQ, SLAEvent, Supplier, Usage,
@@ -19,7 +19,8 @@ from .services.accounts import require_role
 from .services.billing import order_refunds, pending_receipt_amount, statement
 from .services.catalog import published_products
 from .services.orders import SELLERS
-from .services.reservations import blocking_reservations, reservation_status
+from .services.quotes import open_rfq_window
+from .services.reservations import blocking_reservations, reservation_status, reservation_summary
 
 router = APIRouter(prefix="/organizations/{organization_id}", tags=["Supplier monitor"])
 Category = Literal["ORDERS", "QUOTES", "SYSTEM"]
@@ -73,7 +74,7 @@ def supplier_overview(organization_id: str, db: DB, user: CurrentUser) -> Suppli
         func.count().filter(Order.state == "COMPLETED"),
     ).where(Order.supplier_organization_id == organization_id)).one()
     pending = db.scalar(select(func.count()).select_from(RFQ).where(
-        RFQ.supplier_organization_id == organization_id, RFQ.state == "SUBMITTED",
+        RFQ.supplier_organization_id == organization_id, RFQ.state == "SUBMITTED", open_rfq_window(now),
     ))
     published = set(db.scalars(published_products(now).where(
         Supplier.organization_id == organization_id,
@@ -166,6 +167,10 @@ class SupplierOrder(BaseModel):
     created_at: AwareDatetime
 
 
+class SupplierOrderListItem(SupplierOrder):
+    compute_reservation: ComputeReservationSummary | None
+
+
 class SupplierEvent(BaseModel):
     id: int
     action: str
@@ -231,20 +236,25 @@ def event_columns(organization_id):
     )
 
 
-@router.get("/supplier-orders", response_model=list[SupplierOrder])
+@router.get("/supplier-orders", response_model=list[SupplierOrderListItem])
 def list_supplier_orders(
     organization_id: str, db: DB, user: CurrentUser, state: ShortText | None = None,
     limit: PageLimit = 25, offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ):
     require_role(db, user, organization_id, *SELLERS)
-    query = (select(Order, pending_receipt_amount().is_not(None), Provision.opened_at.is_not(None))
+    query = (select(Order, pending_receipt_amount().is_not(None), Provision.opened_at.is_not(None), Reservation)
+             .select_from(Order)
              .outerjoin(Provision, Provision.order_id == Order.id)
+             .outerjoin(Reservation, Reservation.order_id == Order.id)
              .where(Order.supplier_organization_id == organization_id))
     if state is not None:
         query = query.where(Order.state == state)
     rows = db.execute(query.order_by(Order.created_at.desc(), Order.id).limit(limit).offset(offset)).all()
     usage = confirmed_usage(db, [row[0] for row in rows])
-    return [supplier_order(order, pending, opened, usage.get(order.id)) for order, pending, opened in rows]
+    now = utcnow()
+    return [{**supplier_order(order, pending, opened, usage.get(order.id)).model_dump(),
+             "compute_reservation": reservation_summary(hold, now)}
+            for order, pending, opened, hold in rows]
 
 
 @router.get("/supplier-orders/{order_id}", response_model=SupplierOrderMonitor)

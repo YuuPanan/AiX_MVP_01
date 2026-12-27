@@ -69,6 +69,7 @@ class ConversationMessage(MessageView):
 
 class ConversationContext(BaseModel):
     rfq_id: str
+    compute_starts_at: AwareDatetime | None
     product_name: str
     order_id: str | None
     state: str
@@ -94,6 +95,7 @@ def conversation(db, user, rfq, before_id, limit):
     peer = RFQ.buyer_organization_id if selling else RFQ.supplier_organization_id
     contexts = db.execute(select(
         RFQ.id.label("rfq_id"), RFQ.state, Product.name.label("product_name"), Order.id.label("order_id"),
+        RFQ.compute_schedule["starts_at"].as_string().label("compute_starts_at"),
         party_name(selling).label("peer_name"),
     ).select_from(RFQ).join(Product, Product.id == RFQ.product_id).join(Supplier, Supplier.id == Product.supplier_id)
         .join(Organization, Organization.id == peer).outerjoin(Order, Order.rfq_id == RFQ.id)

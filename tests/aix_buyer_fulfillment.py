@@ -54,7 +54,7 @@ def orders(p, entry, data, folder):
     cards = p.locator("[data-order-id]")
     expect(cards).to_have_count(3)
     target = cards.and_(p.locator(f'[data-order-id="{data.running}"]'))
-    expect(target.locator("progress")).to_have_attribute("value", "64")
+    expect(target.locator("progress")).to_have_attribute("value", "64.3")
     expect(target.locator("[data-window]")).to_contain_text("108 / 168")
     expect(target).to_contain_text(data.running)
     check_layout(p)
@@ -62,7 +62,7 @@ def orders(p, entry, data, folder):
     target.locator(f'a[href="#orders/{data.running}"]').click()
     details = p.locator(".order-detail")
     expect(details.locator("[data-resources]")).to_contain_text("QA-stage-two")
-    expect(details.locator("[data-resources] progress")).to_have_attribute("value", "64")
+    expect(details.locator("[data-resources] progress")).to_have_attribute("value", "64.3")
     expect(details.locator("[data-telemetry] dd")).to_have_text(["暂无数据"] * 4)
     expect(details.locator("[data-step=bill]")).to_be_attached()
     assert data.running in p.url

@@ -176,12 +176,23 @@ def check_detail(page, buying):
         expect(page.get_by_text(text, exact=False)).to_have_count(int(buying))
 
 
-def check_supplier_navigation(page, output):
+def expect_supplier_destination(page, desktop, mobile=None):
     current = page.locator(NAV + "[aria-current=page]")
+    if "/mobile/" in page.url:
+        expect(page.locator(NAV)).to_have_text(list(menu_for(page, "supplier").values()))
+        if mobile is None:
+            # A secondary screen must not highlight the dashboard or a different destination.
+            expect(current).to_have_count(0)
+            return
+        desktop = mobile
+    expect(current).to_have_attribute("href", "#" + desktop)
+
+
+def check_supplier_navigation(page, output):
     page.locator('.supplier-shortcuts a[href="#supply/products"]').click()
     expect(page.locator('[aria-label="供应档案"]')).to_be_visible()
     expect(page.locator('.catalog-link canvas').first).to_be_visible()
-    expect(current).to_have_attribute("href", "#supply")
+    expect_supplier_destination(page, "supply")
     for parent, child in (("rfqs", "quotes"), ("orders", "monitor")):
         mobile = "/mobile/" in page.url
         if mobile:
@@ -189,15 +200,15 @@ def check_supplier_navigation(page, output):
             page.locator(f'.supplier-shortcuts a[href="#{parent}"]').click()
         else:
             page.locator(f'{NAV}[href="#{parent}"]').click()
-        destination = ("supply" if parent == "rfqs" else "monitor") if mobile else parent
         tabs = page.locator(".supplier-views")
         expect(tabs.locator("a[aria-current=page]")).to_have_attribute("href", "#" + parent)
+        expect_supplier_destination(page, parent)
         tabs.locator(f'a[href="#{child}"]').click()
         expect(tabs.locator("a[aria-current=page]")).to_have_attribute("href", "#" + child)
-        expect(current).to_have_attribute("href", "#" + destination)
+        expect_supplier_destination(page, parent, "monitor" if child == "monitor" else None)
         page.reload()
         expect(tabs.locator("a[aria-current=page]")).to_have_attribute("href", "#" + child)
-        expect(current).to_have_attribute("href", "#" + destination)
+        expect_supplier_destination(page, parent, "monitor" if child == "monitor" else None)
         expect(page.locator("[data-inquiries]" if child == "quotes" else "[data-list]")).to_be_visible()
         page.screenshot(path=output / f"supplier-{child}.png")
         page.go_back()
@@ -243,6 +254,14 @@ def check_exclusive(page, entry, client, data, mode, output):
     for route in ("rfqs", "messages"):
         page.goto(entry + "#" + route)
         links = page.locator(f'[data-inquiries] a:not(.inbox-system)[href^="#{route}/"]')
+        if buying and route == "rfqs":
+            rows = page.locator("[data-inquiry]")
+            expect(rows).to_have_count(2)
+            for item in (data.trade, data.extra[mode]):
+                page.locator(f'[data-inquiry="{item["rfq_id"]}"]').click()
+                expect(links).to_have_count(1)
+                expect(links).to_have_attribute("href", "#rfqs/" + item["rfq_id"])
+            continue
         expect(links).to_have_count(2)
         assert {a.get_attribute("href") for a in links.all()} == {
             f"#{route}/{item['rfq_id']}" for item in (data.trade, data.extra[mode])}
@@ -253,7 +272,7 @@ def check_exclusive(page, entry, client, data, mode, output):
         expect(page.locator(f'a[href="#quotes/{data.trade["rfq_id"]}"]')).to_be_visible()
         page.locator(f'a[href="#quotes/{data.trade["rfq_id"]}"]').click()
         expect(page.locator("[data-refresh-quotes]")).to_be_visible()
-        expect(page.locator(NAV + "[aria-current=page]")).to_have_attribute("href", "#supply" if entry.endswith("/mobile/") else "#rfqs")
+        expect_supplier_destination(page, "rfqs")
         expect(page.locator(".supplier-views")).to_have_count(0)
         page.goto(entry + "#monitor")
         progress = page.locator('[data-list] a[href^="#monitor/"]')

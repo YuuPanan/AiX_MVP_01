@@ -14,7 +14,7 @@ PROBE = r"""
   const root=document.scrollingElement;
   if (root.scrollHeight > innerHeight+2 || root.scrollWidth > innerWidth+2) errors.push('viewport overflow '+root.scrollWidth+'x'+root.scrollHeight);
   const areas='body,main,.vendor-grid,.vendor-body,.vendor-line,.vendor-intro,.plan-pair,.plan-summary,.plan-card,.product-tabs,.region-editor,[data-match],.buyer-heading,.spending,.profile-menu,[data-entry],.workspace,.board,.board-body,.board-scroll,.figma-body,.figma-screen,.board-nav,.figma-nav,.store,.view,.market-dialog,.profile-account,.stack,form,.card,.record,.supplier-dashboard-grid,.fleet,.inbox-content,.offer-table,table,.search-bar,.supplier-filters,.dashboard-top';
-  const small='h1,h2,h3,p,.status-pill,main label, .store td, .store th, .inbox-heading, .order-guide, .store strong,dt,dd,summary';
+  const small='h1,h2,h3,p,.status-pill,main label, .store td, .store th, .inbox-heading, .order-guide, .store strong,.catalog-amount,.figma-price,.plan-cost strong,dt,dd,summary';
   const click='a[href],summary,button:not(:disabled),textarea,select,input:not([type=hidden],[type=file],[type=range]):not(:disabled)';
   for (const e of (document.querySelector('dialog[open]') || document).querySelectorAll(areas+','+small+','+click)) {
     // Intentional horizontal scrollers still need reachable controls.
@@ -26,7 +26,7 @@ PROBE = r"""
     const r=rect(e);
     if (e.classList.contains("sr-only") || !r.width || !r.height || getComputedStyle(e).visibility==='hidden') continue;
     if (e.closest('details:not([open])') && !e.closest('summary')) continue;
-    if (e.matches('.vendor-body dt, .order-detail > .record > dl dt, .notice-filter, [data-mode=operator] .thread-header h1')) {
+    if (e.matches('.vendor-body dt, .order-detail > .record > dl dt, .notice-filter, .notice-message h2, [data-mode=operator] .thread-header h1')) {
       const word=document.createRange();
       for (const node of e.childNodes) {
         if (node.nodeType!==Node.TEXT_NODE) continue;
@@ -37,12 +37,24 @@ PROBE = r"""
         }
       }
     }
-    if (e.matches('.monitor-controls select')) {
+    if (e.matches('.monitor-controls select, .offer-results select[name=sort]')) {
       const css=getComputedStyle(e), ctx=document.createElement('canvas').getContext('2d');
-      ctx.font=css.fontSize+' '+css.fontFamily;
+      ctx.font=css.fontWeight+' '+css.fontSize+' '+css.fontFamily;
       const text=Math.max(...Array.from(e.options,x=>ctx.measureText(x.label).width));
       const width=e.clientWidth-parseFloat(css.paddingLeft)-parseFloat(css.paddingRight);
-      if (width<text+16) report('clipped order status',e);
+      if (width<text+16) report('clipped select option',e);
+    }
+    if (e.matches('.catalog-amount, .plan-cost strong, .figma-price') && /\d/.test(e.innerText)) {
+      const luminance=color=>{
+        const [r,g,b]=color.match(/[\d.]+/g).slice(0,3).map(n=>n/255)
+          .map(c=>c<=0.04045 ? c/12.92 : ((c+0.055)/1.055)**2.4);
+        return 0.2126*r+0.7152*g+0.0722*b;
+      };
+      let bg=e;
+      while (bg && getComputedStyle(bg).backgroundColor==='rgba(0, 0, 0, 0)') bg=bg.parentElement;
+      const a=luminance(getComputedStyle(e).color);
+      const b=bg ? luminance(getComputedStyle(bg).backgroundColor) : 1;
+      if ((Math.max(a,b)+0.05)/(Math.min(a,b)+0.05)<4.5) report('low price contrast',e);
     }
     if (e.clientWidth && e.scrollWidth > e.clientWidth+2 && !e.matches('input,textarea,select')) {
       if (getComputedStyle(e).overflowX!=='auto' && getComputedStyle(e).overflowX!=='scroll')

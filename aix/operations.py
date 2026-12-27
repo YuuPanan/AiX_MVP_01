@@ -10,7 +10,7 @@ from .dependencies import AnyOperator, DB, Operator
 from .domain.catalog import Market
 from .domain.operations import ExceptionKind, FollowupInput, UtcTime
 from .models import Order, Payment, PaymentReceipt, Refund, User
-from .services.operations import assigned_queue, save_followup
+from .services.operations import assigned_queue, FINANCE_CASES, save_followup
 
 router = APIRouter(tags=["Operations"])
 
@@ -56,7 +56,7 @@ class OrderExceptionPage(BaseModel):
 @router.get("/admin/orders/exception-list", response_model=OrderExceptionPage)
 def list_exceptions(
     db: DB, user: Operator, kind: ExceptionKind | None = None,
-    assignment: Literal["mine", "unassigned", "overdue"] | None = None,
+    assignment: Literal["mine", "unassigned", "overdue", "handover"] | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ) -> OrderExceptionPage:
@@ -66,6 +66,10 @@ def list_exceptions(
         "mine": cases.c.owner_id == user.id,
         "unassigned": cases.c.owner_id.is_(None),
         "overdue": cases.c.due_at <= now,
+        "handover": cases.c.owner_id.in_(select(User.id).where(User.operator_duty == "disabled")) | and_(
+            cases.c.owner_id.in_(select(User.id).where(User.operator_duty == "finance")),
+            cases.c.kind.not_in(FINANCE_CASES),
+        ),
     }
     # Compute both sets of filter totals in the same snapshot, before pagination.
     totals_by_assignment = select(

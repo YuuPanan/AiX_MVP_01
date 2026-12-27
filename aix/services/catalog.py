@@ -5,10 +5,11 @@ from typing import Literal
 from sqlalchemy import Numeric, case, exists, func, or_, select
 from sqlalchemy.orm import Session, contains_eager, undefer
 
+from ..audit import audit
 from ..db import utcnow
 from ..domain.catalog import COMPUTE_UNITS, RIGHTS_KIND, TOKEN_UNITS
 from ..errors import BusinessError
-from ..models import MarketIntake, Organization, PilotIntake, Product, Supplier, SupplierEvidence, User
+from ..models import MarketIntake, Organization, PilotIntake, Product, Resource, Supplier, SupplierEvidence, User
 from ..settings import enabled_markets
 from .accounts import require_independent_personal, require_role
 
@@ -70,6 +71,34 @@ def rights_evidence(supplier: Supplier, now: datetime):
         SupplierEvidence.kind == RIGHTS_KIND[supplier.market],
         *active_rights(now),
     )
+
+
+def ownership_limit(db, supplier_id, reference, now):
+    # Direct legacy uploads have no evidence record. Where one exists, a withdrawn or lapsed
+    # right must not be restored by reusing its attachment or entering a later expiry.
+    count, latest = db.execute(select(
+        func.count(), func.max(SupplierEvidence.valid_until).filter(
+            SupplierEvidence.revoked_at.is_(None), SupplierEvidence.reviewed_at.is_not(None),
+        ),
+    ).where(SupplierEvidence.supplier_id == supplier_id, SupplierEvidence.kind == "COMPUTE_RIGHTS",
+            SupplierEvidence.reference == reference)).one()
+    return (latest or now) if count else None
+
+
+def restrict_resource_rights(db, user, evidence):
+    """The supplier is locked by the caller. Retain prior verification, orders and holds."""
+    db.flush()
+    until = ownership_limit(db, evidence.supplier_id, evidence.reference, evidence.revoked_at)
+    cutoff = max(evidence.revoked_at, until)
+    for pool in db.scalars(select(Resource).where(
+        Resource.product_id.in_(select(Product.id).where(Product.supplier_id == evidence.supplier_id)),
+        Resource.ownership_reference == evidence.reference, Resource.rights_valid_until > cutoff,
+    ).order_by(Resource.id).with_for_update()):
+        audit(db, user, "compute_resource", pool.id, "RIGHTS_RESTRICTED", {
+            "evidence_id": evidence.id, "previous_expiry": pool.rights_valid_until.isoformat(),
+            "effective_expiry": cutoff.isoformat(),
+        })
+        pool.rights_valid_until = cutoff
 
 
 def published_products(now: datetime | None = None):

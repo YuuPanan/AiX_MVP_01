@@ -216,7 +216,7 @@ export async function renderNotifications(ctx, id) {
   const fromInbox = id && id === ctx.supplierView.inboxEvent;
   if (!id) ctx.supplierView.inboxEvent = null;
   const { panel } = ctx.mount({
-    title: msg("nav.notifications"),
+    loading: Boolean(id), title: msg("nav.notifications"),
     back: fromInbox ? "#messages/system" : id ? "#notifications" : "#supply",
     backLabel: fromInbox ? msg("message.back") : id ? msg("notification.back") : msg("supplier.back"),
   });
@@ -237,7 +237,9 @@ export async function renderNotifications(ctx, id) {
         </dl><ul class="notice-feed" aria-label="${msg("notification.related")}">${eventRow(item, escape, false)}</ul>`, "beforeend");
     } catch (failure) {
       if ([403, 404].includes(failure.status)) throw failure;
-      markup(trace, `<p role="alert">${ctx.escape(errorText(failure))}</p>`, "beforeend");
+      markup(trace, `<p role="alert">${ctx.escape(errorText(failure))}</p>
+        <button class="secondary" type="button" data-retry>${msg("workspace.retry")}</button>`, "beforeend");
+      trace.querySelector("[data-retry]").onclick = ctx.refresh;
     }
     return;
   }

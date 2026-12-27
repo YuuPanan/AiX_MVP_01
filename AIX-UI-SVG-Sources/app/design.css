@@ -2,7 +2,7 @@
 :root {
   --surface: #fff; --page: #fafafa; --tint: #f5f5f5; --ink: #161616;
   --muted: #5e6064; --line: #e2e2e2; --input-line: #c5c6c8;
-  --action: #181818; --accent: #ff641a; --accent-ink: #b53d08; --price: #e54a04;
+  --action: #181818; --accent: #ff641a; --accent-ink: #b53d08; --price: var(--accent-ink);
   --active-bg: #fff2e9; --success: #08794f; --warning: #8b5108; --danger: #b42318;
   --radius: 14px; --control-radius: 9px; --small: .875rem; --text: 1rem;
   --title: clamp(1.625rem, 2.35vw, 2rem); --section: clamp(1.25rem, 1.7vw, 1.5rem);
@@ -94,6 +94,7 @@ body[data-mode] .board-header .wide-title {
   body[data-mode=supplier] .supplier-shortcuts a { text-align: left; }
 
   body[data-mode] :is(.workspace, #notice, #content) { width: 100%; }
+  .aix-mobile[data-mode="supplier"] :is(.supplier-tools, .figma-nav) { width: 100%; }
   body[data-mode] .board-scroll { padding: 16px var(--pad) 32px; }
   body[data-mode] .board-body { padding: 0; }
   body[data-mode] .board-nav { position: static; align-items: stretch; height: auto; padding: 5px 5px calc(5px + env(safe-area-inset-bottom)); gap: 3px; }
@@ -173,7 +174,18 @@ body[data-mode=supplier] .dashboard-caption time { margin-right: 6px; }
 .ops-intake [data-state=closed] summary, .case-late { color: var(--danger); }
 .ops-intake [data-state=closed] summary::marker { color: currentColor; }
 .ops-intake details[open] > :not(summary) { margin-bottom: 12px; }
-.case-filters { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.case-filters { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+.pool-proof small { display: block; overflow-wrap: anywhere; font-weight: 400; }
+.check-facts, .inspect-values { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 24px; }
+.check-facts { border-top: 1px solid var(--line); padding-top: 12px; }
+.inspect-work .case-head > *, .inspect-work .case-toolbar > *, .inspect-card { min-width: 0; overflow-wrap: anywhere; }
+.inspect-work [data-subject] small { display: block; color: var(--muted); font-weight: 400; }
+.inspect-values:empty { display: none; }
+.inspect-values p { display: grid; gap: 4px; color: var(--muted); font-size: var(--small); }
+.inspect-values strong { color: var(--ink); font-size: var(--text); font-variant-numeric: tabular-nums; }
+.inspect-card .case-head .inspect-ok { color: var(--success); background: var(--surface); }
+.inspect-card ul { margin: 0; padding-inline-start: 20px; display: grid; gap: 6px; }
+.inspect-card .actions { padding-top: 12px; border-top: 1px solid var(--line); }
 .case-filters button {
   display: grid; align-content: space-between; gap: 6px; text-align: start; min-width: 0;
   padding: 16px 20px; color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius);
@@ -203,6 +215,7 @@ body label.staff-check input { flex: none; width: 22px; height: 22px; min-height
   .case-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .case-filters button, .ops-region .record { padding: 12px; }
   .case-filters b { font-size: 24px; }
+  .case-filters [data-assignment=handover] { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; }
   .ops-work .case-toolbar label { flex-basis: 100%; max-width: none; }
   .ops-intake { gap: 6px; }
   .ops-intake .record { padding-block: 4px; }

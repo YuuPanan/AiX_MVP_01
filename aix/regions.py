@@ -4,13 +4,16 @@
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict
 from sqlalchemy import or_, select
 
+from .adapters.provider import provider_review
 from .audit import audit
 from .dependencies import CurrentUser, DB, OperationsOperator
-from .domain.regions import Codes, COUNTRIES, ProcurementRegions, SupplyRegions
+from .domain.catalog import Market
+from .domain.regions import Codes, COUNTRIES, ProcurementRegions, RegionCode, SupplyRegions
 from .models import Organization
+from .services.catalog_review import catalog_review
 from .services.regions import policy_state, save_policy, save_scope, scope_state
 
 
@@ -43,6 +46,22 @@ def save_preferences(body: Preferences, db: DB, user: CurrentUser):
     audit(db, user, "user", user.id, "user.supplier_regions_changed")
     db.commit()
     return body
+
+
+@router.get("/admin/system/catalog-checks")
+def check_catalog(
+    db: DB, _user: OperationsOperator, market: Market, q: Annotated[str, Query(max_length=120)] = "",
+    buyer_id: Annotated[str | None, Query(min_length=1, max_length=36)] = None,
+    required_deployment_country: RegionCode | None = None, starts_at: AwareDatetime | None = None,
+    duration_hours: Annotated[int | None, Query(ge=1, le=2160)] = None,
+    gpu_count: Annotated[int | None, Query(ge=1, le=10_000)] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20, offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+):
+    return catalog_review(
+        db, market, provider_review()[0] if market == "TOKEN_API" else {}, q=q, buyer_id=buyer_id,
+        required=required_deployment_country, starts_at=starts_at, duration_hours=duration_hours, gpu_count=gpu_count,
+        limit=limit, offset=offset,
+    )
 
 
 @router.get("/admin/organizations/region-directory")

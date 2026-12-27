@@ -316,7 +316,7 @@ def check_gpu_fixture(page, entry, output, order):
     page.goto(entry + "#supply")
     expect(page.locator(".supplier-metrics")).to_be_visible()
     page.route(route, inject)
-    detail = page.locator("[data-order-usage]")
+    detail = page.locator(f'[data-monitor-id="{oid}"] [data-order-usage]')
     for label, quota, expected in (("60", "240", "60%"), ("no-quota", None, "无可用配额数据"),
                                    ("over", "120", "120%")):
         sample["quota"] = quota

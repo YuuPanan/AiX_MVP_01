@@ -19,7 +19,10 @@ async function directory(ctx) {
     `<article class="record stack">
       <h2>${name(ctx, org)}</h2><small>${ctx.escape(org.id)}</small>
       <p>${msg("region.registered")} · ${region(org.registration_country)}</p>
-      <a class="secondary" data-region-org href="#ops/regions/${encodeURIComponent(org.id)}">${msg("review_area.organization")}</a>
+      <div class="actions">
+        <a class="secondary" data-region-org href="#ops/regions/${encodeURIComponent(org.id)}">${msg("review_area.organization")}</a>
+        <a class="secondary" data-check-org href="#ops/catalog/${encodeURIComponent(org.id)}">${msg("inspect.for_buyer")}</a>
+      </div>
     </article>`, msg("review_area.no_match"));
   ctx.bind(panel.querySelector("form"), async fields => {
     query.offset = 0;

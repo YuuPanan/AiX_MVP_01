@@ -11,7 +11,10 @@ import httpx
 from ..domain.regions import COUNTRIES
 from ..domain.usage import Message, ProviderChat, UsageTerms, reference_value, response_identifier
 from ..errors import BusinessError
-from ..settings import IMAGE_PROVIDER_PREFIX, PRIMARY_PROVIDER_PREFIX, SECOND_PROVIDER_PREFIX, secret
+from ..settings import (
+    IMAGE_PROVIDER_PREFIX, PRIMARY_PROVIDER_PREFIX, SECOND_PROVIDER_PREFIX, placeholder_destination,
+    secret, verified_regions_required,
+)
 
 
 @dataclass(frozen=True)
@@ -36,60 +39,109 @@ class ProviderConfig:
         )
 
 
-def provider_product_prefixes() -> dict[str, str]:
+def provider_bindings() -> dict[str, str]:
     prefixes = [PRIMARY_PROVIDER_PREFIX]
     for optional in (SECOND_PROVIDER_PREFIX, IMAGE_PROVIDER_PREFIX):
         if any(name.startswith(optional) for name in environ):
             prefixes.append(optional)
-    products = {}
+    bindings = {prefix: environ.get(f"{prefix}PRODUCT_ID", "") for prefix in prefixes}
+    ids = list(bindings.values())
+    for prefix, product_id in bindings.items():
+        try:
+            if str(UUID(product_id)) != product_id or ids.count(product_id) != 1:
+                bindings[prefix] = ""
+        except ValueError:
+            bindings[prefix] = ""
+    return bindings
+
+
+def provider_product_prefixes() -> dict[str, str]:
+    bindings = provider_bindings()
+    if not all(bindings.values()):
+        raise BusinessError(503, "Pilot provider product IDs are incomplete or invalid")
+    return {product_id: prefix for prefix, product_id in bindings.items()}
+
+
+def inspect_profile(prefix: str, *, commercial: bool) -> tuple[ProviderConfig | None, list[str]]:
+    """One parser for startup, live calls and offline diagnostics. Only field names may leave the host."""
+    errors = []
+
+    def reference(field):
+        try:
+            return reference_value.validate_python(environ[prefix + field])
+        except (KeyError, ValueError):
+            errors.append(field)
+
+    def rate(field):
+        try:
+            value = Decimal(environ[prefix + field])
+            if value.is_finite() and 0 <= value < Decimal("100000000") and value == value.quantize(Decimal("0.00000001")):
+                return value
+        except (KeyError, ValueError, InvalidOperation):
+            pass
+        errors.append(field)
+
+    host = ""
     try:
-        for prefix in prefixes:
-            product_id = environ[f"{prefix}PRODUCT_ID"]
-            if str(UUID(product_id)) != product_id or product_id in products:
-                raise ValueError
-            products[product_id] = prefix
-    except (KeyError, ValueError):
-        raise BusinessError(503, "Pilot provider product IDs are incomplete or invalid") from None
-    return products
+        raw = environ[prefix + "PROVIDER_URL"]
+        endpoint = httpx.URL(raw)
+        host = endpoint.host.rstrip(".").casefold()
+        if (endpoint.scheme != "https" or not host or endpoint.userinfo or endpoint.fragment or endpoint.query
+                or host == "sandbox.invalid" or host.endswith(".sandbox.invalid")
+                or commercial and placeholder_destination(raw)):
+            errors.append("PROVIDER_URL")
+    except (KeyError, ValueError, httpx.InvalidURL):
+        errors.append("PROVIDER_URL")
+    try:
+        key = secret(prefix + "PROVIDER_KEY")
+        if (not key.isascii() or not key.isprintable() or " " in key or key.casefold() == "local-only"
+                or key.casefold() == "staging-bootstrap-only" and (commercial or not host.endswith(".invalid"))):
+            errors.append("PROVIDER_KEY")
+    except ValueError:
+        errors.append("PROVIDER_KEY")
+    model = reference("PROVIDER_MODEL")
+    if model and model.casefold() == "aix-sandbox-text":
+        errors.append("PROVIDER_MODEL")
+    provider_id = reference("PROVIDER_ID")
+    version = reference("PROVIDER_MODEL_VERSION")
+    region = reference("PROVIDER_REGION")
+    country = environ.get(prefix + "PROVIDER_COUNTRY")
+    if (commercial or country is not None) and country not in COUNTRIES:
+        errors.append("PROVIDER_COUNTRY")
+    rate_version = reference("PROVIDER_RATE_VERSION")
+    currency = environ.get(prefix + "PROVIDER_CURRENCY")
+    if currency not in {"USD", "CNY"}:
+        errors.append("PROVIDER_CURRENCY")
+    if prefix == IMAGE_PROVIDER_PREFIX:
+        input_rate, output_rate = Decimal(0), rate("RATE_PER_IMAGE")
+    else:
+        input_rate, output_rate = rate("INPUT_RATE_PER_MILLION"), rate("OUTPUT_RATE_PER_MILLION")
+    if errors:
+        return None, errors
+    return ProviderConfig(
+        endpoint, key, model, currency, input_rate, output_rate, provider_id, version, region, rate_version, country,
+    ), []
+
+
+def provider_review():
+    slots, routes = {}, {}
+    names = {PRIMARY_PROVIDER_PREFIX: "primary", SECOND_PROVIDER_PREFIX: "secondary", IMAGE_PROVIDER_PREFIX: "image"}
+    for prefix, product_id in provider_bindings().items():
+        provider, errors = inspect_profile(prefix, commercial=True)
+        if not product_id:
+            errors.insert(0, "PRODUCT_ID")
+        slots[names[prefix]] = errors
+        if not errors:
+            modality = "IMAGE" if prefix == IMAGE_PROVIDER_PREFIX else "TEXT"
+            routes[product_id] = (provider.country, provider.model_version, modality)
+    return routes, {"status": "blocked" if any(slots.values()) else "configuration_checked", "slots": slots}
 
 
 def read_provider_settings(prefix: str) -> ProviderConfig:
-    try:
-        endpoint = httpx.URL(environ[f"{prefix}PROVIDER_URL"])
-        key = secret(f"{prefix}PROVIDER_KEY")
-        model = reference_value.validate_python(environ[f"{prefix}PROVIDER_MODEL"])
-        provider_id = reference_value.validate_python(environ[f"{prefix}PROVIDER_ID"])
-        version = reference_value.validate_python(environ[f"{prefix}PROVIDER_MODEL_VERSION"])
-        region = reference_value.validate_python(environ[f"{prefix}PROVIDER_REGION"])
-        country = environ.get(f"{prefix}PROVIDER_COUNTRY")
-        if country is not None and country not in COUNTRIES:
-            raise ValueError
-        rate_version = reference_value.validate_python(environ[f"{prefix}PROVIDER_RATE_VERSION"])
-        currency = environ[f"{prefix}PROVIDER_CURRENCY"]
-        if prefix == IMAGE_PROVIDER_PREFIX:
-            input_rate = Decimal(0)
-            output_rate = Decimal(environ[f"{prefix}RATE_PER_IMAGE"])
-        else:
-            input_rate = Decimal(environ[f"{prefix}INPUT_RATE_PER_MILLION"])
-            output_rate = Decimal(environ[f"{prefix}OUTPUT_RATE_PER_MILLION"])
-        host = endpoint.host.rstrip(".").casefold()
-        if (
-            endpoint.scheme != "https" or not endpoint.host or endpoint.userinfo or endpoint.fragment
-            or endpoint.query or not key.strip()
-            or (key.strip().casefold() == "staging-bootstrap-only" and not host.endswith(".invalid"))
-            or host == "sandbox.invalid" or host.endswith(".sandbox.invalid")
-            or key.strip().casefold() == "local-only" or model.casefold() == "aix-sandbox-text"
-            or currency not in {"USD", "CNY"}
-            or any(
-                not rate.is_finite() or not 0 <= rate < Decimal("100000000")
-                or rate != rate.quantize(Decimal("0.00000001"))
-                for rate in (input_rate, output_rate)
-            )
-        ):
-            raise ValueError
-    except (KeyError, ValueError, InvalidOperation, httpx.InvalidURL):
-        raise BusinessError(503, "Pilot provider configuration is incomplete or invalid") from None
-    return ProviderConfig(endpoint, key, model, currency, input_rate, output_rate, provider_id, version, region, rate_version, country)
+    provider, _ = inspect_profile(prefix, commercial=False)
+    if provider is None:
+        raise BusinessError(503, "Pilot provider configuration is incomplete or invalid")
+    return provider
 
 
 def validate_provider_settings() -> None:
@@ -97,17 +149,24 @@ def validate_provider_settings() -> None:
         read_provider_settings(prefix)
 
 
+def call_settings(prefix: str) -> ProviderConfig:
+    config = read_provider_settings(prefix)
+    if verified_regions_required() and placeholder_destination(environ[prefix + "PROVIDER_URL"]):
+        raise BusinessError(503, "Pilot provider configuration is incomplete or invalid")
+    return config
+
+
 def provider_settings(product_id: str) -> ProviderConfig:
     prefix = provider_product_prefixes().get(product_id)
     if prefix is None or prefix == IMAGE_PROVIDER_PREFIX:
         raise BusinessError(503, "No pilot provider configured for this product")
-    return read_provider_settings(prefix)
+    return call_settings(prefix)
 
 
 def image_provider_settings(product_id: str) -> ProviderConfig:
     if provider_product_prefixes().get(product_id) != IMAGE_PROVIDER_PREFIX:
         raise BusinessError(503, "No pilot image provider configured for this product")
-    return read_provider_settings(IMAGE_PROVIDER_PREFIX)
+    return call_settings(IMAGE_PROVIDER_PREFIX)
 
 
 class InvalidProviderResponse(ValueError):

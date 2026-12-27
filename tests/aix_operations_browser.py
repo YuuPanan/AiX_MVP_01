@@ -47,7 +47,7 @@ def inspect(page, folder, screen):
             page.evaluate("document.fonts.ready")
             issues = page.evaluate("""() => {
               const problems = [];
-              const scroll = document.querySelector('.board-scroll');
+              const scroll = document.querySelector('.board-scroll, .figma-body');
               if (scroll.scrollWidth > scroll.clientWidth+1 || document.documentElement.scrollWidth > innerWidth)
                 problems.push('overflow');
               for (const e of document.querySelectorAll('button,a,summary,input,select,textarea')) {
@@ -63,6 +63,10 @@ def inspect(page, folder, screen):
                     "e => e.scrollIntoView({block: 'center', behavior: 'instant'})"
                 )
             shot(page, folder, f"{width}-{lang}-{screen}")
+            if screen in ("capacity", "model"):
+                page.locator("[data-inspected]").first.evaluate("el => el.scrollIntoView({block:'center', behavior:'instant'})")
+                shot(page, folder, f"{width}-{lang}-{screen}-result")
+                page.locator("[data-inspect]").evaluate("el => el.scrollIntoView({block:'center', behavior:'instant'})")
             toggle.click()
     page.set_viewport_size(initial)
 

@@ -1,3 +1,5 @@
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import and_, or_, select, union_all
@@ -5,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from ..audit import audit
 from ..db import utcnow
-from ..domain.compute import ReservationView, free_cards
+from ..domain.compute import ComputeReservationSummary, ReservationView, free_cards
 from ..errors import BusinessError
 from ..models import Order, Product, Provision, Reservation, Resource, SupplierEvidence, User
 from .orders import require_order_authorization
@@ -35,6 +37,12 @@ def reservation_status(reservation: Reservation, now: datetime) -> str:
     return reservation.status
 
 
+def reservation_summary(hold: Reservation | None, now: datetime) -> ComputeReservationSummary | None:
+    if hold is None:
+        return None
+    return ComputeReservationSummary(status=reservation_status(hold, now), expires_at=hold.expires_at)
+
+
 def reservation_view(db: Session, order: Order) -> ReservationView | None:
     reservation = db.get(Reservation, order.id)
     if reservation is None:
@@ -61,6 +69,69 @@ def occupied_periods(db: Session, resource_ids, starts_at: datetime, ends_at: da
 
     reserved = periods(Reservation).where(blocking_reservations(now))
     return db.execute(union_all(periods(Provision), reserved))
+
+
+@dataclass
+class PoolSnapshot:
+    available: int | None
+    registered: int = 0
+    total_pools: int = 0
+    verified_pools: int = 0
+    valid_pools: int = 0
+    covered_pools: int = 0
+
+    def issue(self):
+        if not self.total_pools:
+            return "pool_missing"
+        if not self.registered:
+            return "pool_version"
+        if not self.verified_pools:
+            return "pool_review"
+        if not self.valid_pools:
+            return "pool_expired"
+        if self.available is not None and not self.covered_pools:
+            return "pool_window"
+        return None
+
+
+def capacity_snapshot(db, rows, start, end, now):
+    """Read the same single-pool availability for buyers and pre-launch checks without reserving cards."""
+    pools = {p.id: PoolSnapshot(0 if start and p.unit == "GPU_HOUR" else None) for p in rows}
+    if not pools:
+        return pools
+    assets = db.execute(
+        select(Resource.id, Resource.product_id, Resource.gpu_count, Resource.verified_at,
+               Resource.rights_valid_until, Resource.product_version, Product.version, SupplierEvidence.valid_until)
+        .join(Product, Product.id == Resource.product_id)
+        .outerjoin(SupplierEvidence, SupplierEvidence.id == Product.publication_evidence_id)
+        .where(Resource.product_id.in_(pools))
+    )
+    eligible = {}
+    for asset in assets:
+        pool = pools[asset.product_id]
+        pool.total_pools += 1
+        if asset.product_version != asset.version:
+            continue
+        pool.registered += asset.gpu_count
+        if not asset.verified_at:
+            continue
+        pool.verified_pools += 1
+        if asset.rights_valid_until <= now:
+            continue
+        pool.valid_pools += 1
+        if pool.available is not None and asset.rights_valid_until >= end:
+            pool.covered_pools += 1
+            if asset.valid_until and asset.valid_until >= end:
+                eligible[asset.id] = asset
+    if eligible:
+        periods = defaultdict(list)
+        for row in occupied_periods(db, list(eligible), start, end, now):
+            periods[row.resource_id].append(row)
+        for asset in eligible.values():
+            pool = pools[asset.product_id]
+            free = free_cards(asset.gpu_count, start, end, periods[asset.id])
+            pool.available = max(pool.available, free)
+    return pools
 
 
 def capacity_available(db: Session, resource: Resource, starts_at: datetime, ends_at: datetime,

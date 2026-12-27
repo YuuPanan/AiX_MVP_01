@@ -23,6 +23,7 @@ const reservationLabels = {
 
 const timelineLabels = {
   "order.created": msg("event.order_created"), "contract.archived": msg("event.contract_archived"), "contract.confirmed": msg("event.contract_confirmed"),
+  "payment_receipt.submitted": msg("purchase.receipt_sent"),
   "payment.awaiting_verification": msg("event.payment_pending"), "payment.verified": msg("event.verified"),
   "fulfillment.started": msg("event.started"), "order.delivered": msg("event.submitted"), "delivery.accepted": msg("event.delivery_accepted"),
   "order.completed": msg("event.closed"), "dispute.opened": msg("event.dispute_opened"), "dispute.evidence_added": msg("event.dispute_evidence"), "dispute.resolved": msg("event.dispute_resolved"),
@@ -39,11 +40,67 @@ const orderStates = Object.keys(statusLabels).slice(0, 9);
 const pageSize = 30;
 const latestListRequest = new WeakMap();
 const status = (key) => statusLabels[key] ?? key;
+// Reschedule when a page, order list or conversation changes. Only the next deadline needs a timer.
+export function watchDeadlines(ctx) {
+  let timer;
+  ctx.viewSignal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  return (deadlines = [], onDue) => {
+    clearTimeout(timer);
+    const pending = deadlines.slice();
+    function check() {
+      if (!ctx.current()) return;
+      let next = Infinity;
+      const now = Date.now();
+      pending.forEach((deadline, index) => {
+        if (deadline <= now) {
+          pending[index] = NaN;
+          onDue(index);
+        } else if (deadline < next) next = deadline;
+      });
+      if (Number.isFinite(next)) timer = setTimeout(check, Math.min(next - now, 2_147_483_647));
+    }
+    check();
+  };
+}
+
+function pendingHold(order) {
+  if (!["CONTRACT_PENDING", "PAYMENT_PENDING"].includes(order.state ?? order.order_state)) return;
+  return order.compute_reservation ?? order.reservation;
+}
+
+export function holdDeadline(order) {
+  const hold = pendingHold(order);
+  return hold?.status === "HELD" ? Date.parse(hold.expires_at) : NaN;
+}
+
+export function hasExpiredHold(order) {
+  return pendingHold(order)?.status === "EXPIRED" || holdDeadline(order) <= Date.now();
+}
+
+export function reservationWarning(order) {
+  const expired = hasExpiredHold(order);
+  if (!expired && !Number.isFinite(holdDeadline(order))) return "";
+  return `<p class="notice" aria-live="polite" data-reservation-warning${expired ? "" : " hidden"}>${msg("order.guide.expired")}</p>`;
+}
+
+export function watchOrderHolds(ctx, panel) {
+  const watch = watchDeadlines(ctx);
+  return items => watch((items ?? []).map(holdDeadline), i => {
+    const order = items[i];
+    const card = panel.querySelector(`[data-order-id="${CSS.escape(order.id)}"]`);
+    const warning = card?.querySelector("[data-reservation-warning]");
+    if (!warning) return;
+    warning.hidden = false;
+    setText(card.querySelector("[data-order-status]"), orderStatus(order));
+  });
+}
+
 export function orderStatus(order) {
   const state = order.state ?? order.order_state;
   if (state !== "PAYMENT_PENDING") return status(state);
   const pending = order.payment_pending_verification || (order.statement ?? order).payment_status === "PENDING_VERIFICATION";
-  return pending ? status("PENDING_VERIFICATION") : msg("order.status.pending_payment");
+  if (pending) return status("PENDING_VERIFICATION");
+  return hasExpiredHold(order) ? msg("event.expired_reservation") : msg("order.status.pending_payment");
 }
 
 export const buyerName = (record) => record.buyer_account_type === "PERSONAL"
@@ -107,6 +164,7 @@ export async function records(ctx, panel, path, query, row, empty, onPage, backg
   const reload = () => records(ctx, panel, path, query, row, empty, onPage);
   latestListRequest.set(panel, current);
   results.setAttribute("aria-busy", "true");
+  if (!background) markup(results, `<p role="status" class="muted">${msg("common.loading")}</p>`);
   panel.querySelector("[data-prev]").disabled = true;
   panel.querySelector("[data-next]").disabled = true;
   try {
@@ -204,8 +262,9 @@ export function supplierOrderCard(order, escape, monitor = false) {
   return `<article class="record supplier-order" data-order-id="${escape(order.id)}">
     <div class="row between">
       <h2>${msg("order.reference", { id: short(order.id) })}</h2>
-      <span class="status-pill" data-state="${escape(order.state)}">${escape(orderStatus(order))}</span>
+      <span class="status-pill" data-order-status data-state="${escape(order.state)}">${escape(orderStatus(order))}</span>
     </div>
+    ${reservationWarning(order)}
     <p>${escape(order.product_name)} · ${escape(buyerName(order))}</p>
     <p class="row between"><strong>${escape(amount(order.amount, order.currency))}</strong><small>${date(order.created_at)}</small></p>
     ${orderUsage(order, escape)}

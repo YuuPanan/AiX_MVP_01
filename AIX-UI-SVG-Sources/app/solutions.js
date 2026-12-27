@@ -71,9 +71,11 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
   <dl class="plan-summary"></dl>
   <form data-usage hidden>
     <label>${msg("plan.task")}<select name="task">${options(tasks, values.task ?? state.industry, false)}</select></label>
-    <label>${msg("plan.model")}<select name="model"></select></label>
+    <div class="plan-choice"><label>${msg("plan.model")}<select name="model" aria-describedby="plan-model"></select></label>
+      <small id="plan-model"></small></div>
     <label>${msg("region.required")}<select name="required_deployment_country">${options(countries,values.required_deployment_country)}</select></label>
-    <label>${msg("plan.gpu")}<select name="gpu"></select></label>
+    <div class="plan-choice"><label>${msg("plan.gpu")}<select name="gpu" aria-describedby="plan-gpu"></select></label>
+      <small id="plan-gpu"></small></div>
     ${usageFields(values)}
     <small data-time-zone>${msg("common.zone",{zone:Intl.DateTimeFormat().resolvedOptions().timeZone})}</small>
   </form>
@@ -131,10 +133,15 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
     setText(panel.querySelector("[data-guide]"), guides[values.task]);
     matches();
   }
+  function describeChoice(field) {
+    const description = form.querySelector("#plan-" + field.name);
+    description.textContent = field.value ? field.selectedOptions[0].textContent : "";
+  }
   function select(field, list, current, fallback) {
     const entries = Object.fromEntries(list.map(p => [h(p.id),
-      h([p.specification.model ?? p.specification.gpu_model, p.specification.model_version, p.supplier_name, p.name, p.currency].filter(Boolean).join(" · "))]));
+      h([p.specification.model ?? p.specification.gpu_model, p.specification.model_version, p.currency, p.supplier_name, p.name].filter(Boolean).join(" · "))]));
     markup(field, list.length ? options(entries, current in entries ? current : fallback?.id, false) : `<option value="">${msg("market.empty")}</option>`);
+    describeChoice(field);
   }
   async function update(id) {
     try {
@@ -174,7 +181,15 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
   form.onsubmit = e => e.preventDefault();
   form.oninput = e => {
     const key = e.target.name;
-    if (["model","gpu"].includes(key)) state[key] = e.target.value;
+    if (["model","gpu"].includes(key)) {
+      state[key] = e.target.value;
+      describeChoice(e.target);
+      if (cards.inert) {
+        // The pending estimate will use the latest selection.
+        cards.replaceChildren();
+        return;
+      }
+    }
     if (["model","gpu","task"].includes(key) && state.values && !cards.inert && cards.childElementCount) {
       state.values.task = fields.task.value;
       draw();

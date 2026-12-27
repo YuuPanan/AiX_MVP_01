@@ -6,6 +6,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -22,7 +23,8 @@ from tests.scratch import verify_scratch
 
 def main():
     verify_scratch("DATABASE_URL", "aix", "aix_regression")
-    with patch.dict(environ, AIX_REQUIRE_VERIFIED_REGIONS="1"), TestClient(create_app()) as client:
+    with (patch.dict(environ, AIX_REQUIRE_VERIFIED_REGIONS="1"), TestClient(create_app()) as client,
+          patch.object(httpx.HTTPTransport, "handle_request", side_effect=AssertionError("Unexpected network"))):
         actor_id, ops = staff(client, "operations")
         _, finance = staff(client, "finance")
         company, buyer = create_company(client, ops, "QA geography buyer")
@@ -106,7 +108,23 @@ def main():
         environ["AIX_TOKEN_PROVIDER_COUNTRY"] = "JP"
         eligible("processing")
         environ["AIX_TOKEN_PROVIDER_COUNTRY"] = "SG"
+        preview = "/admin/system/catalog-checks"
+
+        def issues():
+            page = request(client, "GET", preview, ops, params={
+                "market": "TOKEN_API", "buyer_id": company, "q": api["id"],
+            }).json()
+            return page["items"][0]["issues"]
+
+        with patch.dict(environ, AIX_TOKEN_PROVIDER_URL="https://placeholder.invalid/v1/chat/completions"):
+            eligible("processing")
+            assert issues() == ["route_missing"]
+        environ["AIX_TOKEN_PROVIDER_URL"] = "https://synthetic-gateway.internal/v1/chat/completions"
+        with patch.dict(environ, AIX_TOKEN_PROVIDER_COUNTRY="JP"):
+            assert issues() == ["route_country"]
+        assert not issues()
         with patch.dict(environ, AIX_TOKEN_PROVIDER_MODEL_VERSION="wrong-version"):
+            assert issues() == ["route_model"]
             eligible("processing")
         rfq = eligible("eligible")
         quote = request(client, "POST", f"/rfqs/{rfq['id']}/quotes", seller, status=201, json={

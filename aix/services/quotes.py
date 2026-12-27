@@ -2,7 +2,7 @@
 
 from decimal import Decimal
 
-from sqlalchemy import select, update
+from sqlalchemy import DateTime, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..audit import audit
@@ -19,6 +19,12 @@ from .catalog import get_published_product, require_open_intake
 from .orders import BUYERS, get_order, get_rfq, require_order_state, SELLERS
 from .regions import require_regions
 from .reservations import check_reorder_compute_window, ensure_compute_reservation
+
+
+def open_rfq_window(now):
+    """SQL counterpart of require_future_schedule for the awaiting-quote queue."""
+    start = RFQ.compute_schedule["starts_at"].as_string().cast(DateTime(timezone=True))
+    return or_(RFQ.compute_schedule.is_(None), start > now)
 
 
 def transaction_snapshot(product: Product, supplier: Supplier, buyer: Organization, seller: Organization,

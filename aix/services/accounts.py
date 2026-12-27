@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, EmailStr, StringConstraints, field_validator
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -95,7 +95,18 @@ def create_operator(db: Session, email: str, password: str, *, duty: str = "admi
     return user
 
 
-def change_operator_duty(db: Session, email: str, duty: str, reason: str) -> None:
+def staff_counts(db: Session) -> dict[str, int]:
+    counts = dict.fromkeys((*OPERATOR_DUTIES, "disabled"), 0)
+    for duty, number in db.execute(select(User.operator_duty, func.count()).where(
+        User.is_operator.is_(True), ~User.email.ilike("%" + SANDBOX_EMAIL_SUFFIX),
+    ).group_by(User.operator_duty)):
+        counts[duty or "admin"] = number
+    return counts
+
+
+def change_operator_duty(
+    db: Session, email: str, duty: str, reason: str, *, expected_duty: str | None = None,
+) -> None:
     if duty not in (*OPERATOR_DUTIES, "disabled") or not 1 <= len(reason.strip()) <= 500 or "\x00" in reason:
         raise ValueError("A valid duty and reason are required")
     user = db.scalar(select(User).where(User.email == email.lower(), User.is_operator.is_(True)))
@@ -106,6 +117,8 @@ def change_operator_duty(db: Session, email: str, duty: str, reason: str) -> Non
                .order_by(LoginSession.token_hash).with_for_update()).all()
     db.refresh(user, with_for_update=True)
     previous = user.operator_duty or "admin"
+    if expected_duty is not None and previous != expected_duty:
+        raise ValueError("Operator duty changed. Repeat the duty preview.")
     if previous == duty:
         return
     user.operator_duty = None if duty == "admin" else duty

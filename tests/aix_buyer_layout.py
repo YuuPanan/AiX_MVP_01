@@ -166,7 +166,7 @@ def run(client, browser, out):
                 go("orders", "[data-order-id]")
                 take("orders")
                 p.locator("select[name=state]").select_option("FULFILLING")
-                expect(p.locator(f'[data-order-id="{data.running}"] progress')).to_have_attribute("value", "64")
+                expect(p.locator(f'[data-order-id="{data.running}"] progress')).to_have_attribute("value", "64.3")
                 take("filter")
                 go("orders/" + data.running, "[data-resources]")
                 take("fulfillment")

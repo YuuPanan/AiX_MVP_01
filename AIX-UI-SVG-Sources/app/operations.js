@@ -24,6 +24,7 @@ const financeCases = ["PENDING_RECEIPT", "PENDING_REFUND"];
 
 const filters = {
   all: msg("ops.all"), unassigned: msg("staff.open"), mine: msg("staff.mine"), overdue: msg("staff.overdue"),
+  handover: msg("staff.transfer_queue"),
 };
 
 function followup(ctx, item) {
@@ -117,9 +118,9 @@ function bindChecks(ctx, details, loading) {
     try {
       const report = await ctx.api("/admin/system/checks");
       if (!ctx.current() || version !== sequence) return;
-      const {blockers, markets, runtime_sha256} = report;
+      const {blockers, markets, runtime_sha256, staff, provider} = report;
       const market = (name, row) => row.paused ? msg("check.stopped", {name}) :
-        msg("check.market", {name, total:row.published, matched:row.matched});
+        msg("check.market", {name, total:row.published, matched:row.verified_matches});
       markup(results, `<div>
         <p data-release>${msg("check.release", {label:report.release})} · ${msg("check.version", {schema:report.schema})}</p>
         ${runtime_sha256 ? `<small>SHA-256 ${ctx.escape(runtime_sha256)}</small>` : ""}
@@ -129,6 +130,13 @@ function bindChecks(ctx, details, loading) {
       ${report.status === "site_review_required" ? `<strong>${msg("check.review")}</strong>` : `<div>
         <strong class="case-late">${msg("check.blocked")}</strong>
         <ul>${blockers.map(code => `<li>${issues[code] ?? msg("error.unknown")}</li>`).join("")}</ul></div>`}
+      <div class="check-facts">
+        <p>${msg("check.people", staff)}</p>
+        ${provider ? `<p>${msg("check.routes", {n:Object.keys(provider.slots).length,
+          valid:Object.values(provider.slots).filter(fields => !fields.length).length})}</p>` : ""}
+        ${provider?.unmatched_routes ? `<p class="case-late">${msg("check.unmatched", {n:provider.unmatched_routes})}</p>` : ""}
+        ${provider?.status === "blocked" ? `<p class="muted">${msg("check.route_help")} <code>python -m aix provider-check</code></p>` : ""}
+      </div>
       <p class="muted">${msg("check.hint")}</p>`);
     } catch (error) {
       if (ctx.current() && version === sequence) markup(results, `<p role="alert">${errorText(error)}</p>`);
@@ -137,6 +145,12 @@ function bindChecks(ctx, details, loading) {
 }
 
 export async function renderOps(ctx, id, target) {
+  if (ctx.duty !== "finance" && id === "catalog") {
+    const checks = await loadModule(import("./catalog-checks.js"));
+    if (!ctx.current()) return;
+    if (!checks) return pageUnavailable(ctx.mount().panel);
+    return checks.renderCatalogChecks(ctx, target);
+  }
   if (ctx.duty !== "finance" && ["regions", "scope"].includes(id)) {
     const review = await loadModule(import("./region-review.js"));
     if (!ctx.current()) return;
@@ -155,7 +169,9 @@ export async function renderOps(ctx, id, target) {
   markup(panel, `<div class="ops-work">
     <div class="row between ops-head">
       <strong>${ctx.duty === "finance" ? msg("staff.finance") : ctx.duty === "operations" ? msg("staff.operations") : msg("account.operator")}</strong>
-      ${ctx.duty === "finance" ? "" : `<a class="secondary" href="#ops/regions">${msg("review_area.title")}</a>`}
+      ${ctx.duty === "finance" ? "" : `<div class="actions">
+        <a class="secondary" href="#ops/regions">${msg("review_area.title")}</a>
+        <a class="primary" href="#ops/catalog">${msg("inspect.title")}</a></div>`}
     </div>
     <div class="ops-intake">
       <section class="record" data-intake aria-label="${msg("ops.intake")}">${loading}</section>

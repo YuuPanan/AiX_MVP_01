@@ -85,6 +85,7 @@ body[data-page="auth"] :is(#content, #notice) { width: 100%; }
   gap: 22px; min-height: clamp(148px, 25dvh, 260px); padding: 14px 7% 24px; color: white;
   background: linear-gradient(105deg, #0b141dcc, #0e172144), url("/mobile/assets/product.jpg") center 56% / cover;
 }
+.auth-cover .wordmark { white-space: nowrap; }
 .auth-cover strong { font-size: clamp(1.22rem, 5vw, 2rem); line-height: 1.35; letter-spacing: .015em; }
 .auth-cover p { color: #edf1f3; font-size: .8rem; margin-top: 7px; max-width: 26em; }
 .auth-page { display: flex; padding: clamp(22px, 5dvh, 52px) 7% calc(24px + env(safe-area-inset-bottom)); }
@@ -638,10 +639,10 @@ p:last-child { margin-bottom: 0; }
   display: grid; place-items: center; width: 40px; height: 40px;
   border-radius: 50%; background: #fff0e4; color: var(--accent-ink); font-weight: 750;
 }
-.notice-message { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; }
-.notice-message h2 { margin: 0; font-size: .93rem; }
-.notice-message p { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: .83rem; }
-.notice-time { color: var(--muted); font-size: .75rem; text-align: end; }
+.notice-message { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.notice-message h2 { flex: 1 1 10em; min-width: 0; margin: 0; font-size: .93rem; }
+.notice-message p { flex-basis: 100%; margin: 0; color: var(--muted); font-size: .83rem; }
+.notice-time { color: var(--muted); font-size: .75rem; }
 form { display: grid; gap: 9px; }
 label { display: grid; gap: 6px; min-width: 0; font-size: 1rem; font-weight: 650; }
 input, select, textarea {

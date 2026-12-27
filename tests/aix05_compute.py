@@ -152,7 +152,20 @@ def expire_and_verify_credit(client, winner, loser, loser_contract, buyer, selle
     confirm_contract(client, winner, buyer, seller)
     before = verify_statement(client, winner, buyer, "PAYMENT_PENDING", "0")
     assert before["contract"]["payment_instructions"] == INSTRUCTIONS
+
+    def check_lists(expected, pending=False):
+        supplier_path = f"/organizations/{winner['supplier_organization_id']}/supplier-orders"
+        for endpoint, auth in (("/orders", buyer), (supplier_path, seller)):
+            items = request(client, "GET", endpoint, auth, params={"state": "PAYMENT_PENDING"}).json()
+            item, = [row for row in items if row["id"] == winner["id"]]
+            assert set(item["compute_reservation"]) == {"status", "expires_at"}
+            assert item["compute_reservation"]["status"] == expected
+            assert item["payment_pending_verification"] is pending
+            assert "payment_instructions" not in item and "resource_id" not in item
+
+    check_lists("HELD")
     expire_hold(winner)
+    check_lists("EXPIRED")
     expired = reservation(client, winner, buyer)
     assert expired["status"] == "EXPIRED"
     path = f"/orders/{winner['id']}"
@@ -166,6 +179,7 @@ def expire_and_verify_credit(client, winner, loser, loser_contract, buyer, selle
 
     review_path, credit = independent_credit(client, winner, buyer, operator)
     verify_statement(client, winner, buyer, "PAYMENT_PENDING", "0", pending=winner["amount"])
+    check_lists("EXPIRED", pending=True)
     result = request(client, "POST", review_path, operator, json=credit).json()
     assert result["state"] == "APPROVED"
     assert request(client, "POST", review_path, operator, json=credit).json() == result

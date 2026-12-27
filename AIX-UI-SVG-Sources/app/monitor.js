@@ -1,6 +1,6 @@
 import { msg, errorText, markup, setText, amount } from "./i18n.js";
 import {
-  buyerName, date, followOrders, orderStates, orderStatus, orderUsage, reservationLabels, short,
+  buyerName, date, followOrders, orderStates, orderStatus, orderUsage, reservationLabels, reservationWarning, short, watchOrderHolds,
   status, supplierOrderCard, syncTime, timelineLabels, usageRows
 } from "./order-ui.js";
 
@@ -20,6 +20,7 @@ function monitorBoard(ctx, order) {
 async function renderList(ctx, path) {
   ctx.supplierView.fromOrder = null;
   const panel = monitorBoard(ctx);
+  const watchHolds = watchOrderHolds(ctx, panel);
   const { escape } = ctx;
   markup(panel, `<div class="stack">
     <div class="monitor-controls"><label class="order-filter">${msg("order.status_label")}<select name="state"><option value="">${msg("order.all_states")}</option>${orderStates.map((state) => `<option value="${state}">${escape(status(state))}</option>`).join("")}</select></label>
@@ -65,6 +66,7 @@ async function renderList(ctx, path) {
       const cards = orders.map(order => supplierOrderCard(order, escape, true)).join("");
       if (!background || previousCards !== cards) markup(list, cards);
       previousCards = cards;
+      watchHolds(orders);
       syncTime(panel);
       setText(summary, orders.length ? msg("monitor.page", { page: offset / pageSize + 1, count: orders.length }) : msg("monitor.empty"));
       pager.hidden = !offset && rows.length <= pageSize;
@@ -115,6 +117,7 @@ function drawMonitor(ctx, panel, order) {
         <p>${msg("monitor.buyer", { buyer: buyerName(order), id: short(order.id) })}</p>
         <p role="status"><i data-state="${escape(order.state)}" aria-hidden="true"></i>${escape(orderStatus(order))}</p>
       </div>
+      ${reservationWarning(order)}
       ${orderUsage(order, escape)}
     </section>
     ${order.market === "COMPUTE" ? `<section class="panel monitor-health">

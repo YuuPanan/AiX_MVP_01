@@ -108,17 +108,13 @@ export function bindStatusFilters(root, change) {
 }
 
 export function supplierNavigation(bar, logo, language, page, id) {
-  const profile = page === "profile";
-  const links = profile ? [
-    ["supply", "home-small", msg("supplier_ui.home")], ["orders", "orders", msg("nav.orders")],
-    ["supply/products", "catalog", msg("supplier_ui.products")], ["wallet", "wallet", msg("supplier_ui.wallet")],
-    ["profile", "personal", msg("nav.profile")],
-  ] : [
+  const links = [
     ["supply", "home", msg("supplier_ui.home")], ["monitor", "monitor", msg("supplier_ui.monitor")],
     ["notifications", "notifications", msg("nav.alerts")], ["messages", "messages", msg("nav.messages")],
     ["profile", "profile", msg("nav.profile")],
   ];
-  const active = page === "orders" ? "monitor" : links.some(([key]) => key === page) ? page : "supply";
+  // Secondary destinations have their own heading or tabs, not a selected home link.
+  const active = page === "supply" && id ? null : page;
   markup(bar, `<div class="supplier-tools"></div>
     <nav class="figma-nav" aria-label="${msg("nav.main")}">${links.map(([key, icon, label]) =>
       `<a href="#${key}"${key === active ? ' aria-current="page"' : ""}>${supplierIcon(icon)}${label}</a>`).join("")}</nav>`);

@@ -16,7 +16,7 @@ def check(browser):
     page.route("**/*", lambda route: route.abort())
     page.route("http://127.0.0.1/", lambda route: route.fulfill(
         content_type="text/html", body='<main class="board-body"></main>'))
-    for module in ("orders.js", "order-ui.js", "product-ui.js", "pricing.js", "supplier-ui.js",
+    for module in ("orders.js", "purchase-orders.js", "order-ui.js", "product-ui.js", "pricing.js", "supplier-ui.js",
                    "icons.js", "network.js", "storage.js", "i18n.js", "zh-CN.json", "en.json"):
         page.route(f"http://127.0.0.1/{module}", lambda route: route.fulfill(
             content_type="application/json" if route.request.url.endswith(".json") else "text/javascript",
@@ -30,11 +30,11 @@ def check(browser):
                                 actorRole, organizationId, list, attachments = []}) => {
             const ctx = {
                 role, actorRole, mobile, opsState: {}, organizationId: organizationId ?? (role === "supplier" ? "vendor" : "client"),
-                supplierView: {}, viewSignal: new AbortController().signal, current: () => true,
+                supplierView: {}, navigationIcon: () => "", viewSignal: new AbortController().signal, current: () => true,
                 modelAttempts: new Map(), escape: String, scoped: path => path, bind() {},
                 mount: () => ({panel}),
                 api: path => {
-                    if (path === "/orders") return list.map(item => ({...item, created_at: new Date(), snapshot:{name:item.id}}));
+                    if (path === "/orders") return list.map(item => ({...item, state:"COMPLETED", amount:"4.00", currency:"USD", created_at: new Date(), snapshot:{name:item.id}}));
                     if (path === "/organizations/client/supplier-orders") {
                         return list.filter(item => item.supplier_organization_id === "client").map(item => ({
                             ...item, created_at: new Date(), product_name: item.id, buyer_name: "Buyer", state: "CONTRACT_PENDING",
@@ -141,8 +141,8 @@ def check(browser):
     for role, expected in (("buyer", "buy"), ("supplier", "sell")):
         for actor in ("OWNER", role.upper()):
             page.evaluate("fixture => render(fixture)", dict(role=role, actorRole=actor, organizationId="client", list=rows))
-            assert page.locator("article[data-order-id]").count() == 1
-            assert page.locator("article[data-order-id]").get_attribute("data-order-id") == expected
+            cards = page.locator("[data-order-id]")
+            assert cards.count() == 1 and cards.get_attribute("data-order-id") == expected
     page.close()
 
 

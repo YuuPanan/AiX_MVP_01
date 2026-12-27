@@ -165,6 +165,17 @@ def validate_quantity(quantity: Decimal, unit: str) -> None:
         raise BusinessError(422, f"{unit} requires a whole number quantity")
 
 
+def rental_window(starts_at: datetime, duration_hours: int, now: datetime) -> tuple[datetime, datetime]:
+    try:
+        start = starts_at.astimezone(UTC)
+        end = start + timedelta(hours=duration_hours)
+    except OverflowError:
+        raise BusinessError(422, "Compute schedule exceeds the supported date range") from None
+    if start <= now:
+        raise BusinessError(422, "Compute schedule must start in the future")
+    return start, end
+
+
 def rfq_quantity_and_schedule(
     payload: RFQInput, market: str, unit: str, now: datetime,
 ) -> tuple[Decimal, dict | None]:
@@ -176,13 +187,7 @@ def rfq_quantity_and_schedule(
         return payload.quantity, None
     if market != "COMPUTE" or unit != "GPU_HOUR":
         raise BusinessError(422, "A Compute schedule requires a GPU-hour product")
-    try:
-        start = schedule.starts_at.astimezone(UTC)
-        end = start + timedelta(hours=schedule.duration_hours)
-    except OverflowError:
-        raise BusinessError(422, "Compute schedule exceeds the supported date range") from None
-    if start <= now:
-        raise BusinessError(422, "Compute schedule must start in the future")
+    start, end = rental_window(schedule.starts_at, schedule.duration_hours, now)
     quantity = Decimal(schedule.gpu_count * schedule.duration_hours)
     if payload.quantity is not None and payload.quantity != quantity:
         raise BusinessError(422, "Quantity must match GPU count multiplied by duration hours")

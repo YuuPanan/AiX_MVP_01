@@ -80,17 +80,21 @@ def exception_queue(now: datetime):
     ).cte("order_exceptions")
 
 
-def assigned_queue(now: datetime, actor: User):
+def current_assignments(now: datetime):
     queue = exception_queue(now)
     follow = ExceptionFollowup
-    rows = select(
+    return select(
         queue, follow.owner_id, follow.due_at, follow.next_step, follow.updated_at, follow.version,
     ).outerjoin(follow, and_(
         follow.order_id == queue.c.order_id, follow.kind == queue.c.kind, follow.opened_at == queue.c.opened_at,
         follow.record_id == func.coalesce(queue.c.record_id, ""),
     ))
+
+
+def assigned_queue(now: datetime, actor: User):
+    rows = current_assignments(now)
     if actor.operator_duty == "finance":
-        rows = rows.where(queue.c.kind.in_(FINANCE_CASES))
+        rows = rows.where(rows.selected_columns.kind.in_(FINANCE_CASES))
     return rows.cte("assigned_queue")
 
 

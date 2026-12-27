@@ -277,6 +277,8 @@ def revoke_evidence(supplier_id: str, evidence_id: str, body: RevokeEvidenceInpu
         raise HTTPException(404, "Supplier authorization evidence not found")
     if evidence.revoked_at is None:
         evidence.revoked_at = utcnow()
+        if evidence.kind == "COMPUTE_RIGHTS":
+            listings.restrict_resource_rights(db, user, evidence)
         audit(db, user, "supplier", supplier.id, "supplier.authorization_revoked", {
             "evidence_id": evidence.id, "reason": body.reason,
         })

@@ -256,7 +256,7 @@ async function dashboard(ctx) {
 }
 
 function productPanel(ctx, options) {
-  return ctx.mount(options).panel;
+  return ctx.mount({ ...options, loading: true }).panel;
 }
 
 async function catalogPreview(ctx, root, suppliers, canManage) {
@@ -758,44 +758,77 @@ async function renderResources(ctx, body, product, activeRights, evidence, fileB
   const movedOn = scroll.scrollTop > openedAt && body.getBoundingClientRect().bottom <
     scroll.getBoundingClientRect().top + scroll.clientHeight / 2;
   const remaining = scroll.scrollHeight - scroll.scrollTop;
-  const benchmarks = evidence.filter((item) => item.kind === "BENCHMARK" && !item.revoked_at && (
+  const rights = activeRights.filter(item => item.reviewed_at && item.reference.startsWith("attachment:"));
+  const benchmarks = evidence.filter((item) => item.kind === "BENCHMARK" && item.reference.startsWith("attachment:") && !item.revoked_at && (
     !item.valid_until || Date.parse(item.valid_until) > Date.now()
   ));
-  const documentOptions = (docs) => options(docs.map((item) => [
-    item.id, fileByRef.get(item.reference)?.filename ?? item.reference,
-  ]), e);
+  const fileName = item => fileByRef.get(item.reference)?.filename ?? item.reference;
+  const selection = item => `${e(fileName(item))} · ${labelTime(item.valid_until)}`;
+  const proofField = (label, name, docs) => {
+    if (docs.length === 1) return `<div class="pool-proof">
+      <strong>${label}</strong><input type="hidden" name="${name}" value="${e(docs[0].id)}">
+      <small>${selection(docs[0])}</small></div>`;
+    return `<label class="pool-proof">${label}<select name="${name}">
+      ${options(docs.map(item => [item.id, fileName(item)]), e)}</select><small aria-live="polite"></small></label>`;
+  };
+  const documents = proofField(msg("resource.ownership"), "rights", rights)
+    + proofField(msg("resource.benchmark"), "benchmark", benchmarks);
+  const ready = rights.length && benchmarks.length;
+  const expired = item => Date.parse(item.rights_valid_until) <= Date.now();
   markup(body, `
     ${resources.length ? resources.map((item) => `<div class="record stack">
       <strong>${msg("resource.summary", { model: item.gpu_model, count: item.gpu_count, region: item.physical_region })}</strong>
-      <span class="muted">${msg("resource.ownership_until", { status: item.product_version !== product.version ? msg("resource.recheck") :
+      <span class="muted">${msg("resource.ownership_until", { status: expired(item) ? msg("resource.expired") :
+        item.product_version !== product.version ? msg("resource.recheck") :
         item.verified_at ? msg("resource.verified") : msg("fleet.unverified"), expiry: labelTime(item.rights_valid_until) })}</span>
       <p>${msg("resource.rights_ref", { filename: fileByRef.get(item.ownership_reference)?.filename ?? item.ownership_reference })}<br>
         ${msg("resource.benchmark_ref", { filename: fileByRef.get(item.benchmark_reference)?.filename ?? item.benchmark_reference })}</p>
-      ${operator && (!item.verified_at || item.product_version !== product.version) && Date.parse(item.rights_valid_until) > Date.now() ? `<form class="stack" data-check-resource="${e(item.id)}">
+      <small>${e(item.id)}</small>
+      ${!operator && expired(item) && ready ? `<form class="stack" data-replace-proof="${e(item.id)}">
+        <p>${msg("resource.replace_note")}</p>${documents}
+        <button type="submit" class="primary">${msg("resource.replace")}</button></form>` : ""}
+      ${operator && (!item.verified_at || item.product_version !== product.version) && !expired(item) ? `<form class="stack" data-check-resource="${e(item.id)}">
         <label>${msg("resource.notes")}<textarea name="note" maxlength="500" required></textarea></label>
         <button type="submit" class="primary">${msg("resource.verify")}</button></form>` : ""}
       </div>`).join("") : `<p class="muted">${msg("resource.empty")}</p>`}
     ${!operator ? !product.specification.physical_region ? `<p class="muted">${msg("resource.location_required")}</p>` :
-      activeRights.length && benchmarks.length ? `
-      <form class="stack" data-register-resource><label>${msg("resource.available")}<input type="number" name="count" required min="${e(product.specification.gpu_count)}" max="10000"></label>
-        <label>${msg("resource.ownership")}<select name="rights">${documentOptions(activeRights)}</select></label>
-        <label>${msg("resource.benchmark")}<select name="benchmark">${documentOptions(benchmarks)}</select></label>
+      ready ? `
+      <form class="stack" data-register-resource>
+        ${resources.length ? `<p class="muted">${msg("resource.separate")}</p>` : ""}<label>${msg("resource.available")}<input type="number" name="count" required min="${e(product.specification.gpu_count)}" max="10000"></label>
+        ${documents}
         <button type="submit" class="secondary">${msg("resource.register")}</button>
       </form>` : `<p class="muted">${msg("resource.requires_proof")}</p>` : ""}`);
+  for (const select of body.querySelectorAll(".pool-proof select")) {
+    const docs = select.name === "rights" ? rights : benchmarks;
+    const describe = () => markup(select.nextElementSibling, selection(docs.find(doc => doc.id === select.value)));
+    select.onchange = describe;
+    describe();
+  }
   if (movedOn) scroll.scrollTop = scroll.scrollHeight - remaining;
+  let registration;
   save(body.querySelector("[data-register-resource]"), (fields) => {
-    const rights = activeRights.find((item) => item.id === fields.rights);
+    const proof = rights.find((item) => item.id === fields.rights);
     const benchmark = benchmarks.find((item) => item.id === fields.benchmark);
-    return post(ctx, "/compute/resources", {
+    const payload = {
       product_id: product.id, gpu_model: product.specification.gpu_model, vram_gb: product.specification.vram_gb,
       physical_region: product.specification.physical_region,
-      gpu_count: Number(fields.count), ownership_reference: rights.reference,
-      rights_valid_until: expiry(rights.valid_until), benchmark_reference: benchmark.reference,
-    });
+      gpu_count: Number(fields.count), ownership_reference: proof.reference, benchmark_reference: benchmark.reference,
+      rights_valid_until: expiry(Math.min(Date.parse(proof.valid_until), Date.parse(benchmark.valid_until || proof.valid_until))),
+    };
+    registration ??= crypto.randomUUID();
+    return ctx.api("/compute/resources", {method:"POST", body:payload, headers:{"Idempotency-Key":registration}});
   }, msg("resource.registered"));
+  for (const form of body.querySelectorAll("[data-replace-proof]")) {
+    const item = resources.find(row => row.id === form.dataset.replaceProof);
+    save(form, fields => post(ctx, `/compute/resources/${encodeURIComponent(item.id)}/evidence`, {
+      ownership_id:fields.rights, benchmark_id:fields.benchmark, expected_valid_until:item.rights_valid_until,
+      product_version:product.version,
+    }), msg("resource.replaced"));
+  }
   for (const form of body.querySelectorAll("[data-check-resource]")) {
     save(form, (fields) => post(ctx, `/compute/resources/${encodeURIComponent(form.dataset.checkResource)}/verification`, {
       note: fields.note.trim(), product_version: product.version,
+      expected_valid_until: resources.find(row => row.id === form.dataset.checkResource).rights_valid_until,
     }), msg("resource.checked"));
   }
 }

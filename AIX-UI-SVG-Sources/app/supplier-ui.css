@@ -258,7 +258,7 @@ body[data-mode="supplier"] .supplier-shortcuts a:hover { background: white; bord
   align-self: start; width: fit-content; padding: 8px 11px; background: #f1f1ee; border-radius: 12px;
   color: var(--muted); font-size: var(--small); font-weight: 600; line-height: 1.35;
 }
-.status-pill:is([data-state="SUBMITTED"],[data-state="CONTRACT_PENDING"],[data-state="PAYMENT_PENDING"],[data-state="DISPUTED"]) { background: var(--peach); color: #b44107; }
+.status-pill:is([data-state="SUBMITTED"],[data-state="EXPIRED"],[data-state="CONTRACT_PENDING"],[data-state="PAYMENT_PENDING"],[data-state="DISPUTED"]) { background: var(--peach); color: #b44107; }
 .status-pill:is([data-state="PUBLISHED"],[data-state="QUOTED"],[data-state="FULFILLING"],[data-state="PAID"]) { background: #e8f8ed; color: #167542; }
 .quote-review { display: grid; gap: 14px; align-items: start; }
 .request-summary { order: -2; }

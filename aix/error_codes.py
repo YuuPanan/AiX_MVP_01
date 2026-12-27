@@ -95,6 +95,8 @@ DETAIL_CODES = {
     "Cover dimensions exceed the limit": "error.cover_size",
     "Only single-frame covers are supported": "error.cover_animation",
     "Invalid or damaged cover image": "error.cover_invalid",
+    "Resource evidence is unavailable or out of date": "error.resource_documents",
+    "Resource evidence changed": "error.resource_changed",
     "Workspace changed": "error.workspace_changed",
     "Workspace not permitted": "error.workspace_changed",
     "Workspace no longer available": "error.workspace_changed",

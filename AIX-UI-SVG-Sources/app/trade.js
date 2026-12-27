@@ -2,10 +2,10 @@ import { msg, errorText, markup, setLabel, setText, dateText, decimal, amount } 
 import { bindEstimate, fixedDigits, price, quoteCents, usageUnits as units } from "./pricing.js";
 import { mobileProduct } from "./mobile-trade.js";
 import { showCover } from "./product-ui.js";
-import { marketIcon } from "./icons.js";
+import { glyph, marketIcon } from "./icons.js";
 import { restriction, eligibilityNote, productPath, requiredRegion, selectedConditions } from "./regions.js";
 import { bindContact, detailFacts, useRentalWindow } from "./listing.js";
-import { buyerName, quoteBreakdown } from "./order-ui.js";
+import { buyerName, quoteBreakdown, short, watchDeadlines } from "./order-ui.js";
 import { buyerAvatar, markRead, renderInbox, watchMessages } from "./notifications.js";
 import { bindStatusFilters, statusFilters, supplierIcon } from "./supplier-ui.js";
 
@@ -33,6 +33,21 @@ const itemId = encodeURIComponent;
 const time = (value) => dateText(value);
 const money = (value, currency) => amount(price(value), currency);
 const post = (ctx, path, body) => ctx.api(path, { method: "POST", body });
+
+// The service requires a future start for both issuing and accepting a quote.
+// This is distinct from the quote expiry and does not change an RFQ's stored state.
+function rfqStart(rfq) {
+  return ["SUBMITTED", "QUOTED"].includes(rfq.state)
+    ? Date.parse(rfq.compute_schedule?.starts_at ?? rfq.compute_starts_at) : NaN;
+}
+
+function schedulePassed(rfq) {
+  return rfqStart(rfq) <= Date.now();
+}
+
+function rfqStatus(rfq) {
+  return schedulePassed(rfq) ? msg("rfq.start_passed") : rfqStates[rfq.state] ?? rfq.state;
+}
 
 function localTime(hoursAhead) {
   const date = new Date(Date.now() + hoursAhead * 3_600_000);
@@ -116,7 +131,7 @@ async function renderTrust(ctx, panel, productId) {
 async function renderProduct(ctx, id) {
   const escape = ctx.escape;
   const { panel } = ctx.mount({
-    title: msg("product.details"), ...ctx.productBack,
+    loading: true, title: msg("product.details"), ...ctx.productBack,
   });
   const product = await ctx.api(productPath(ctx,id));
   const profile = await ctx.api(`/suppliers/${itemId(product.supplier_id)}/public-profile`);
@@ -182,6 +197,237 @@ async function renderProduct(ctx, id) {
   await renderTrust(ctx, panel, product.id);
 }
 
+function lookupDialog() {
+  return `<dialog class="panel rfq-query" id="rfq-query" aria-labelledby="rfq-query-title">
+      <h2 id="rfq-query-title">${msg("rfq.lookup")}</h2>
+      <form>
+        <label>${msg("rfq.id")}<input type="text" role="searchbox" name="rfq_id" maxlength="80" placeholder="${msg("rfq.id_hint")}" autocomplete="off" enterkeyhint="search" required autofocus></label>
+        <div class="actions rfq-query-actions">
+          <button class="secondary" type="button" data-cancel-query>${msg("cover.cancel")}</button>
+          <button class="primary" type="submit">${msg("rfq.query")}</button>
+        </div>
+      </form>
+    </dialog>`;
+}
+
+function bindLookup(ctx, panel, header, form, load, activeId) {
+  const dialog = panel.querySelector("#rfq-query");
+  const query = dialog.querySelector("form");
+  const cancel = dialog.querySelector("[data-cancel-query]");
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = "secondary rfq-filter-trigger";
+  setLabel(trigger, "aria-label", msg("rfq.find"));
+  trigger.setAttribute("aria-controls", dialog.id);
+  trigger.setAttribute("aria-haspopup", "dialog");
+  trigger.innerHTML = '<img src="/mobile/assets/search.svg" width="18" height="18" alt="">';
+  header.append(trigger);
+  trigger.addEventListener("click", () => {
+    query.elements.rfq_id.value = activeId();
+    query.querySelector(".form-error").hidden = true;
+    dialog.showModal();
+  });
+  cancel.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("cancel", (event) => {
+    if (cancel.disabled) event.preventDefault();
+  });
+  dialog.addEventListener("close", () => trigger.focus());
+  ctx.bind(query, async ({ rfq_id }) => {
+    const id = rfq_id.trim();
+    if (!id) throw new Error(msg("rfq.id_required"));
+    cancel.disabled = true;
+    try {
+      await load(form.elements.state.value, 0, id);
+      dialog.close();
+    } finally {
+      cancel.disabled = false;
+    }
+  });
+}
+
+const buyerRfqSize = 5;
+const inquiryStates = { ...rfqStates, EXPIRED: msg("quote.status.expired") };
+
+function inquiryState(rfq, quotes) {
+  if (schedulePassed(rfq)) return "EXPIRED";
+  if (rfq.overview) return rfq.state === "QUOTED" && Date.parse(rfq.overview.quoted_until) <= Date.now()
+    ? "EXPIRED" : rfq.overview.status;
+  if (rfq.state === "QUOTED" && !quotes.some(q => q.state === "SENT" && Date.parse(q.expires_at) > Date.now())) return "EXPIRED";
+  return rfq.state;
+}
+
+function inquiryBadge(state) {
+  return `<span class="purchase-badge" data-rfq-status data-state="${state}">${inquiryStates[state]}</span>`;
+}
+
+function requestedQuantity(rfq, product) {
+  const count = decimal(price(rfq.quantity));
+  const unit = product?.unit ?? rfq.overview?.unit;
+  if (rfq.compute_schedule || unit === "GPU_HOUR") return msg("purchase.gpu_hours", { count });
+  return `${count} ${units[unit] ?? ""}`;
+}
+
+function inquiryProduct(ctx, rfq, product, quotes, detail) {
+  const { escape } = ctx;
+  const item = product ?? quotes[0]?.snapshot ?? rfq.overview;
+  const schedule = rfq.compute_schedule;
+  const supplier = rfq.overview?.supplier_name ?? product?.supplier_name ?? quotes[0]?.snapshot.supplier_organization_name;
+  const type = item?.market === "COMPUTE" || schedule ? msg("purchase.rental") : item?.market === "TOKEN_API" ? msg("market.model_api") : "";
+  const facts = schedule ? [
+    [msg("purchase.cards"), msg("unit.gpu_count", { count: decimal(schedule.gpu_count) })],
+    [msg("purchase.duration"), msg("purchase.hours", { hours: decimal(schedule.duration_hours) })],
+    [msg("purchase.total_usage"), requestedQuantity(rfq, item)],
+    [msg("purchase.start"), time(schedule.starts_at)], [msg("purchase.end"), time(schedule.ends_at)],
+  ] : [
+    ...(item?.specification?.model ? [[msg("product.model_name"), item.specification.model],
+      [msg("product.version"), item.specification.model_version]] : []),
+    [msg("market.pricing_unit"), units[item?.unit] ?? item?.unit],
+    [msg("purchase.requested"), decimal(price(rfq.quantity))],
+    [msg("product.region"), item?.service_region],
+  ];
+  if (rfq.requirements && (detail || !schedule)) facts.push([msg("purchase.notes"), rfq.requirements]);
+  return `<div class="inquiry-product">
+    ${requestPicture(ctx, item)}
+    <div><h2>${escape(item?.name ?? rfq.overview?.product_name ?? msg("rfq.reference", { id: rfq.id.slice(0, 8) }))}</h2>
+      <p>${type ? type + " · " : ""}${escape(supplier || rfq.supplier_organization_id)}</p>
+      ${product ? "" : `<p>${msg("purchase.unlisted")}</p>`}</div>
+    ${detail ? inquiryBadge(inquiryState(rfq, quotes)) : ""}
+  </div>
+  <dl class="inquiry-facts">${facts.filter(([,value]) => value != null).map(([key,value]) =>
+    `<div><dt>${key}</dt><dd>${escape(value)}</dd></div>`).join("")}</dl>
+  ${requiredRegion(rfq.required_deployment_country)}`;
+}
+
+async function buyerInquiries(ctx, panel, header) {
+  const { escape } = ctx;
+  const saved = ctx.supplierView.buyerInquiries ??= { state: "", offset: 0, id: "" };
+  const watch = watchDeadlines(ctx);
+  const tips = {
+    SUBMITTED: msg("purchase.waiting"), QUOTED: msg("purchase.compare"), ACCEPTED: msg("purchase.ordered"),
+    REJECTED: msg("purchase.declined"), EXPIRED: msg("quote.expired"),
+  };
+  panel.classList.add("purchase-work");
+  markup(panel, `<div class="purchase-intro"><p>${msg("purchase.rfq_intro")}</p>
+    <a href="#orders" class="secondary">${ctx.navigationIcon("orders")}${msg("purchase.orders")} <span aria-hidden="true">↗</span></a></div>
+    <div class="inquiry-board" data-inquiries>
+      <section class="purchase-box inquiry-index">
+        <div class="purchase-heading"><h2>${msg("rfq.history")}</h2><span data-count></span></div>
+        <form data-state-filter>
+          <label>${msg("rfq.status")}<select name="state"><option value="">${msg("rfq.all")}</option>
+            ${Object.entries(inquiryStates).map(([key,value])=>`<option value="${key}">${value}</option>`).join("")}
+          </select></label>
+          <button type="submit" class="secondary">${glyph("sliders-horizontal")}${msg("rfq.filter")}</button>
+        </form>
+        <button type="button" class="purchase-link" data-clear-rfq hidden>${msg("market.reset")} ×</button>
+        <div data-inquiry-rows></div>
+      </section>
+      <section data-inquiry-summary tabindex="-1" aria-live="polite"></section>
+    </div>${lookupDialog()}`, "beforeend");
+  const rows = panel.querySelector("[data-inquiry-rows]");
+  const summary = panel.querySelector("[data-inquiry-summary]");
+  const count = panel.querySelector("[data-count]");
+  const form = panel.querySelector("[data-state-filter]");
+  const clear = panel.querySelector("[data-clear-rfq]");
+  let version = 0;
+  form.elements.state.value = saved.state;
+  function select(rfq, product, focus) {
+    saved.selected = rfq.id;
+    for (const button of rows.querySelectorAll("[data-inquiry]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.inquiry === saved.selected));
+    }
+    const state = inquiryState(rfq);
+    markup(summary, `<div class="purchase-box inquiry-summary">
+      <div class="purchase-heading"><h2>${msg("purchase.summary")} <span>${escape(short(rfq.id))}</span></h2>
+        ${inquiryBadge(state)}</div>
+      ${inquiryProduct(ctx, rfq, product, [], false)}
+      <div class="inquiry-tip" data-state="${state}"><span aria-hidden="true">${state === "ACCEPTED" ? "✓" : "i"}</span>
+        <p>${schedulePassed(rfq) ? msg("rfq.reschedule") : tips[state]}</p></div>
+      <div class="purchase-actions">
+        <a class="secondary" href="#messages/${itemId(rfq.id)}">${ctx.navigationIcon("messages")}${msg("vendor.contact")}</a>
+        <a class="primary" href="#rfqs/${itemId(rfq.id)}">${msg("purchase.details")} <span aria-hidden="true">→</span></a>
+      </div>
+    </div>`);
+    requestCover(summary.querySelector(".request-picture"), product);
+    if (focus && summary.getBoundingClientRect().top >= rows.getBoundingClientRect().bottom - 1) {
+      summary.focus({ preventScroll: true });
+      summary.scrollIntoView({ block: "start" });
+    }
+  }
+  async function load(state, offset = 0, id = "") {
+    const request = ++version;
+    const current = () => ctx.current() && request === version;
+    watch();
+    Object.assign(saved, { state, offset, id });
+    clear.hidden = !(state || id);
+    rows.setAttribute("aria-busy", "true");
+    markup(rows, `<p role="status" class="empty-state">${msg("common.loading")}</p>`);
+    count.replaceChildren();
+    summary.replaceChildren();
+    try {
+      const params = { buyer_status: state || "ALL", rfq_id: id || undefined, offset, limit: buyerRfqSize };
+      const items = await ctx.api(ctx.scoped("/rfqs", params));
+      if (!current()) return;
+      if (!items.length && offset) return load(state);
+      const ids = [...new Set(items.map(rfq => rfq.product_id))];
+      const products = new Map(await Promise.all(ids.map(async key => [key, await optionalProduct(ctx, key)])));
+      if (!current()) return;
+      const total = items[0]?.overview.total ?? 0;
+      setText(count, msg("purchase.records", { count: decimal(total) }));
+      if (!items.length) {
+        saved.selected = null;
+        markup(rows, `<p class="empty-state">${msg("rfq.empty")}</p>`);
+        return;
+      }
+      const list = items.map(rfq => {
+        const product = products.get(rfq.product_id);
+        return `<button class="inquiry-row" type="button" data-inquiry="${escape(rfq.id)}">
+          <span>${escape(short(rfq.id))}</span><time datetime="${escape(rfq.created_at)}">${dateText(rfq.created_at, "rental")}</time>
+          <strong>${escape(product?.name ?? rfq.overview.product_name)}</strong>
+          ${inquiryBadge(inquiryState(rfq))}
+          <small>${escape(rfq.overview.supplier_name)} · ${requestedQuantity(rfq, product)}</small>
+        </button>`;
+      }).join("");
+      markup(rows, `${list}${total > buyerRfqSize ? `<div class="inquiry-pages" data-pager>
+        <button type="button" class="secondary" data-prev aria-label="${msg("common.previous")}" ${offset ? "" : "disabled"}>‹</button>
+        <span>${1 + offset / buyerRfqSize} / ${Math.ceil(total / buyerRfqSize)}</span>
+        <button type="button" class="secondary" data-next aria-label="${msg("common.next")}" ${offset + items.length >= total ? "disabled" : ""}>›</button>
+      </div>` : ""}`);
+      const choose = (item, focus) => select(item, products.get(item.product_id), focus);
+      rows.querySelectorAll("[data-inquiry]").forEach((button,i) => button.onclick = () => choose(items[i], true));
+      choose(items.find(r => r.id === saved.selected) ?? items[0], false);
+      for (const [key, step] of [["prev",-1],["next",1]]) {
+        const button = rows.querySelector(`[data-${key}]`);
+        if (button) button.onclick = async () => {
+          await load(state, offset + step * buyerRfqSize);
+          panel.scrollIntoView({ block: "start" });
+        };
+      }
+      watch(items.map(rfq => {
+        const start = rfqStart(rfq);
+        const until = Date.parse(rfq.overview.quoted_until);
+        const end = Math.min(start || Infinity, until || Infinity);
+        return end > Date.now() && rfq.overview.status !== "EXPIRED" ? end : NaN;
+      }), () => { if (current()) void load(state, offset, id); });
+    } catch (error) {
+      if (!current()) return;
+      markup(rows, `<p class="form-error" role="alert">${escape(errorText(error))}</p>
+        <button type="button" class="secondary" data-retry>${msg("workspace.retry")}</button>`);
+      rows.querySelector("[data-retry]").onclick = () => load(state, offset, id);
+    } finally {
+      if (current()) rows.removeAttribute("aria-busy");
+    }
+  }
+  clear.onclick = () => {
+    form.elements.state.value = "";
+    void load("");
+  };
+  form.elements.state.onchange = event => load(event.target.value);
+  ctx.bind(form, ({ state }) => load(state));
+  bindLookup(ctx, panel, header, form, load, () => saved.id);
+  await load(saved.state, saved.offset, saved.id);
+}
+
+
 async function renderRfqList(ctx, route, system = false) {
   const escape = ctx.escape;
   const messages = route === "messages";
@@ -196,6 +442,7 @@ async function renderRfqList(ctx, route, system = false) {
     backLabel: system ? msg("message.back") : msg("supplier.back"),
   });
   if (inbox) return renderInbox(ctx, panel, header, system);
+  if (route === "rfqs" && ctx.role === "buyer") return buyerInquiries(ctx, panel, header);
   markup(panel, `
     ${messages ? "" : `<form data-state-filter class="stack">
       ${requests ? statusFilters(msg("rfq.status"), states, ["", "SUBMITTED", "QUOTED"]) : `
@@ -203,30 +450,29 @@ async function renderRfqList(ctx, route, system = false) {
           `<option value="${value}">${label}</option>`).join("")}</select></label>
         <button class="secondary" type="submit">${msg("rfq.filter")}</button>`}
     </form>
-    <dialog class="panel rfq-query" id="rfq-query" aria-labelledby="rfq-query-title">
-      <h2 id="rfq-query-title">${msg("rfq.lookup")}</h2>
-      <form>
-        <label>${msg("rfq.id")}<input type="text" role="searchbox" name="rfq_id" maxlength="80" placeholder="${msg("rfq.id_hint")}" autocomplete="off" enterkeyhint="search" required autofocus></label>
-        <div class="actions rfq-query-actions">
-          <button class="secondary" type="button" data-cancel-query>${msg("cover.cancel")}</button>
-          <button class="primary" type="submit">${msg("rfq.query")}</button>
-        </div>
-      </form>
-    </dialog>`}
+    ${lookupDialog()}`}
     <section class="stack" data-inquiries aria-label="${messages ? msg("rfq.conversations") : quotes ? msg("nav.quote_history") : msg("rfq.history")}"></section>`, "beforeend");
   const results = panel.querySelector("[data-inquiries]");
+  const watch = watchDeadlines(ctx);
   let activeState = "";
   let activeRfqId = "";
   let loadVersion = 0;
   async function load(state, offset = 0, rfqId = "") {
     const version = ++loadVersion;
     results.setAttribute("aria-busy", "true");
-    if (requests && !rfqId) results.replaceChildren();
+    if (!rfqId) {
+      watch();
+      markup(results, `<p role="status" class="muted">${msg("common.loading")}</p>`);
+    }
     try {
       await renderRows(version, state, offset, rfqId);
     } catch (error) {
       if (!ctx.current() || version !== loadVersion) return;
-      if (!requests || rfqId) throw error;
+      if (rfqId) {
+        // A lookup can supersede the initial list before its rows arrive.
+        if (results.querySelector('[role="status"]')) void load(state, offset);
+        throw error;
+      }
       markup(results, `<p role="alert" class="form-error">${escape(errorText(error))}</p>
         <button type="button" class="secondary" data-retry>${msg("workspace.retry")}</button>`);
       results.querySelector("[data-retry]").onclick = () => load(state, offset);
@@ -241,9 +487,11 @@ async function renderRfqList(ctx, route, system = false) {
         if (error.status === 404) return null;
         throw error;
       });
-      items = rfq && (!state || rfq.state === state) ? [rfq] : [];
+      const matches = rfq && (!state || rfq.state === state) && !(state === "SUBMITTED" && schedulePassed(rfq));
+      items = matches ? [rfq] : [];
     } else {
       const params = { limit: pageSize + 1, offset, ...(state && { state }) };
+      if (state === "SUBMITTED") params.open_window = true;
       items = await ctx.api(ctx.scoped("/rfqs", params));
     }
     if (!ctx.current() || version !== loadVersion) return;
@@ -267,56 +515,30 @@ async function renderRfqList(ctx, route, system = false) {
                 : `${decimal(price(rfq.quantity))} ${escape(unit)}`}</span>
               <small>${escape(rfq.id.slice(0, 8).toUpperCase())} <time datetime="${escape(rfq.created_at)}">${time(rfq.created_at)}</time></small>
             </div>
-            <span class="status-pill" data-state="${escape(rfq.state)}">${escape(rfqStates[rfq.state] ?? rfq.state)}</span>
+            <span class="status-pill" data-rfq-status data-state="${escape(rfq.state)}">${escape(rfqStatus(rfq))}</span>
           </a></article>`;
       }
       return `<article class="record stack">
         <h2>${escape(product?.name ?? msg("rfq.reference", { id: rfq.id.slice(0, 8) }))}</h2>
-        <p>${escape(rfqStates[rfq.state] ?? rfq.state)} · ${escape(time(rfq.created_at))}</p>
+        <p><span data-rfq-status>${escape(rfqStatus(rfq))}</span> · ${escape(time(rfq.created_at))}</p>
         ${messages ? "" : `<p class="muted">${decimal(rfq.quantity)} ${escape(units[product?.unit] ?? (rfq.compute_schedule ? msg("unit.gpu_hour") : ""))}</p>`}
         <a class="secondary" href="#${route}/${itemId(rfq.id)}">${messages ? msg("rfq.view_thread") : quotes ? msg("rfq.view_quote") : msg("rfq.view")}</a>
       </article>`;
     }).join("") || `<p>${messages ? msg("rfq.no_messages") : quotes ? msg("rfq.no_quotes") : msg("rfq.empty")}</p>`}
     ${rfqId ? "" : pager(offset, count)}`);
+    const labels = results.querySelectorAll("[data-rfq-status]");
+    watch(items.map(rfqStart), index => {
+      labels[index].dataset.state = "EXPIRED";
+      setText(labels[index], msg("rfq.start_passed"));
+    });
     results.querySelectorAll(".request-picture").forEach((el,i) => requestCover(el, byId.get(items[i].product_id)));
     if (!rfqId) bindPager(ctx, results, (next) => load(activeState, next));
   }
   const form = panel.querySelector("[data-state-filter]");
   if (form) {
-    const dialog = panel.querySelector("#rfq-query");
-    const query = dialog.querySelector("form");
-    const cancel = dialog.querySelector("[data-cancel-query]");
-    const trigger = document.createElement("button");
-    trigger.type = "button";
-    trigger.className = "secondary rfq-filter-trigger";
-    setLabel(trigger, "aria-label", msg("rfq.find"));
-    trigger.setAttribute("aria-controls", dialog.id);
-    trigger.setAttribute("aria-haspopup", "dialog");
-    trigger.innerHTML = '<img src="/mobile/assets/search.svg" width="18" height="18" alt="">';
-    header.append(trigger);
-    trigger.addEventListener("click", () => {
-      query.elements.rfq_id.value = activeRfqId;
-      query.querySelector(".form-error").hidden = true;
-      dialog.showModal();
-    });
-    cancel.addEventListener("click", () => dialog.close());
-    dialog.addEventListener("cancel", (event) => {
-      if (cancel.disabled) event.preventDefault();
-    });
-    dialog.addEventListener("close", () => trigger.focus());
     if (requests) bindStatusFilters(form, state => load(state));
     else ctx.bind(form, ({ state }) => load(state));
-    ctx.bind(query, async ({ rfq_id }) => {
-      const id = rfq_id.trim();
-      if (!id) throw new Error(msg("rfq.id_required"));
-      cancel.disabled = true;
-      try {
-        await load(form.elements.state.value, 0, id);
-        dialog.close();
-      } finally {
-        cancel.disabled = false;
-      }
-    });
+    bindLookup(ctx, panel, header, form, load, () => activeRfqId);
   }
   await load(quotes ? "QUOTED" : "");
 }
@@ -331,7 +553,7 @@ function rfqSummary(ctx, rfq, product, quotes) {
     return `<section class="request-summary">
       <div class="request-title">${requestPicture(ctx, product)}<div>
         <h2>${escape(name)}</h2><p>${msg("rfq.quantity", { quantity: decimal(price(rfq.quantity)), unit })}</p>
-        <strong>${escape(rfqStates[rfq.state] ?? rfq.state)}</strong>
+        <strong data-rfq-status>${escape(rfqStatus(rfq))}</strong>
       </div></div>
       <h3>${msg("rfq.requirements")}</h3>
       <div class="request-requirements">${required}
@@ -343,7 +565,7 @@ function rfqSummary(ctx, rfq, product, quotes) {
     </section>`;
   }
   return `<section class="record stack">
-    <h2>${escape(name)}</h2><p>${escape(rfqStates[rfq.state] ?? rfq.state)}</p>
+    <h2>${escape(name)}</h2><p data-rfq-status>${escape(rfqStatus(rfq))}</p>
     <p class="muted">${msg("rfq.id")} <code>${escape(rfq.id)}</code></p>${required}
     <p>${msg("rfq.quantity", { quantity: decimal(rfq.quantity), unit: units[product?.unit ?? quotes[0]?.snapshot.unit] ?? (schedule ? msg("unit.gpu_hour") : "") })}</p>
     ${schedule ? `<p>${msg("rfq.schedule", { count: schedule.gpu_count, hours: schedule.duration_hours })}<br>
@@ -352,28 +574,62 @@ function rfqSummary(ctx, rfq, product, quotes) {
   </section>`;
 }
 
+async function quoteHistory(ctx, path) {
+  const quotes = [];
+  while (ctx.current()) {
+    const page = await ctx.api(ctx.scoped(path, { limit: 100, offset: quotes.length }));
+    quotes.push(...page);
+    if (page.length < 100) break;
+  }
+  return quotes;
+}
+
 async function renderRfq(ctx, id, route) {
   const escape = ctx.escape;
   const path = `/rfqs/${itemId(id)}`;
+  const buyer = ctx.role === "buyer";
   const { panel } = ctx.mount({
-    title: ctx.role === "supplier" ? msg("supplier_ui.review") : msg("rfq.heading"),
+    loading: true, title: ctx.role === "supplier" ? msg("supplier_ui.review") : msg("rfq.heading"),
     back: `#${route}`, backLabel: route === "quotes" ? msg("quote.back") : msg("quote.back_rfqs"),
   });
   const rfq = await ctx.api(ctx.scoped(path));
-  const [quotes, product] = await Promise.all([ctx.api(ctx.scoped(`${path}/quotes`)), optionalProduct(ctx, rfq.product_id, rfq.required_deployment_country)]);
+  const [quotes, product] = await Promise.all([
+    buyer ? quoteHistory(ctx, `${path}/quotes`) : ctx.api(ctx.scoped(`${path}/quotes`)),
+    optionalProduct(ctx, rfq.product_id, rfq.required_deployment_country),
+  ]);
+  if (!ctx.current()) return;
+  if (buyer) {
+    // An unpublished listing has no public detail. Never use the history label to authorize an offer.
+    if (!product && !quotes.length) {
+      const [record] = await ctx.api(ctx.scoped("/rfqs", { buyer_status: "ALL", rfq_id: id, limit: 1 }));
+      if (!ctx.current()) return;
+      rfq.overview = record?.overview;
+    }
+    panel.classList.add("purchase-work", "inquiry-detail");
+    if (ctx.supplierView.buyerInquiries) ctx.supplierView.buyerInquiries.selected = rfq.id;
+  }
   const canQuote = ctx.role === "operator" || (ctx.role === "supplier" && ctx.organizationId === rfq.supplier_organization_id);
-  const canAccept = ctx.role === "buyer" && ctx.organizationId === rfq.buyer_organization_id && rfq.state === "QUOTED";
+  const passed = schedulePassed(rfq);
+  const canAccept = !passed && buyer && ctx.organizationId === rfq.buyer_organization_id && rfq.state === "QUOTED";
   let matchingOrder;
   if (rfq.state === "ACCEPTED") {
     const related = await ctx.api(ctx.scoped("/orders", { rfq_id: rfq.id, limit: 1 }));
     matchingOrder = related.find((order) => order.rfq_id === rfq.id);
   }
   markup(panel, `<div class="stack${ctx.role === "supplier" ? " quote-review" : ""}">
-    <div class="row"><a href="#messages/${itemId(id)}">${msg("quote.conversation")}</a>
+    ${buyer ? `<div class="purchase-intro">
+      <p>${msg("rfq.id")} <code>${escape(rfq.id)}</code></p>
+      <a class="primary" href="#messages/${itemId(id)}">${ctx.navigationIcon("messages")}${msg("quote.conversation")} <span aria-hidden="true">→</span></a>
+    </div>
+    <section class="purchase-box inquiry-need">${inquiryProduct(ctx, rfq, product, quotes, true)}</section>` :
+    `<div class="row"><a href="#messages/${itemId(id)}">${msg("quote.conversation")}</a>
       <button type="button" class="secondary" data-refresh-quotes>${msg("quote.refresh")}</button></div>
-    ${rfqSummary(ctx, rfq, product, quotes)}
-    <section class="stack quote-history" aria-label="${msg("quote.supplier")}"${ctx.role === "supplier" && !quotes.length && product && rfq.state === "SUBMITTED" ? " hidden" : ""}>
-      <h2>${msg("quote.supplier")}</h2>
+    ${rfqSummary(ctx, rfq, product, quotes)}`}
+    <p class="notice" role="status" data-rfq-window${passed ? "" : " hidden"}>${msg("rfq.reschedule")}</p>
+    <section class="stack quote-history" aria-label="${msg("quote.supplier")}"${!buyer && !quotes.length && (passed || (ctx.role === "supplier" && product && rfq.state === "SUBMITTED")) ? " hidden" : ""}>
+      ${buyer ? `<div class="purchase-heading"><h2>${msg("quote.supplier")} <span>${msg("purchase.offers", { count: decimal(quotes.length) })}</span></h2>
+        <button type="button" class="secondary" data-refresh-quotes><span aria-hidden="true">↻</span> ${msg("quote.refresh")}</button></div>`
+        : `<h2>${msg("quote.supplier")}</h2>`}
       ${quotes.map((quote) => {
         let unavailable = "";
         if (rfq.state === "QUOTED" && quote.state === "SENT") {
@@ -385,22 +641,26 @@ async function renderRfq(ctx, id, route) {
           else if (Date.parse(quote.expires_at) <= Date.now()) unavailable = msg("quote.expired");
         }
         return `<article class="record stack">
+        ${buyer ? `<div class="purchase-heading"><strong>${escape(quote.snapshot.supplier_organization_name || product?.supplier_name || rfq.supplier_organization_id)}</strong>
+          <time>${time(quote.created_at)}</time></div>` : ""}
         <h3>${escape(amount(quote.amount, quote.snapshot.currency))}</h3>
         <p>${escape(money(quote.snapshot.unit_price, quote.snapshot.currency))} / ${escape(units[quote.snapshot.unit] ?? quote.snapshot.unit)}</p>
         ${quoteBreakdown(quote.snapshot, quote.id, escape)}
         <p>${escape(quote.snapshot.terms)}</p>
-        <p>${msg("quote.expiration", { status: quoteStates[quote.state] ?? quote.state, expiry: time(quote.expires_at) })}</p>
+        <p data-offer-expiry>${msg("quote.expiration", { status: quoteStates[quote.state] ?? quote.state, expiry: time(quote.expires_at) })}</p>
         ${unavailable ? `<p class="muted">${escape(unavailable)}</p>` : ""}
         ${canAccept && quote.state === "SENT" && !unavailable ? `<form data-accept-quote="${escape(quote.id)}">
           ${quote.snapshot.buyer_organization_name ? `<p data-procurement-subject>${msg("rfq.buyer", { name: buyerName(quote.snapshot) })}</p>` : ""}
           <button type="submit" class="primary">${msg("quote.accept")}</button>
         </form>` : ""}
       </article>`;
-      }).join("") || (canQuote ? `<p>${msg("quote.none_sent")}</p>` : `<p>${msg("quote.pending")}</p>`)}
+      }).join("") || (buyer ? `<div class="inquiry-empty">${ctx.navigationIcon("orders")}
+        <strong>${msg("quote.pending")}</strong><p>${inquiryState(rfq, quotes) === "SUBMITTED" ? msg("purchase.waiting") : msg("purchase.no_offer")}</p></div>`
+        : canQuote ? `<p>${msg("quote.none_sent")}</p>` : `<p>${msg("quote.pending")}</p>`)}
       ${rfq.state === "ACCEPTED" ? `<a href="#orders${matchingOrder ? "/" + itemId(matchingOrder.id) : ""}" class="secondary">${msg("quote.order")}</a>` : ""}
     </section>
     ${canQuote && product && restriction(product) && ["SUBMITTED", "QUOTED"].includes(rfq.state) ? eligibilityNote(product) : ""}
-    ${canQuote && product && !restriction(product) && ["SUBMITTED", "QUOTED"].includes(rfq.state) ? `<section class="record stack quote-editor"><h2>${msg("quote.prepare")}</h2>
+    ${canQuote && !passed && product && !restriction(product) && ["SUBMITTED", "QUOTED"].includes(rfq.state) ? `<section class="record stack quote-editor"><h2>${msg("quote.prepare")}</h2>
       <form class="stack" data-quote>
         <label>${msg("quote.price", { currency: product.currency })}<input name="unit_price" type="number" min="0.00000001" step="any" value="${escape(product.unit_price)}" required></label>
         <div class="fee-editor">
@@ -424,7 +684,30 @@ async function renderRfq(ctx, id, route) {
       <button type="submit" class="secondary">${msg("quote.decline")}</button>
     </form></details>` : ""}
   </div>`, "beforeend");
-  if (ctx.role === "supplier") requestCover(panel.querySelector(".request-picture"), product);
+  if (buyer || ctx.role === "supplier") requestCover(panel.querySelector(".request-picture"), product);
+  const watch = watchDeadlines(ctx);
+  const deadlines = [rfqStart(rfq)];
+  if (buyer) deadlines.push(...quotes.map(q => q.state === "SENT" ? Date.parse(q.expires_at) : NaN));
+  watch(deadlines, index => {
+    const badge = panel.querySelector("[data-rfq-status]");
+    if (index === 0) {
+      panel.querySelector("[data-rfq-window]").hidden = false;
+      if (!buyer && !quotes.length) panel.querySelector(".quote-history").hidden = true;
+      for (const action of panel.querySelectorAll("[data-quote] [type=submit], [data-accept-quote]")) action.hidden = true;
+      if (!buyer) setText(badge, msg("rfq.start_passed"));
+    }
+    if (buyer) {
+      const state = inquiryState(rfq, quotes);
+      badge.dataset.state = state;
+      setText(badge, inquiryStates[state]);
+      panel.querySelectorAll("[data-offer-expiry]").forEach((row, i) => {
+        const q = quotes[i];
+        if (q.state !== "SENT" || (!schedulePassed(rfq) && Date.parse(q.expires_at) > Date.now())) return;
+        setText(row, msg("quote.expiration", { status: quoteStates.EXPIRED, expiry: time(q.expires_at) }));
+        row.closest("article").querySelector("[data-accept-quote]")?.remove();
+      });
+    }
+  });
   const refreshQuotes = () => {
     ctx.notify("");
     return ctx.refresh();
@@ -487,6 +770,7 @@ async function renderRfq(ctx, id, route) {
     quote.addEventListener("input", preview);
     preview();
     ctx.bind(quote, async ({unit_price, expires_at, terms}) => {
+      if (schedulePassed(rfq)) throw new Error(msg("rfq.reschedule"));
       if (!preview()) throw new Error(msg("quote.invalid_total"));
       const fee_items = items();
       if (fee_items.some(row => !row.name || !row.purpose)) throw new Error(msg("quote.fee_required"));
@@ -503,6 +787,9 @@ async function renderRfq(ctx, id, route) {
   });
   for (const form of panel.querySelectorAll("[data-accept-quote]")) {
     ctx.bind(form, async () => {
+      if (schedulePassed(rfq)) throw new Error(msg("rfq.reschedule"));
+      const offer = quotes.find(q => q.id === form.dataset.acceptQuote);
+      if (Date.parse(offer.expires_at) <= Date.now()) throw new Error(msg("quote.expired"));
       if (ctx.purchaseBlocked) return ctx.showPurchaseIssue(ctx.purchaseBlocked, msg("quote.cannot_accept"));
       let order;
       try {
@@ -523,7 +810,7 @@ async function renderThread(ctx, id) {
   const rfqPath = `/rfqs/${itemId(id)}`;
   const path = `${rfqPath}/messages`;
   const { panel, header } = ctx.mount({
-    title: msg("message.title"), back: "#messages", backLabel: msg("message.back"),
+    loading: true, title: msg("message.title"), back: "#messages", backLabel: msg("message.back"),
   });
   header.classList.add("thread-header");
   const combined = ctx.role === "supplier" || ctx.role === "buyer";
@@ -539,6 +826,7 @@ async function renderThread(ctx, id) {
   let context;
   const reference = row => row.order_id ? msg("order.reference", { id: row.order_id.slice(0, 8).toUpperCase() })
     : msg("rfq.reference", { id: row.rfq_id.slice(0, 8).toUpperCase() });
+  const watch = watchDeadlines(ctx);
   function showContext() {
     const current = contexts.find(row => row.rfq_id === replyId);
     const box = panel.querySelector(".chat-context");
@@ -550,9 +838,10 @@ async function renderThread(ctx, id) {
       <div class="chat-links">
         <a href="#rfqs/${itemId(replyId)}">${msg("rfq.reference", { id: replyId.slice(0, 8).toUpperCase() })}</a>
         ${current.order_id ? `<a href="#orders/${itemId(current.order_id)}">${reference(current)}</a>` : ""}
-        <span>${escape(rfqStates[current.state] ?? current.state)}</span>
+        <span data-rfq-status>${escape(rfqStatus(current))}</span>
       </div>
     </div>`);
+    watch([rfqStart(current)], () => setText(box.querySelector("[data-rfq-status]"), msg("rfq.start_passed")));
     const select = box.querySelector("select");
     if (select) select.onchange = () => {
       replyId = select.value;
@@ -569,7 +858,7 @@ async function renderThread(ctx, id) {
     context = '<div class="chat-context"></div>';
   } else {
     const rfq = await ctx.api(ctx.scoped(rfqPath));
-    context = `<p class="muted">${msg("message.summary", { id: rfq.id.slice(0, 8).toUpperCase(), status: rfqStates[rfq.state] ?? rfq.state })}</p>`;
+    context = `<p class="muted">${msg("message.summary", { id: rfq.id.slice(0, 8).toUpperCase(), status: rfqStatus(rfq) })}</p>`;
   }
   markup(panel, `<div class="stack conversation">
     ${context}
