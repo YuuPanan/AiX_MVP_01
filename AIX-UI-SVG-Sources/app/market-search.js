@@ -1,8 +1,10 @@
-import { msg, markup, setLabel, errorText } from "./i18n.js";
+import { msg, markup, setLabel, setText, errorText } from "./i18n.js";
 import { rates, industries, marketPath } from "./listing.js";
 import { fixedDigits, price, usageUnits, localTime } from "./pricing.js";
 import { regionOption } from "./regions.js";
 import { glyph } from "./icons.js";
+import { loadModule } from "./network.js";
+import { pageUnavailable } from "./navigation.js";
 
 export const markets = { TOKEN_API: msg("store.api"), COMPUTE: msg("store.gpu") };
 export const groupIcons = {
@@ -13,6 +15,62 @@ export const guides = {
   games: msg("guide.games"), marketing: msg("guide.marketing"), design: msg("guide.design"),
   mobility: msg("guide.mobility"), ai: msg("guide.ai"), training: msg("guide.training"), other: msg("guide.other"),
 };
+
+export function dialog(panel, title, content) {
+  const modal = document.createElement("dialog");
+  modal.className = "market-dialog";
+  modal.setAttribute("aria-labelledby", "market-dialog-title");
+  markup(modal, `<div class="store-heading"><h2 id="market-dialog-title">${title}</h2>
+    <button type="button" class="secondary" autofocus>${msg("common.close")}</button></div>${content}`);
+  modal.querySelector("button").onclick = () => modal.close();
+  modal.onclose = () => modal.remove();
+  panel.append(modal);
+  modal.showModal();
+  return modal;
+}
+
+export function compareBox(p, h) {
+  return `<input type="checkbox" data-compare-id="${h(p.id)}" aria-label="${msg("store.select", {name:p.name, id:p.id.slice(-6)})}">`;
+}
+
+export const selectionBar = `<div class="selection-bar">
+  <strong aria-live="polite"></strong>
+  <button type="button" data-clear>${msg("market.clear_comparison")}</button>
+  <button type="button" class="primary" data-open-compare>${msg("store.compare")} ${glyph("arrow-right")}</button>
+</div>`;
+
+export function bindComparison(ctx, panel, holder, market, state, getQuery) {
+  const selected = state.selected ??= new Set();
+  const area = holder.parentElement;
+  const clear = area.querySelector("[data-clear]");
+  const compare = area.querySelector("[data-open-compare]");
+  function sync() {
+    setText(area.querySelector(".selection-bar strong"), msg("store.selected", {count:selected.size}));
+    clear.disabled = !selected.size;
+    compare.disabled = selected.size < 2;
+    holder.querySelectorAll("[data-compare-id]").forEach(box => {
+      box.checked = selected.has(box.dataset.compareId);
+      box.disabled = !box.checked && selected.size >= 3;
+    });
+  }
+  clear.onclick = () => { selected.clear(); sync(); };
+  compare.onclick = async () => {
+    const modal = dialog(panel, msg("store.compare"), '<div data-compare></div>');
+    const feature = await loadModule(import("./compare.js"));
+    if (!ctx.current() || !modal.open) return;
+    if (!feature) return pageUnavailable(modal.querySelector("[data-compare]"));
+    await feature.comparison(ctx, modal, market, selected, getQuery(), sync);
+  };
+  holder.onchange = event => {
+    const box = event.target;
+    const id = box.dataset.compareId;
+    if (!id) return;
+    if (!box.checked) selected.delete(id);
+    else if (selected.size < 3) selected.add(id);
+    sync();
+  };
+  return sync;
+}
 
 export function failure(node, error, retry) {
   markup(node, `<p class="form-error" role="alert">${errorText(error)}</p>

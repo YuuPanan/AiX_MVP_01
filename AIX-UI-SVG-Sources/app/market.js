@@ -1,11 +1,10 @@
-import { loadModule, withDeadline } from "./network.js";
+import { withDeadline } from "./network.js";
 import { msg, amount, decimal, markup, setText, dateText } from "./i18n.js";
 import { usageUnits, price } from "./pricing.js";
 import { showCover } from "./product-ui.js";
 import { rates, industries, bindContact, estimateArgs, availableText, rateText, marketPath } from "./listing.js";
-import { markets, options, searchForm, marketPage, groupIcons, guides, failure } from "./market-search.js";
+import { markets, options, searchForm, marketPage, groupIcons, guides, failure, dialog, compareBox, selectionBar, bindComparison } from "./market-search.js";
 import { eligibilityNote, region, requiredRegion, requiredRegionText, restriction } from "./regions.js";
-import { pageUnavailable } from "./navigation.js";
 import { glyph, marketIcon as icon } from "./icons.js";
 
 const tabs = {
@@ -19,19 +18,6 @@ const productLink = p => "#product/" + encodeURIComponent(p.id);
 const basePrice = p => `<strong class="catalog-amount">${amount(price(p.unit_price), p.currency)}</strong> / ${usageUnits[p.unit]}`;
 const empty = label => `<p class="empty-state" role="status">${label}</p>`;
 const limit = 25;
-
-function dialog(panel, title, content) {
-  const modal = document.createElement("dialog");
-  modal.className = "market-dialog";
-  modal.setAttribute("aria-labelledby", "market-dialog-title");
-  markup(modal, `<div class="store-heading"><h2 id="market-dialog-title">${title}</h2>
-    <button type="button" class="secondary" autofocus>${msg("common.close")}</button></div>${content}`);
-  modal.querySelector("button").onclick = () => modal.close();
-  modal.onclose = () => modal.remove();
-  panel.append(modal);
-  modal.showModal();
-  return modal;
-}
 
 function cards(ctx, items) {
   const h = ctx.escape;
@@ -188,7 +174,7 @@ function resultsTable(ctx, gpu, state, items, vendors) {
     ];
     const cells = [vendor, ...values, `<a href="${productLink(p)}" aria-label="${msg("market.product_link", {name:p.name})}">${msg("market.details")} ${glyph("arrow-up-right")}</a>${vendors && !restriction(p) && !ctx.purchaseBlocked && p.available_gpus !== 0 ? `<a href="${productLink(p)}/quote">${msg("rfq.create")}</a>` : ""}`];
     return `<tr data-product-item>
-      <td><input type="checkbox" data-compare-id="${h(p.id)}" aria-label="${msg("store.select", {name:p.name, id:p.id.slice(-6)})}"></td>
+      <td>${compareBox(p,h)}</td>
       ${cells.map((value, i) => `<td><span class="cell-key" aria-hidden="true">${columns[i]}</span><span>${value}</span></td>`).join("")}
     </tr>`;
   });
@@ -269,7 +255,6 @@ function sortOptions(q) {
 async function browse(ctx, panel, directory, market, state, changeMarket) {
   const gpu = market === "COMPUTE";
   const other = gpu ? "TOKEN_API" : "COMPUTE";
-  const selected = state.selected ??= new Set();
   markup(panel, `${changeMarket ? `<h2>${msg("buyer.prices")}</h2>` : `<div class="market-title">
       <a href="#market" aria-label="${msg("workspace.back_market")}">${icon(market)}</a>
       <h1>${markets[market]}</h1>
@@ -287,47 +272,17 @@ async function browse(ctx, panel, directory, market, state, changeMarket) {
       </div>
       <p class="filter-hint" data-scenario></p>
       <div data-products></div>
-      <div class="selection-bar">
-        <strong aria-live="polite"></strong>
-        <button type="button" data-clear>${msg("market.clear_comparison")}</button>
-        <button type="button" class="primary" data-open-compare>${msg("store.compare")} ${arrow}</button>
-      </div>
+      ${selectionBar}
     </section>`);
   const area = panel.querySelector(".offer-results");
   const holder = area.querySelector("[data-products]");
   const sorter = area.querySelector("select");
-  const clear = area.querySelector("[data-clear]");
-  const compare = area.querySelector("[data-open-compare]");
   const views = area.querySelectorAll("[data-view]");
-  function sync() {
-    setText(area.querySelector(".selection-bar strong"), msg("store.selected", {count:selected.size}));
-    clear.disabled = !selected.size;
-    compare.disabled = selected.size < 2;
-    holder.querySelectorAll("[data-compare-id]").forEach(box => {
-      box.checked = selected.has(box.dataset.compareId);
-      box.disabled = !box.checked && selected.size >= 3;
-    });
-  }
-  clear.onclick = () => { selected.clear(); sync(); };
-  compare.onclick = async () => {
-    const modal = dialog(panel, msg("store.compare"), '<div data-compare></div>');
-    const feature = await loadModule(import("./compare.js"));
-    if (!ctx.current() || !modal.open) return;
-    if (!feature) return pageUnavailable(modal.querySelector("[data-compare]"));
-    await feature.comparison(ctx, modal, market, selected, state.query, sync);
-  };
+  const sync = bindComparison(ctx, panel, holder, market, state, () => state.query);
   holder.addEventListener("click", event => {
     const link = event.target.closest('a[href^="#product/"]');
     if (link) ctx.marketSearch.conditions = {ids:[link.hash.split("/")[1]], query:state.query};
   });
-  holder.onchange = event => {
-    const box = event.target;
-    const id = box.dataset.compareId;
-    if (!id) return;
-    if (box.checked) selected.add(id);
-    else selected.delete(id);
-    sync();
-  };
   state.query ??= {};
   state.offset ??= 0;
   let last = 0;

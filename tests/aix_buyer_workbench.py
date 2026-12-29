@@ -260,12 +260,61 @@ def choose_order(page, order_id):
     return active
 
 
+def check_list(page, entry, ids, capture):
+    page.goto(entry + "#orders")
+    ui = catalog(page.locator("html").get_attribute("lang"))
+    expect(page.locator("h1")).to_have_text(ui["buyerorder.title"])
+    expect(page.locator('[data-order-filter=""] span')).to_have_text(str(len(ids.orders)))
+    cards = page.locator(".purchase-card")
+    search = page.locator("[data-order-search]")
+    select = page.locator("select[name=state]")
+    expect(cards.first).to_be_visible()
+    expect(page.locator("[data-order-filter]")).to_have_count(4)
+    expect(select).to_be_hidden()
+    capture("my-orders")
+    page.locator("[data-order-more]").click()
+    expect(select).to_be_visible()
+    for state in ("CONTRACT_PENDING", "PAYMENT_PENDING", "PAID", "FULFILLING", "DELIVERED", "ACCEPTED",
+                  "COMPLETED", "CANCELLED", "DISPUTED"):
+        select.select_option(state)
+        expected = [o["id"] for o in ids.orders if o["state"] == state]
+        assert cards.evaluate_all("els => els.map(e=>e.dataset.orderId)") == expected
+        if not expected:
+            expect(page.locator("[data-reset-orders]")).to_be_visible()
+    select.select_option("")
+    search.fill(ids.expired[:8].upper())
+    expect(cards).to_have_count(1)
+    expect(cards).to_have_attribute("data-order-id", ids.expired)
+    expect(cards.locator("[data-hold-expired]")).to_be_visible()
+    expect(cards).to_contain_text(ui["buyerorder.no_payment"])
+    expect(cards).to_contain_text(ui["buyerorder.verification"])
+    capture("expiry-card")
+    cards.locator(f'a[href="#orders/{ids.expired}"]').click()
+    expect(page.locator(".order-summary")).to_contain_text(ids.expired)
+    select.select_option("COMPLETED")
+    expect(page).to_have_url(entry + "#orders")
+    expect(select).to_have_value("COMPLETED")
+    expect(search).to_have_value("")
+    expect(page.locator("[data-order-filter=COMPLETED]")).to_have_attribute("aria-pressed", "true")
+    cards.locator(f'a[href="#orders/{ids.completed}/bill"]').click()
+    expect(page.locator("[data-step=bill]")).to_be_focused()
+    select.select_option("EXPIRED")
+    expect(page).to_have_url(entry + "#orders")
+    expect(select).to_have_value("EXPIRED")
+    expect(page.locator(f'.purchase-card[data-order-id="{ids.expired}"]')).to_be_visible()
+    page.locator('[data-order-filter=""]').click()
+    search.fill(ids.model)
+    expect(cards).to_have_count(1)
+    print("PASS buyer cards, count, all states, search and detail transitions", page.viewport_size)
+
+
 def check_orders(page, entry, ids, capture, mobile):
+    check_list(page, entry, ids, capture)
     # A slow running card must not move the next order switch between press and release.
     pending_usage = []
     page.route("**/usage/summary?*", lambda route: pending_usage.append(route), times=1)
     with page.expect_request("**/usage/summary?*"):
-        page.goto(entry + "#orders")
+        page.locator(f'a[href="#orders/{ids.model}/overview"]').click()
     switch = page.locator("[data-purchase-group=processing] .purchase-switch")
     expect(switch).to_be_attached()
     expect(switch).to_be_hidden()
@@ -403,7 +452,7 @@ def check_orders(page, entry, ids, capture, mobile):
     other.locator('a[href$="/bill"]').click()
     expect(page.locator("[data-step=bill]")).to_be_visible()
     expect(page.locator(".order-summary")).to_contain_text(ids.completed)
-    page.locator('.board-header .board-back,.figma-header a[href="#orders"]').first.click()
+    page.go_back()
     expect(held).to_be_visible()
     expect(token).to_be_visible()
     active.locator(f'a[href="#orders/{ids.model}"]').click()
@@ -446,8 +495,8 @@ def check_downloads(client, page, data, card, order_id):
 
 
 def check_receipt(client, page, entry, data, capture):
-    page.goto(entry + "#orders")
     order_id = data.expired["id"]
+    page.goto(entry + "#orders/" + order_id + "/overview")
     path = f"/orders/{order_id}"
     card = choose_order(page, order_id)
     check_downloads(client, page, data, card, order_id)
@@ -563,7 +612,7 @@ def check_acceptance(client, page, entry, data, capture):
     expect(page.locator(f'.quote-history a[href="#orders/{order["id"]}"]')).to_be_visible()
     (related,) = request(client, "GET", "/orders", data.buyer, params={"rfq_id": inquiry}).json()
     assert related["quote_id"] == fresh["id"] and related["amount"] == "159.60"
-    page.goto(entry + "#orders")
+    page.goto(entry + "#orders/" + order["id"] + "/overview")
     item = choose_order(page, order["id"])
     files = item.locator(".purchase-files")
     expect(files.locator("button")).to_have_count(0)
@@ -663,7 +712,7 @@ def exercise(client, browser, output):
                         expect(page.locator("[data-inquiry-summary]")).to_be_empty()
                         capture("empty-rfq")
                         page.goto(entry + "#orders")
-                        expect(page.locator(".order-groups .empty-state")).to_have_count(3)
+                        expect(page.locator(".purchase-list [data-results] .empty-state")).to_have_count(1)
                         expect(page.locator("[data-order-id]")).to_have_count(0)
                         capture("empty-orders")
                         if language == "en":

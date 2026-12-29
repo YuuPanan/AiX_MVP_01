@@ -57,6 +57,7 @@ def run(client, browser, output):
             check_refresh(page.locator("[data-page-reload]"))
             page.unroute("**/source/app/orders.js", unavailable)
             page.locator("[data-page-reload]").click()
+            page.locator(".purchase-list [data-order-more]").click()
             expect(page.locator(".purchase-list select[name=state]")).to_be_visible()
             expect(page.locator(".purchase-list [data-results]:not([aria-busy])")).to_be_visible()
             assert posts == original_posts and not errors, (posts, errors)

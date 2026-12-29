@@ -143,10 +143,11 @@ body:is([data-page="market"], [data-page^="market/"]) #content { background: var
 .offers-table th:last-child { width: 11%; }
 .offers-table.is-api th:nth-child(4) { width: 10%; }
 .offers-table.is-gpu th:nth-child(6) { width: 19%; }
-.offers-table input[type=checkbox] {
+.offers-table input[type=checkbox], [data-match] input[type=checkbox] {
   display: block; width: 22px; height: 22px; min-height: 0; margin: auto; padding: 0; accent-color: var(--ink); cursor: pointer;
 }
-.offers-table input[type=checkbox]:disabled { cursor: not-allowed; }
+[data-match] input[type=checkbox] { flex: none; margin: 0; }
+.offers-table input[type=checkbox]:disabled, [data-match] input[type=checkbox]:disabled { cursor: not-allowed; }
 .offers-table td > span:not(.cell-key) { min-width: 0; }
 .offers-table .cell-key { display: none; }
 .offers-table .offer-picture { width: clamp(65px, 8cqw, 110px); aspect-ratio: 1.78; background: var(--tint); }
@@ -154,7 +155,7 @@ body:is([data-page="market"], [data-page^="market/"]) #content { background: var
 .result-vendor strong { font-size: 1.25rem; }
 .offers-table .catalog-amount { font-size: 1.375rem; }
 .offers-table small .catalog-amount { display: block; }
-.offers-table tr:is(:hover,:focus-within,.mapped) { background: #fff9f5; }
+.offers-table tr:is(:hover,:focus-within,.mapped), [data-match]:is(:hover,:focus-within) { background: #fff9f5; }
 .offers-table a, .compare-columns a { display: inline-flex; align-items: center; min-height: 44px; gap: 7px; font-weight: 600; }
 .selection-bar { padding: 18px 0; background: var(--surface); }
 .selection-bar .primary { margin-left: auto; }

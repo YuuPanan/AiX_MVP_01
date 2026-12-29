@@ -170,6 +170,7 @@ def run(client, browser, out):
                 p.clock.set_fixed_time(data.at_108)
                 go("orders", "[data-order-id]")
                 take("orders")
+                p.locator("[data-order-more]").click()
                 p.locator("select[name=state]").select_option("FULFILLING")
                 expect(p.locator(f'[data-order-id="{data.running}"] progress')).to_have_attribute("value", "64.3")
                 take("filter")

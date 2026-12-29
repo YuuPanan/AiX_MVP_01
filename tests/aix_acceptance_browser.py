@@ -71,13 +71,10 @@ def check_orders(page, entry, data, role, ui, snap):
 
     def card(order):
         row = page.locator(f'[data-order-id="{order["id"]}"]')
-        if not seller and not row.count():
-            page.locator('[data-purchase-group="processing"] .purchase-switch summary').click()
-            page.locator(f'[data-choose-order="{order["id"]}"]').click()
         return row
 
     warning = "[data-reservation-warning]" if seller else "[data-hold-expired]"
-    expired_label = ui["order.guide.expired"] if seller else ui["payment.expired"].split("{note}")[0].strip()
+    expired_label = ui["order.guide.expired"] if seller else ui["buyerorder.no_payment"]
     expect(page.locator("[data-results]:not([aria-busy])")).to_be_visible()
     held = card(data.held)
     expect(held).to_contain_text(ui["order.status.pending_payment"])
@@ -98,6 +95,8 @@ def check_orders(page, entry, data, role, ui, snap):
     page.go_back()
     expect(expired).to_be_visible()
     select = page.locator('select[name="state"]')
+    if not seller:
+        page.locator("[data-order-more]").click()
     select.select_option("CANCELLED")
     reset = page.locator("[data-reset-orders]")
     expect(reset).to_be_visible()
@@ -188,6 +187,23 @@ def check_boundary(page, entry, data, role, ui, snap):
         expect(card.locator("[data-reservation-warning]")).to_be_visible()
         snap("hold-boundary", card.locator("[data-reservation-warning]"))
     else:
+        page.goto(entry + "#orders")
+        card = page.locator(f'[data-order-id="{data.held["id"]}"]')
+        expect(card).to_be_visible()
+        page.locator("[data-order-search]").fill(data.held["id"])
+        badge = card.locator("[data-order-status]")
+        expired = page.locator("[data-order-filter=EXPIRED] span")
+        expect(badge).to_have_text(ui["order.status.pending_payment"])
+        expect(expired).to_have_text("0")
+        page.clock.fast_forward(2999)
+        expect(card.locator("[data-hold-expired]")).to_have_count(0)
+        page.clock.fast_forward(1)
+        expect(badge).to_have_text(ui["event.expired_reservation"])
+        expect(expired).to_have_text("1")
+        expect(card.locator("[data-hold-expired]")).to_be_visible()
+        expect(card.locator("[data-hold-expired]")).to_contain_text(ui["buyerorder.no_payment"])
+        snap("list-hold-boundary", card.locator("[data-hold-expired]"))
+        page.clock.set_system_time(data.expires_at - timedelta(seconds=3))
         page.goto(entry + "#orders/" + data.held["id"])
         instructions = page.locator("dl[data-payment-instructions]")
         expect(instructions).to_be_visible()

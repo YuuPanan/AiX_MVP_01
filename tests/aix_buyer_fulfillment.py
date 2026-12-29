@@ -50,6 +50,7 @@ def orders(p, entry, data, folder):
     p.goto(entry + "#orders")
     select = p.locator("select[name=state]")
     expect(select).to_have_count(1)
+    p.locator("[data-order-more]").click()
     select.select_option("FULFILLING")
     cards = p.locator("[data-order-id]")
     expect(cards).to_have_count(3)
@@ -75,14 +76,20 @@ def orders(p, entry, data, folder):
     p.locator('a[href="#orders"]:not(nav a)').first.click()
     expect(select).to_have_value("FULFILLING")
     expect(cards).to_have_count(3)
-    other = cards.locator('[href$="/manage"]').last
+    other = cards.locator('[href$="/overview"]').last
     other_id = other.get_attribute("href").split("/")[1]
     assert other_id != data.running
     other.click()
+    running = p.locator("[data-purchase-group=running]")
+    expect(running.locator(f'[data-order-id="{other_id}"] .order-overview')).to_be_visible()
+    running.locator(f'a[href="#orders/{other_id}"]').click()
     expect(details).not_to_contain_text("QA-stage-two")
+    p.goto(entry + "#orders/" + other_id + "/manage")
+    expect(details.locator(".order-guide button")).to_be_focused()
     assert other_id in p.url and data.running not in p.url
     p.goto(entry + "#orders")
-    select.select_option("COMPLETED")
+    p.locator("[data-order-filter=COMPLETED]").click()
+    expect(select).to_have_value("COMPLETED")
     expect(cards).to_have_count(1)
     complete = data.completed["id"]
     cards.locator(f'a[href="#orders/{complete}/bill"]').click()

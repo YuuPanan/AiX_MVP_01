@@ -1,10 +1,10 @@
 import { msg, errorText, markup, setText, decimal, amount } from "./i18n.js";
-import { marketIcon } from "./icons.js";
-import { showCover } from "./product-ui.js";
+import { glyph, marketIcon } from "./icons.js";
 import { bindStatusFilters, statusFilters } from "./supplier-ui.js";
 import { usageUnits } from "./pricing.js";
 import {
-  orderPages, purchaseBoard, purchaseSummary, runningResources, receiptFields, bindReceipt, purchaseFacts, bindPurchaseFacts,
+  orderPages, purchaseList, purchaseBoard, purchaseFilter, bindDetailFilter, purchaseSummary, runningResources,
+  receiptFields, bindReceipt, purchaseFacts, bindPurchaseFacts,
 } from "./purchase-orders.js";
 import {
   status, reservationLabels, timelineLabels, orderStates, date, short, orderStatus, buyerName, pair,
@@ -24,7 +24,7 @@ function currentOrder(ctx, order) {
   return ctx.role === "buyer" ? buyer : ctx.role === "supplier" ? supplier : ctx.role === "finance" && (buyer || supplier);
 }
 
-function serviceProgress(order, window) {
+function serviceProgress(order, window, compact = false) {
   if (order.market !== "COMPUTE" || order.state !== "FULFILLING") return "";
   if (!window?.opened_at) return `<p class="muted">${msg("buyerorder.wait")}</p>`;
   const period = order.snapshot.compute_schedule ?? window;
@@ -35,9 +35,10 @@ function serviceProgress(order, window) {
   const elapsed = Math.max(0, Math.min(now,end) - Math.max(start,Date.parse(window.opened_at)));
   const hours = ms => decimal(Math.floor(ms / 36000) / 100);
   const percent = Math.round(1000 * elapsed / (end - start)) / 10;
+  const duration = {elapsed:hours(elapsed), total:hours(end-start)};
   return `<div class="service-progress" data-window>
-    <span>${msg("buyerorder.elapsed")}</span>
-    <strong>${msg("buyerorder.run",{elapsed:hours(elapsed),total:hours(end-start)})} · ${decimal(percent)}%</strong>
+    <span>${compact ? msg("buyerorder.ran",duration) : msg("buyerorder.elapsed")}</span>
+    <strong>${compact ? "" : msg("buyerorder.run",duration) + " · "}${decimal(percent)}%</strong>
     <progress value="${percent}" max="100" aria-label="${msg("buyerorder.elapsed")}"></progress>
   </div>`;
 }
@@ -48,28 +49,63 @@ function servicePeriod(order, window) {
   return `<span>${msg("buyerorder.period")} · ${date(period.starts_at)} – ${date(period.ends_at)}</span>`;
 }
 
-function purchaseCard(order, escape) {
+function purchaseCard(order, escape, running) {
   const info = order.snapshot;
   const link = "#orders/" + encodeURIComponent(order.id);
-  const period = servicePeriod(order,order.service_window);
-  const contract = order.contract_version ? msg("contract.version") + " · " + escape(order.contract_version) : "";
+  const region = info.specification?.physical_region || info.service_region;
+  const period = info.compute_schedule ?? order.service_window;
+  const expired = hasExpiredHold(order);
+  const active = order.state === "FULFILLING";
+  const payment = order.state === "PAYMENT_PENDING";
+  const contract = order.state === "CONTRACT_PENDING";
   const completed = order.state === "COMPLETED";
+  const badge = running ? msg("purchase.live") : expired ? msg("event.expired_reservation") : orderStatus(order);
+  let action = msg("buyerorder.manage"), target = "manage", detail = "";
+  if (active) {
+    target = "overview";
+    action = msg("buyerorder.running");
+    if (order.market === "TOKEN_API") {
+      detail = `<div class="service-progress" data-quota>${msg("common.loading")}</div>`;
+    } else {
+      if (period) {
+        const day = value => new Date(value).toISOString().slice(0,10);
+        const start = day(period.starts_at), end = day(period.ends_at);
+        const from = start.slice(0,4) === end.slice(0,4) ? 5 : 0;
+        detail = `<p title="${date(period.starts_at)} – ${date(period.ends_at)}">${start.slice(from).replaceAll("-",".")} – ${end.slice(from).replaceAll("-",".")} UTC</p>`;
+      }
+      detail += serviceProgress(order, order.service_window, true);
+    }
+  } else if (payment || contract) {
+    target = "overview";
+    action = contract && !expired ? msg("purchase.contract") : msg("buyerorder.verification");
+    if (period) {
+      const hours = (Date.parse(period.ends_at) - Date.parse(period.starts_at)) / 3600000;
+      detail = `<p>${msg("unit.gpu_count",{count:period.gpu_count})} × ${msg("purchase.hours",{hours:decimal(hours)})}</p>`;
+    }
+    if (expired) {
+      const note = order.payment_pending_verification ? msg("payment.capacity_submitted")
+        : contract ? msg("payment.check_window") : msg("buyerorder.receipt_hint");
+      detail += `<div class="expiry-note" data-hold-expired>
+        <strong>${msg("buyerorder.no_payment")}</strong><small>${note}</small></div>`;
+    }
+  } else if (completed) {
+    action = msg("order.bill");
+    target = "bill";
+  }
+  const total = order.currency === "USD" ? "$" + decimal(order.amount) : amount(order.amount,order.currency);
   return `<article class="record purchase-card" data-order-id="${escape(order.id)}" data-stage="${escape(order.state)}">
-    <header><small>${msg("order.id")} · ${escape(order.id)}</small><span class="order-state" data-order-status>${orderStatus(order)}</span></header>
-    ${reservationWarning(order)}
+    <div class="purchase-picture">${marketIcon(order.market)}</div>
     <div class="purchase-item">
-      <div class="purchase-picture">${marketIcon(order.market)}</div>
-      <div><h2>${escape(info.name)}</h2>
-        <p>${msg("buyerorder.supplier")} · ${escape(info.supplier_organization_name) || msg("common.not_provided")}</p>
-        ${buyerName(info) ? `<small>${msg("rfq.buyer",{name:buyerName(info)})}</small>` : ""}</div>
-      <strong class="catalog-amount">${amount(order.amount,order.currency)}</strong>
+      <header><h2><a href="${link}" title="${msg("monitor.details")}">${escape(info.name)}${period ? ` × ${decimal(period.gpu_count)}` : ""}</a></h2>
+        <span class="purchase-badge" data-order-status data-state="${expired ? "EXPIRED" : escape(order.state)}">${badge}</span></header>
+      <p><span title="${escape(order.id)}">${escape(short(order.id))}</span><span class="sr-only">${escape(order.id)}</span>
+        / ${escape(info.supplier_organization_name) || msg("common.not_provided")}${region && !completed ? ` / ${escape(region)}` : ""}</p>
+      ${detail}
     </div>
-    <div class="purchase-period">${period || contract}<span>${msg("order.created")} · ${date(order.created_at)}</span></div>
-    ${serviceProgress(order,order.service_window)}
-    <div class="actions">
-      <a class="secondary" href="${link}/${completed ? "bill" : "manage"}">${completed ? msg("buyerorder.bill") : msg("buyerorder.manage")}</a>
-      <a class="primary" href="${link}">${msg("market.details")} →</a>
-    </div></article>`;
+    <div class="purchase-price"><strong>${total}</strong>
+      ${active ? "<small data-payment-status></small>" : payment || contract ? `<small>${order.payment_pending_verification ? status("PENDING_VERIFICATION") : status("UNPAID")}</small>` : ""}</div>
+    <a class="${completed ? "secondary" : "primary"}" href="${link}/${target}"${completed ? ` title="${msg("buyerorder.bill")}"` : ""}>${action}${glyph(completed ? "arrow-up-right" : "arrow-right")}</a>
+  </article>`;
 }
 
 function buyerResources(order, provision, escape) {
@@ -93,18 +129,22 @@ function buyerResources(order, provision, escape) {
 }
 
 export async function renderOrders(ctx, id, target) {
+  if (ctx.role === "buyer") {
+    const saved = ctx.supplierView.purchases ??= {offset:0};
+    if (!id) return purchaseList(ctx, ctx.mount(), saved, purchaseCard);
+    if (target === "overview") {
+      const { panel } = ctx.mount({title: msg("nav.purchases"), back: "#orders", backLabel: msg("order.back")});
+      return purchaseBoard(ctx, panel, saved, id, renderOrder);
+    }
+  }
   if (id) return renderOrder(ctx, id, target);
   if (ctx.role === "operator") ctx.opsState.fromCase = null;
   const side = (ctx.isPersonal ? personalSides : sideNames)[ctx.role];
-  const buyer = ctx.role === "buyer";
-  const title = buyer ? msg("nav.purchases") : side ? msg("order.heading", { side }) : msg("nav.orders");
+  const title = side ? msg("order.heading", { side }) : msg("nav.orders");
   const { panel } = ctx.mount({ title });
   const supplier = ctx.role === "supplier";
-  const query = supplier ? ctx.supplierView.orders ??= { offset: 0 }
-    : buyer ? ctx.supplierView.purchases ??= { offset: 0 } : { offset: 0 };
+  const query = supplier ? ctx.supplierView.orders ??= { offset: 0 } : { offset: 0 };
   const filterMarkup = `<label>${msg("order.status_label")}<select name="state"><option value="">${msg("order.all_states")}</option>${orderStates.map((state) => `<option value="${state}">${status(state)}</option>`).join("")}</select></label>`;
-  if (buyer && !query.state) return purchaseBoard(ctx, panel, query, filterMarkup, renderOrder);
-  if (buyer) panel.classList.add("purchase-list");
   markup(panel, `<div class="stack">
     ${supplier ? statusFilters(msg("order.status_label"), { "": msg("rfq.all"),
       ...Object.fromEntries(orderStates.map(state => [state, status(state)])) }, ["", "FULFILLING", "COMPLETED"])
@@ -121,7 +161,6 @@ export async function renderOrders(ctx, id, target) {
   const load = (background = false) => records(ctx, panel, path, query, (order) => {
     if (supplier) return supplierOrderCard(order, ctx.escape);
     if (!currentOrder(ctx, order)) return "";
-    if (buyer) return purchaseCard(order,ctx.escape);
     const info = order.snapshot;
     return `<article class="record" data-order-id="${ctx.escape(order.id)}">
       <h2>${ctx.escape(info.name)}</h2>
@@ -131,19 +170,10 @@ export async function renderOrders(ctx, id, target) {
       <p class="muted">${short(order.id)} · ${date(order.created_at)}</p>
       <div class="actions"><a class="secondary" href="#orders/${encodeURIComponent(order.id)}">${msg("quote.order")}</a>
       </div></article>`;
-  }, empty(), items => {
-    watchHolds(items);
-    if (!buyer || !items) return;
-    for (const item of items) {
-      if (!item.has_cover) continue;
-      const card = panel.querySelector(`[data-order-id="${CSS.escape(item.id)}"]`);
-      if (card) showCover(card.querySelector(".market-symbol"),{id:item.snapshot.product_id,has_cover:true});
-    }
-  }, background);
+  }, empty(), watchHolds, background);
   const filter = (value) => {
     query.offset = 0;
     query.state = value || undefined;
-    if (buyer && !value) return ctx.refresh();
     void load();
   };
   if (supplier) bindStatusFilters(panel, filter);
@@ -955,7 +985,7 @@ async function renderOrder(ctx, id, target, slot) {
       ${purchaseFacts(ctx, order, reservation, contractFile, downloadAttachment, facts, fileList, history)}`);
     bindPurchaseFacts(panel);
   } else markup(panel, `<div class="stack order-detail">
-    <nav class="actions" aria-label="${msg("order.navigation")}">${ctx.role === "finance" || ctx.duty === "finance" ? "" :
+    <nav class="actions" aria-label="${msg("order.navigation")}">${buyer ? purchaseFilter : ""}${ctx.role === "finance" || ctx.duty === "finance" ? "" :
       `<a href="#rfqs/${encodeURIComponent(order.rfq_id)}">${msg("order.related")}</a>`}
       ${supplier ? `<a class="secondary inspect-order" href="#monitor/${encodeURIComponent(order.id)}">${msg("monitor.inspect")}</a>` : ""}
       <button type="button" class="secondary" data-order-refresh>${msg("order.refresh")}</button></nav>
@@ -982,6 +1012,7 @@ async function renderOrder(ctx, id, target, slot) {
       ${history}
     </details>
   </div>`);
+  if (buyer && !slot) bindDetailFilter(ctx, panel, summaryOrder);
   function updateGuide() {
     if (slot) return;
     const [message, step] = nextStep();

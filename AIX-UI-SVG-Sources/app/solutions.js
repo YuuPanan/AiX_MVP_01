@@ -1,6 +1,6 @@
 import { msg, decimal, amount, markup, setText, errorText } from "./i18n.js";
 import { industries, rates, availableText, marketPath } from "./listing.js";
-import { options, markets, marketPage, groupIcons, guides } from "./market-search.js";
+import { options, markets, marketPage, groupIcons, guides, compareBox, selectionBar, bindComparison } from "./market-search.js";
 import { price, usageFields, readUsage, rentalCost } from "./pricing.js";
 import { eligibilityNote, regionOption, regionSummary, restriction } from "./regions.js";
 import { showCover } from "./product-ui.js";
@@ -84,12 +84,18 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
   <aside class="plan-note"><strong data-guide></strong><span>${msg("plan.disclaimer")}</span></aside>
   <div class="store-heading"><h2>${msg("plan.match")} <small data-match-count></small></h2>
     <label class="available-only">${msg("plan.only")}<input type="checkbox" data-available ${state.only ? "checked" : ""}></label></div>
-  <div data-matches></div>`);
+  <div data-matches></div>${selectionBar}`);
   const form = panel.querySelector("[data-usage]");
   const fields = form.elements;
   const cards = panel.querySelector("[data-cards]");
   const note = panel.querySelector("[data-plan-status]");
   const results = panel.querySelector("[data-matches]");
+  const bar = panel.querySelector(".selection-bar");
+  function rentalTerms() {
+    const {starts_at,duration_hours,gpu_count,required_deployment_country} = state.values;
+    return {starts_at,duration_hours,gpu_count,required_deployment_country};
+  }
+  const sync = bindComparison(ctx, panel, results, "COMPUTE", state, rentalTerms);
   const search = panel.querySelector("[data-plan-search]");
   const buttons = panel.querySelectorAll("[data-industry]");
   let seq = 0;
@@ -105,7 +111,7 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
       const reason = ctx.purchaseBlocked || restriction(p) || (p.unit !== "GPU_HOUR" ? msg("listing.inquire") :
         p.available_gpus < Number(state.values.gpu_count) ? msg("plan.insufficient") : msg("region.pending"));
       return `<article data-match="${h(p.id)}">
-        <div class="result-vendor"><span class="offer-picture">${icon(p.market)}</span>
+        <div class="result-vendor">${compareBox(p,h)}<span class="offer-picture">${icon(p.market)}</span>
           <div><strong>${h(p.supplier_name)} · ${h(p.specification.gpu_model)}</strong>
             <small>${h(p.specification.physical_region) || msg("buyer.confirm_region")} · ${availableText(p)}</small></div></div>
         <strong class="catalog-amount">${p.unit === "GPU_HOUR" ? rate(p,p.unit_price) + " / " + msg("unit.gpu_hour") : msg("listing.inquire")}</strong>
@@ -113,6 +119,7 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
         <a class="${approved ? "primary" : "secondary"}" href="#product/${encodeURIComponent(p.id)}${approved ? "/quote" : ""}">${approved ? msg("plan.see") : msg("market.details")} ${glyph("arrow-up-right")}</a>
       </article>`;
     }).join("") || `<p class="empty-state">${msg("market.empty")}</p>`);
+    sync();
     results.querySelectorAll("article").forEach((row,i) => showCover(row.querySelector(".market-symbol"),rows[i]));
   }
   function draw() {
@@ -168,12 +175,12 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
       results.replaceChildren();
       setText(panel.querySelector("[data-match-count]"),"");
     } finally {
-      if (seq === id) cards.inert = results.inert = false;
+      if (seq === id) cards.inert = results.inert = bar.inert = false;
     }
   }
   function refresh() {
     const id = ++seq;
-    cards.inert = results.inert = true;
+    cards.inert = results.inert = bar.inert = true;
     setText(note,msg("market.searching"));
     clearTimeout(timer);
     timer = setTimeout(() => update(id),180);
@@ -220,10 +227,7 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
   panel.querySelector(".plan-regions a").onclick = () => { ctx.marketSearch.regionReturn = "market/solutions"; };
   results.onclick = e => {
     const row = e.target.closest("a")?.closest("[data-match]");
-    if (row) {
-      const {starts_at,duration_hours,gpu_count,required_deployment_country} = state.values;
-      ctx.marketSearch.conditions = {ids:[row.dataset.match],query:{starts_at,duration_hours,gpu_count,required_deployment_country}};
-    }
+    if (row) ctx.marketSearch.conditions = {ids:[row.dataset.match],query:rentalTerms()};
   };
   cards.onclick = e => {
     const kind = e.target.closest("[data-open-market]")?.dataset.openMarket;

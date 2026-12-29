@@ -763,7 +763,7 @@ async function render() {
     }
     // Keep all six links usable while a buyer page is being downloaded.
     if (role === "buyer" && Object.hasOwn(menus.buyer, page) && (store || !id)) {
-      menuScreen = ctx.mount();
+      menuScreen = ctx.mount(page === "orders" ? {title: msg("buyerorder.title")} : {});
       markup(menuScreen.panel, `<p class="loading" role="status">${msg("common.loading")}</p>`);
     }
     const renderPage = await loadModule(pageRenderer(page));

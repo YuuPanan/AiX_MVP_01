@@ -1,8 +1,8 @@
 import { msg, errorText, markup, setText, decimal, amount } from "./i18n.js";
-import { marketIcon } from "./icons.js";
+import { glyph, marketIcon } from "./icons.js";
 import { showCover } from "./product-ui.js";
 import { price, usageUnits } from "./pricing.js";
-import { status, orderStatus, short, date, watchDeadlines, holdDeadline, input, pager, pair } from "./order-ui.js";
+import { status, orderStatus, orderStates, short, date, watchDeadlines, holdDeadline, hasExpiredHold, input, pager, pair } from "./order-ui.js";
 
 // The API returns newest orders first. Partition the complete collection, including older active orders.
 export async function orderPages(ctx, path, params = {}) {
@@ -13,6 +13,185 @@ export async function orderPages(ctx, path, params = {}) {
     if (page.length < 100) break;
   }
   return results;
+}
+
+const purchaseStates = {
+  "": msg("order.all_states"),
+  ...Object.fromEntries(orderStates.map(state => [state, status(state)])),
+  RUNNING: msg("purchase.live"), UNPAID: msg("order.status.pending_payment"),
+  PENDING_VERIFICATION: msg("buyerorder.verifying"), EXPIRED: msg("event.expired_reservation"),
+};
+const categories = ["", "RUNNING", "EXPIRED", "COMPLETED"];
+
+export const purchaseFilter = `<label class="purchase-filter"><span>${msg("order.status_label")}</span><select name="state" aria-label="${msg("order.status_label")}">
+  ${Object.entries(purchaseStates).map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}
+</select></label>`;
+
+export function bindDetailFilter(ctx, panel, order) {
+  const select = panel.querySelector("select[name=state]");
+  select.value = order?.state ?? "";
+  select.onchange = () => {
+    ctx.supplierView.purchases = { state: select.value, offset: 0 };
+    ctx.route("orders");
+  };
+}
+
+function serviceDates(order) {
+  const window = order.service_window;
+  const period = order.snapshot.compute_schedule ?? window;
+  return [Math.max(Date.parse(window?.opened_at), Date.parse(period?.starts_at)), Date.parse(period?.ends_at)];
+}
+
+function matchesState(order, state) {
+  if (!state || order.state === state) return true;
+  if (state === "EXPIRED") return hasExpiredHold(order);
+  if (state === "PENDING_VERIFICATION") return order.state === "PAYMENT_PENDING" && order.payment_pending_verification;
+  if (state === "UNPAID") return order.state === "PAYMENT_PENDING" && !order.payment_pending_verification && !hasExpiredHold(order);
+  if (state !== "RUNNING" || order.state !== "FULFILLING") return false;
+  if (order.market === "TOKEN_API") return true;
+  const [start, end] = serviceDates(order);
+  const now = Date.now();
+  return start <= now && now < end;
+}
+
+async function readPurchases(ctx, results) {
+  try {
+    const list = await orderPages(ctx, "/orders");
+    if (ctx.current()) return list.filter(item => item.buyer_organization_id === ctx.organizationId);
+  } catch (error) {
+    if (!ctx.current()) return;
+    results.removeAttribute("aria-busy");
+    markup(results, `<div data-error role="alert" class="form-error">${ctx.escape(errorText(error))}
+      <button type="button" data-retry class="secondary">${msg("workspace.retry")}</button></div>`);
+    results.querySelector("[data-retry]").onclick = () => ctx.refresh();
+  }
+}
+
+function showQuota(el, order, usage) {
+  const quota = Number(order.snapshot.quantity);
+  if (!usage || !quota) return setText(el, msg("buyer.nodata"));
+  const used = usage.billable_units;
+  const percent = Math.round(1000 * used / quota) / 10;
+  markup(el, `<span>${msg("usage.field.billable")}</span><strong>${decimal(used)} / ${quantity(order.snapshot)} · ${decimal(percent)}%</strong>
+    <progress value="${percent}" max="100" aria-label="${msg("usage.field.billable")}"></progress>`);
+}
+
+export async function purchaseList(ctx, {panel, header}, saved, renderCard) {
+  const size = 10;
+  panel.classList.add("purchase-list", "purchase-work", "my-orders");
+  header?.classList.add("orders-header");
+  markup(header ?? panel, `<p>${msg("buyerorder.intro")}</p>
+    <a class="secondary order-wallet" href="#wallet">${ctx.navigationIcon("wallet")}
+      ${ctx.mobile ? msg("nav.purchase_billing") : msg("purchase.billing")}${ctx.mobile ? "" : glyph("arrow-up-right")}</a>`, "beforeend");
+  markup(panel, `<div class="order-filters">
+      <div class="order-toolbar">
+        <div class="order-categories" role="group" aria-label="${msg("order.status_label")}">
+          ${categories.map(key => `<button type="button" data-order-filter="${key}">${key ? purchaseStates[key] : msg("rfq.all")} <span></span></button>`).join("")}
+        </div>
+        <div class="order-tools">
+          <label>${glyph("search")}<input type="search" data-order-search maxlength="120" value="${ctx.escape(saved.term ?? "")}"
+            aria-label="${msg("buyerorder.search")}" placeholder="${ctx.mobile ? msg("buyerorder.short_search") : msg("buyerorder.search")}"></label>
+          <button type="button" class="secondary" data-order-more aria-expanded="false" aria-controls="order-options">${glyph("sliders-horizontal")}${msg("rfq.filter")}</button>
+        </div>
+      </div>
+      <div class="order-options" id="order-options" hidden>
+        ${purchaseFilter}
+        <button type="button" class="purchase-link" data-order-refresh>${msg("buyerorder.refresh")}</button>
+      </div>
+      <div class="order-applied" role="status"><strong data-order-count></strong>
+        <button type="button" class="purchase-link" data-reset-orders>${msg("market.reset")}</button></div>
+    </div>
+    <div data-results aria-busy="true"><p role="status">${msg("common.loading")}</p></div>${pager}`, "beforeend");
+  const results = panel.querySelector("[data-results]");
+  const search = panel.querySelector("[data-order-search]");
+  const select = panel.querySelector("select[name=state]");
+  const reset = panel.querySelector("[data-reset-orders]");
+  const tabs = panel.querySelector(".order-categories");
+  const buttons = tabs.querySelectorAll("button");
+  const pages = panel.querySelector("[data-pager]");
+  const watch = watchDeadlines(ctx);
+  const usage = new Map();
+  let payments;
+  const more = panel.querySelector("[data-order-more]");
+  const options = panel.querySelector("#order-options");
+  function expand(open) {
+    more.setAttribute("aria-expanded", String(open));
+    options.hidden = !open;
+  }
+  select.value = saved.state ?? "";
+  expand(!categories.includes(select.value));
+  more.onclick = () => expand(options.hidden);
+  panel.querySelector("[data-order-refresh]").onclick = () => ctx.refresh();
+  const filters = panel.querySelector(".order-filters");
+  filters.inert = true;
+  const orders = await readPurchases(ctx, results);
+  if (!orders) return;
+  filters.inert = false;
+  function draw(offset = 0) {
+    const term = search.value.trim().toLowerCase();
+    const matches = orders.filter(({id, snapshot: info}) => !term ||
+      [id, info.name, info.supplier_organization_name, info.specification?.gpu_model, info.specification?.model,
+        info.specification?.physical_region, info.service_region].some(value => value?.toLowerCase().includes(term)));
+    const state = select.value;
+    const filtered = matches.filter(o => matchesState(o, state));
+    if (offset >= filtered.length) offset = 0;
+    Object.assign(saved, {term: search.value, state, offset});
+    for (const button of buttons) {
+      const key = button.dataset.orderFilter;
+      button.setAttribute("aria-pressed", String(state === key));
+      setText(button.querySelector("span"), String(matches.filter(o => matchesState(o, key)).length));
+    }
+    const active = tabs.querySelector("[aria-pressed=true]");
+    reset.hidden = !state && !search.value;
+    reset.parentElement.classList.toggle("sr-only", reset.hidden);
+    const count = msg("buyerorder.count", {count: filtered.length});
+    setText(panel.querySelector("[data-order-count]"), active ? count : `${purchaseStates[state]} · ${count}`);
+    const visible = filtered.slice(offset, offset + size);
+    const empty = !orders.length ? (ctx.isPersonal ? msg("order.empty_personal") : msg("order.empty_company"))
+      : term ? msg("buyerorder.no_match") : msg("order.empty_filtered", {state:purchaseStates[state]});
+    markup(results, visible.length ? visible.map(o => renderCard(o, ctx.escape, matchesState(o, "RUNNING"))).join("")
+      : `<p class="empty-state" role="status">${empty}</p>`);
+    results.removeAttribute("aria-busy");
+    results.querySelectorAll(".purchase-card").forEach((card, index) => {
+      const order = visible[index];
+      if (order.has_cover) showCover(card.querySelector(".market-symbol"), {id:order.snapshot.product_id, has_cover:true});
+      const paid = card.querySelector("[data-payment-status]");
+      if (paid) {
+        // A running service may also have a refund. Use its statement, not the fulfillment stage.
+        payments ??= orderPages(ctx, "/billing/statements").then(rows =>
+          new Map(rows.map(row => [row.order_id, row.payment_status]))).catch(() => new Map());
+        payments.then(values => {
+          if (!ctx.current() || !paid.isConnected) return;
+          const value = values.get(order.id);
+          setText(paid, !value ? msg("buyer.nodata") : value === "PAID" ? msg("wallet.paid") : status(value));
+        });
+      }
+      const quota = card.querySelector("[data-quota]");
+      if (!quota) return;
+      if (!usage.has(order.id)) {
+        usage.set(order.id, ctx.api(ctx.scoped("/usage/summary", {order_id:order.id})).catch(() => null));
+      }
+      usage.get(order.id).then(value => {
+        if (ctx.current() && quota.isConnected) showQuota(quota, order, value);
+      });
+    });
+    pages.hidden = filtered.length <= size;
+    pages.querySelector("[data-prev]").disabled = offset === 0;
+    pages.querySelector("[data-next]").disabled = offset + size >= filtered.length;
+  }
+  for (const button of buttons) button.onclick = () => { select.value = button.dataset.orderFilter; draw(); };
+  select.onchange = search.oninput = () => draw();
+  reset.onclick = () => { search.value = select.value = ""; expand(false); draw(); search.focus(); };
+  pages.onclick = event => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    draw(saved.offset + (button.hasAttribute("data-next") ? size : -size));
+    results.querySelector("a")?.focus({preventScroll:true});
+    results.scrollIntoView({block:"start"});
+  };
+  draw(saved.offset);
+  const deadlines = orders.flatMap(o => o.state === "FULFILLING" ? serviceDates(o) : [holdDeadline(o)]);
+  watch([...new Set(deadlines.filter(time => time > Date.now()))], () => draw(saved.offset));
 }
 
 function groupOf(order) {
@@ -58,36 +237,30 @@ function historyTable(ctx, root, orders, saved) {
   display(saved.otherOffset < orders.length ? saved.otherOffset : 0);
 }
 
-export async function purchaseBoard(ctx, panel, saved, filter, renderOrder) {
+export async function purchaseBoard(ctx, panel, saved, id, renderOrder) {
   const { escape } = ctx;
   panel.classList.add("purchase-list", "purchase-work", "order-work");
   markup(panel, `<div class="purchase-intro">
       <p>${msg("purchase.order_intro")}</p>
-      <div class="purchase-actions">${filter}
+      <div class="purchase-actions">${purchaseFilter}
         <a href="#wallet" class="primary">${ctx.navigationIcon("wallet")}${msg("purchase.billing")}</a></div>
     </div><div class="order-groups" data-results aria-busy="true"><p role="status">${msg("common.loading")}</p></div>`, "beforeend");
-  panel.querySelector("select[name=state]").onchange = event => {
-    saved.state = event.target.value;
-    saved.offset = 0;
-    void ctx.refresh();
-  };
   const groups = panel.querySelector(".order-groups");
-  let list;
-  try {
-    list = await orderPages(ctx, "/orders");
-  } catch (error) {
-    if (!ctx.current()) return;
+  bindDetailFilter(ctx, panel);
+  const orders = await readPurchases(ctx, groups);
+  if (!orders) return;
+  const focused = orders.find(o => o.id === id);
+  if (!focused || groupOf(focused) === "other") {
     groups.removeAttribute("aria-busy");
-    markup(groups, `<div data-error role="alert" class="form-error">${escape(errorText(error))}
-      <button type="button" data-retry class="secondary">${msg("workspace.retry")}</button></div>`);
-    groups.querySelector("[data-retry]").onclick = () => ctx.refresh();
+    markup(groups, `<p class="empty-state">${msg("purchase.changed")} <a href="#orders">${msg("order.back")}</a></p>`);
     return;
   }
-  if (!ctx.current()) return;
-  const orders = list.filter(item => item.buyer_organization_id === ctx.organizationId);
-  if (!orders.length) setText(panel.querySelector(".purchase-intro p"), ctx.isPersonal ? msg("order.empty_personal") : msg("order.empty_company"));
+  panel.querySelector("select[name=state]").value = focused.state;
+  const first = groupOf(focused);
+  saved[first] = id;
   markup(groups, `<section data-purchase-group="running"></section><section data-purchase-group="processing"></section>
     <section><h2>${msg("purchase.other")}</h2><div class="purchase-table"></div></section>`);
+  groups.prepend(groups.querySelector(`[data-purchase-group="${first}"]`));
   historyTable(ctx, groups.querySelector(".purchase-table"), orders.filter(o => groupOf(o) === "other"), saved);
   async function group(kind, title, empty) {
     const root = groups.querySelector(`[data-purchase-group="${kind}"]`);
@@ -126,6 +299,10 @@ export async function purchaseBoard(ctx, panel, saved, filter, renderOrder) {
         if (kind === "running") void choose(item);
         else void ctx.refresh();
       };
+      if (kind === first && saved[kind] !== item.id) {
+        history.replaceState(null, "", "#orders/" + encodeURIComponent(item.id) + "/overview");
+        panel.querySelector("select[name=state]").value = item.state;
+      }
       saved[kind] = item.id;
       watch();
       // Detach the previous order immediately. A slow response can only paint its own node.

@@ -37,7 +37,11 @@ PROBE = r"""
         }
       }
     }
-    if (e.matches('.monitor-controls select, .offer-results select[name=sort]')) {
+    if (e.matches('.purchase-list .purchase-picture .cover-open')) {
+      const box=rect(e.parentElement), icon=rect(e.querySelector("svg"));
+      if (icon.bottom>box.bottom+1 || icon.right>box.right+1) report('cover action clipped',e);
+    }
+    if (e.matches('.monitor-controls select, .offer-results select[name=sort], .purchase-filter select')) {
       const css=getComputedStyle(e), ctx=document.createElement('canvas').getContext('2d');
       ctx.font=css.fontWeight+' '+css.fontSize+' '+css.fontFamily;
       const text=Math.max(...Array.from(e.options,x=>ctx.measureText(x.label).width));
