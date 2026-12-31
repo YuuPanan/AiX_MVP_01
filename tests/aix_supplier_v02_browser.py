@@ -183,9 +183,11 @@ def check_quote(client, data, page, buyer, entry, output):
         buyer.locator(f'[data-accept-quote="{quote["id"]}"] button').click()
     order = accepted.value.json()
     assert order["quote_id"] == quote["id"] and order["snapshot"]["fee_items"] == [line]
-    expect(buyer.locator(".order-total")).to_contain_text("240.01 CNY")
-    expect(buyer.locator("[data-fee-snapshot]")).to_contain_text(quote["id"])
-    capture(buyer, output, "AC03-order", buyer.locator("[data-fee-snapshot]"))
+    detail = buyer.locator("[data-focused-order]")
+    expect(detail.locator(".purchase-amount")).to_contain_text("240.01 CNY")
+    detail.locator('[data-section="resources"] summary').click()
+    expect(detail.locator("[data-fee-snapshot]")).to_contain_text(quote["id"])
+    capture(buyer, output, "AC03-order", detail.locator("[data-fee-snapshot]"))
     assert len(request(client, "GET", path, data.buyer).json()) == 2
     print(f"PASS {output.name} AC-03/08 one draft submission, legacy 240.25 and 240.01 CNY to {order['id']}")
     return order
@@ -230,8 +232,21 @@ def check_monitor(page, entry, output, data, pending):
             expect(usage.locator(".usage-ids dd").first).to_be_visible()
             capture(page, output, "AC06-model-usage", usage)
         else:
-            expect(page.locator("body")).to_contain_text("未接入")
+            resource = page.locator(".monitor-health [data-resources]")
+            expect(resource.locator("[data-telemetry] dd")).to_have_text(["暂无数据"] * 4)
+            expect(resource.locator("[data-observed], [data-sample]")).to_have_count(0)
+            if name == "pending":
+                expect(resource).to_contain_text("尚未开通")
+                expect(resource.locator("progress")).to_have_count(0)
             assert "%" not in current.inner_text()
+        # With five fields, fixed CSS row numbers can create a third grid column.
+        bill = page.locator(".monitor-billing dl")
+        expect(bill.locator("dt")).to_have_count(5)
+        assert bill.evaluate("""el => [...el.querySelectorAll("dt")].every(label => {
+            const value = label.nextElementSibling;
+            const a = label.getBoundingClientRect(), b = value.getBoundingClientRect();
+            return value.tagName === "DD" && Math.abs(a.top - b.top) < 1 && a.right <= b.left + 1;
+        })""")
         capture(page, output, "AC06-monitor-" + name)
         if name == "opened":
             capture(page, output, "AC06-health", page.locator(".monitor-billing"))
@@ -248,7 +263,13 @@ def check_monitor(page, entry, output, data, pending):
             capture(page, output, "AC06-return", card)
         print(f"PASS {output.name} AC-06 {name} list -> {oid} -> {order['state']}")
     card.locator(f'a[href="#orders/{oid}"]').click()
-    expect(page.locator(".order-summary")).to_contain_text(oid[:8].upper())
+    summary = page.locator(".order-summary")
+    expect(summary).to_contain_text(oid[:8].upper())
+    # The supplier dashboard used a dark banner. A shared light card must keep its title and badge legible.
+    for label in (".purchase-title h3", "[data-order-status]", ".order-reference", ".purchase-amount small"):
+        assert summary.locator(label).evaluate(
+            """el => getComputedStyle(el).color !== getComputedStyle(el.closest('.order-summary')).backgroundColor"""
+        )
     page.locator('[data-step="history"]').click()
     progress = page.locator(".event-timeline")
     expect(progress.locator(".event-heading small")).to_have_count(1)

@@ -335,17 +335,11 @@ body[data-mode="supplier"] .supplier-shortcuts a:hover { background: white; bord
 [data-mode="supplier"] .inspect-order:hover { background: #383938; }
 [data-mode="supplier"] .order-usage { margin: 0; font-size: var(--small); border-radius: 12px; background: transparent; padding: 6px 0; }
 [data-mode="supplier"] .order-usage .row span { font-size: var(--small); }
-[data-mode="supplier"] .order-summary { background: var(--charcoal); border-color: var(--charcoal); padding: 20px; color: #fff; }
-[data-mode="supplier"] .order-summary .order-total { color: #d5d5d5; }
-[data-mode="supplier"] .order-summary .order-total strong { color: white; }
-[data-mode="supplier"] .order-summary .secondary { color: #171918; }
-[data-mode="supplier"] .order-summary h2 { font-size: var(--section); }
 .monitor-detail { gap: 16px; }
 [data-mode="supplier"] .monitor-detail h2 { font-size: 1rem; }
 .monitor-current { display: grid; gap: 15px; align-items: center; }
 .monitor-identity { color: white; background: var(--charcoal); padding: 19px 20px; border-radius: 22px; }
-body[data-mode=supplier] .monitor-identity :is(small,code),
-body[data-mode=supplier] .order-summary :is(small,.muted,dt) { color: #ddd; font: 400 var(--small)/1.5 var(--font); }
+body[data-mode=supplier] .monitor-identity :is(small,code) { color: #ddd; font: 400 var(--small)/1.5 var(--font); }
 body[data-mode="supplier"] .monitor-identity h2 { font-size: 20px; margin: 12px 0 8px; }
 .monitor-identity p { color: #e3e3e3; font-size: var(--small); margin: 0; }
 .monitor-identity [role=status] { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
@@ -356,14 +350,6 @@ body[data-mode="supplier"] .monitor-identity h2 { font-size: 20px; margin: 12px 
 .monitor-detail .monitor-health { background: transparent; padding: 16px 18px; border-radius: 18px; }
 .monitor-detail .monitor-health h3 { margin-block: 10px 4px; font-size: var(--text); }
 .monitor-detail .monitor-health .muted { font-size: var(--small); }
-.monitor-detail .monitor-billing dl { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 12px; margin: 0; }
-.monitor-billing :is(dt,dd) { padding: 0 12px; }
-.monitor-billing :is(dt,dd):nth-child(-n+4) { background: #f1f1ee; }
-.monitor-billing :is(dt,dd):nth-child(n+3):nth-child(-n+4) { color: #b44005; background: var(--peach); }
-.monitor-billing dt { padding-block: 15px 6px; color: var(--muted); font-size: var(--small); border-radius: 16px 16px 0 0; }
-.monitor-detail .monitor-billing dd { font-variant-numeric: tabular-nums; margin: 0; text-align: left; font-size: 15px; font-weight: 700; border-radius: 0 0 16px 16px; }
-.monitor-billing dd:nth-child(-n+4) { grid-row: 2; padding-bottom: 15px; font-size: 18px; }
-.monitor-billing dd:nth-child(n+5) { grid-row: 4; }
 .monitor-detail .monitor-contact a { width: 100%; min-height: 51px; }
 .monitor-tools { grid-column: 1 / -1; }
 .monitor-tools small { flex: 1 0 100%; }
@@ -379,8 +365,6 @@ body[data-mode="supplier"] .monitor-identity h2 { font-size: 20px; margin: 12px 
   .monitor-detail .monitor-current .order-usage { grid-area: auto; padding: 16px 20px; }
   .monitor-detail .monitor-tools small { flex: 1 1 18rem; }
   .monitor-detail .monitor-tools .secondary { flex: none; }
-  .monitor-detail .monitor-billing dd { padding-inline: 18px; }
-  .monitor-detail .monitor-billing dt { padding-inline: 18px; }
   .monitor-detail .monitor-contact { justify-content: center; }
   .monitor-detail .monitor-contact a { max-width: 460px; }
   body:not(.aix-mobile) .monitor-detail:has(.monitor-resources) > .panel:last-child { grid-column: auto; }

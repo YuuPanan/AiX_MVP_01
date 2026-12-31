@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from .db import utcnow
 from .dependencies import CurrentUser, DB, FinanceOperator, Operator
-from .domain.compute import ComputeReservationSummary
+from .domain.compute import ComputeReservationSummary, ServiceWindow
 from .domain.trade import (
     AcceptanceInput, BillingStatement, ComputeScheduleView, ContractConfirmation, ContractInput, csv_cell,
     DisputeInput, DisputeResolution, ImageStatementView, Notes, PaymentInput,
@@ -89,15 +89,6 @@ class OrderView(BaseModel):
     currency: str
     amount: Decimal
     created_at: datetime
-
-
-class ServiceWindow(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    starts_at: datetime
-    ends_at: datetime
-    opened_at: datetime | None
-    gpu_count: int
 
 
 class OrderListItem(OrderView):

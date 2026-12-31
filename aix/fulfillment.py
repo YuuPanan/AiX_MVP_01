@@ -7,6 +7,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstrai
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .adapters.telemetry import monitored_provision
 from .audit import audit
 from .db import utcnow
 from .dependencies import CurrentUser, DB, Operator
@@ -313,13 +314,18 @@ def provision_order(order_id: UUID, body: ProvisionInput, db: DB, user: Operator
     return row
 
 
-@router.get("/compute/orders/{order_id}/provisioning", response_model=ProvisionView)
-def get_provision(order_id: UUID, db: DB, user: CurrentUser):
+@router.get("/compute/orders/{order_id}/provisioning", response_model=ProvisionView | None)
+def get_provision(order_id: UUID, db: DB, user: CurrentUser, allow_unprovisioned: bool = False):
     order = get_order(db, user, str(order_id))
     row = db.get(Provision, order.id)
     if row is None:
+        # The workbench also renders authorized compute orders before a provision exists.
+        if allow_unprovisioned and order.market == "COMPUTE":
+            return None
         raise HTTPException(404, "Compute provisioning not found")
-    return row
+    if user.workspace == "finance" or (user.is_operator and user.operator_duty == "finance"):
+        return row
+    return monitored_provision(row, order.state, utcnow())
 
 
 @router.post("/compute/orders/{order_id}/sla-events", response_model=SLAView, status_code=201)

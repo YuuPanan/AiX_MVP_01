@@ -1,8 +1,10 @@
-import { msg, errorText, markup, setText, amount } from "./i18n.js";
+import { msg, errorText, markup, setText } from "./i18n.js";
 import {
-  buyerName, date, followOrders, orderStates, orderStatus, orderUsage, reservationLabels, reservationWarning, short, watchOrderHolds,
-  status, supplierOrderCard, syncTime, timelineLabels, usageRows
+  buyerName, date, followOrders, orderStates, orderLabel, orderUsage, reservationLabels, reservationWarning, short, watchOrderCards,
+  status, watchDeadlines, orderDeadlines, refreshOrderCard, checkOrderStatement, statementFields, supplierOrderCard, syncTime, timelineLabels, usageRows
 } from "./order-ui.js";
+
+import { computeResources, watchServiceProgress } from "./order-resources.js";
 
 const pageSize = 25;
 const slaLabels = { OUTAGE: msg("monitor.outage"), RECOVERY: msg("monitor.restored"), SLA_BREACH: msg("monitor.breach") };
@@ -20,7 +22,7 @@ function monitorBoard(ctx, order) {
 async function renderList(ctx, path) {
   ctx.supplierView.fromOrder = null;
   const panel = monitorBoard(ctx);
-  const watchHolds = watchOrderHolds(ctx, panel);
+  const watchCards = watchOrderCards(ctx, panel);
   const { escape } = ctx;
   markup(panel, `<div class="stack">
     <div class="monitor-controls"><label class="order-filter">${msg("order.status_label")}<select name="state"><option value="">${msg("order.all_states")}</option>${orderStates.map((state) => `<option value="${state}">${escape(status(state))}</option>`).join("")}</select></label>
@@ -66,7 +68,7 @@ async function renderList(ctx, path) {
       const cards = orders.map(order => supplierOrderCard(order, escape, true)).join("");
       if (!background || previousCards !== cards) markup(list, cards);
       previousCards = cards;
-      watchHolds(orders);
+      watchCards(orders);
       syncTime(panel);
       setText(summary, orders.length ? msg("monitor.page", { page: offset / pageSize + 1, count: orders.length }) : msg("monitor.empty"));
       pager.hidden = !offset && rows.length <= pageSize;
@@ -115,28 +117,26 @@ function drawMonitor(ctx, panel, order) {
         <small>${msg("monitor.reference")} <code>${escape(order.id)}</code></small>
         <h2>${escape(order.product_name)}</h2>
         <p>${msg("monitor.buyer", { buyer: buyerName(order), id: short(order.id) })}</p>
-        <p role="status"><i data-state="${escape(order.state)}" aria-hidden="true"></i>${escape(orderStatus(order))}</p>
+        <p role="status"><i data-state="${escape(order.state)}" aria-hidden="true"></i><span data-order-status>${escape(orderLabel(order))}</span></p>
       </div>
       ${reservationWarning(order)}
       ${orderUsage(order, escape)}
     </section>
     ${order.market === "COMPUTE" ? `<section class="panel monitor-health">
       <h2>${msg("monitor.health")}</h2>
-      <p class="muted">${msg("monitor.unconnected")}</p>
+      <div class="order-work purchase-work">${computeResources(ctx,order,provisioning)}</div>
       <h3>${msg("monitor.events")}</h3>
       ${sla.length ? `<ol class="event-timeline" reversed>${sla.map((event) => `<li>
         <strong>${escape(slaLabels[event.kind] ?? event.kind)}</strong>
         <time datetime="${escape(event.occurred_at)}">${escape(date(event.occurred_at))}</time></li>`).join("")}</ol>`
         : `<p class="muted">${msg("monitor.no_sla")}</p>`}
     </section>` : ""}
-    <section class="monitor-billing"><h2>${msg("nav.sales_billing")}</h2>
-      <dl>
-        ${field(msg("billing.total"), amount(statement.amount, statement.currency))}
-        ${field(msg("billing.verified_payments"), amount(statement.verified_paid, statement.currency))}
-        ${field(msg("billing.payment_status"), status(statement.payment_status))}
-        ${field(msg("billing.verified_refunds"), amount(statement.verified_refunded, statement.currency))}
-      </dl>
-    </section>
+    <div class="monitor-billing order-work purchase-work">
+      <section class="purchase-box purchase-statement">
+        <h2>${msg("nav.sales_billing")}</h2>
+        <dl>${statementFields(statement, escape, true)}</dl>
+      </section>
+    </div>
     <div class="actions monitor-contact"><a class="primary" href="#messages/${encodeURIComponent(order.rfq_id)}">${msg("monitor.contact")}</a></div>
     <div class="monitor-tools">
       <small data-synced></small>
@@ -180,8 +180,18 @@ function drawMonitor(ctx, panel, order) {
 
 async function renderDetail(ctx, path, id) {
   const url = `${path}/${encodeURIComponent(id)}`;
-  let order = await ctx.api(url);
+  async function readMonitor() {
+    const result = await ctx.api(url);
+    if (result?.id !== id || [result.provisioning, result.reservation].some(item => item && item.order_id !== id)) {
+      throw new Error(msg("order.inconsistent"));
+    }
+    checkOrderStatement(result);
+    return result;
+  }
+  let order = await readMonitor();
+  if (!ctx.current()) return;
   const panel = monitorBoard(ctx, order);
+  if (order.market === "COMPUTE") watchServiceProgress(ctx, panel);
   async function loadUsage() {
     const list = panel.querySelector(".monitor-usage[open] [data-model-usage]");
     if (!list || list.hasAttribute("aria-busy")) return;
@@ -189,6 +199,7 @@ async function renderDetail(ctx, path, id) {
     if (!list.children.length) markup(list, `<li>${msg("monitor.loading")}</li>`);
     try {
       const rows = await ctx.api(ctx.scoped("/usage/records", { order_id: id, limit: 200 }));
+      if (rows.some(row => row.order_id !== id)) throw new Error(msg("order.inconsistent"));
       if (ctx.current() && list.isConnected) markup(list, usageRows(rows, ctx.escape));
     } catch (error) {
       if (ctx.current() && list.isConnected) markup(list, `<li role="alert">${ctx.escape(errorText(error))}</li>`);
@@ -196,9 +207,19 @@ async function renderDetail(ctx, path, id) {
       list.removeAttribute("aria-busy");
     }
   }
+  const watch = watchDeadlines(ctx);
   function draw() {
+    const readingsOpen = panel.querySelector(".device-values")?.open;
     const expanded = panel.querySelector(".monitor-usage")?.open;
     drawMonitor(ctx, panel, order);
+    const readings = panel.querySelector(".device-values");
+    if (readings && readingsOpen) readings.open = true;
+    // Time and sample validity continue to advance even while synchronization is offline.
+    watch(orderDeadlines([order]), () => {
+      refreshOrderCard(panel.querySelector(".monitor-current"), order, ctx.escape);
+      const health = panel.querySelector(".monitor-health .order-work");
+      if (health) markup(health, computeResources(ctx, order, order.provisioning));
+    });
     const usage = panel.querySelector(".monitor-usage");
     if (!usage) return;
     usage.addEventListener("toggle", loadUsage);
@@ -209,7 +230,7 @@ async function renderDetail(ctx, path, id) {
     if (!ctx.current() || panel.getAttribute("aria-busy") === "true") return;
     panel.setAttribute("aria-busy", "true");
     try {
-      const next = await ctx.api(url);
+      const next = await readMonitor();
       if (!ctx.current()) return;
       if (JSON.stringify(next) !== JSON.stringify(order)) {
         order = next;

@@ -172,7 +172,7 @@ export async function comparison(ctx, modal, market, selected, query, sync) {
       if (!modal.open || current !== seq) return;
       markup(columns,ids.map((id,i)=>column(ctx,products[i],id,observations.get(id),values)).join(""));
       columns.querySelectorAll("article").forEach((el,i) => {
-        if (products[i]) showCover(el.querySelector(".compare-photo span"),products[i]);
+        if (products[i]) showCover(ctx, el.querySelector(".compare-photo span"),products[i]);
         el.querySelector("[data-remove]").onclick = () => {
           selected.delete(ids[i]);
           sync();

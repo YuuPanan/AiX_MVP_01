@@ -1,6 +1,6 @@
 import { msg, decimal, amount, markup, setText, errorText } from "./i18n.js";
 import { industries, rates, availableText, marketPath } from "./listing.js";
-import { options, markets, marketPage, groupIcons, guides, compareBox, selectionBar, bindComparison } from "./market-search.js";
+import { options, markets, marketPage, industryBar, guides, compareBox, selectionBar, bindComparison } from "./market-search.js";
 import { price, usageFields, readUsage, rentalCost } from "./pricing.js";
 import { eligibilityNote, regionOption, regionSummary, restriction } from "./regions.js";
 import { showCover } from "./product-ui.js";
@@ -52,6 +52,10 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
   const directory = await ctx.api("/market/directory");
   if (!ctx.current()) return;
   const h = ctx.escape;
+  const previous = history.state?.industry;
+  if (Object.hasOwn(industries, previous) && ctx.marketSearch.plans?.industry !== previous) {
+    ctx.marketSearch.plans = {industry:previous};
+  }
   const state = ctx.marketSearch.plans ??= {industry:"ai"};
   const values = state.values ?? {};
   const countries = Object.fromEntries((directory.deployment_countries ?? []).map(c => [c,regionOption(c)]));
@@ -61,9 +65,7 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
     <div><h1>${msg("store.guides")}</h1><p>${msg("plan.hint")}</p></div>
     <label class="plan-search">${glyph("search")}<input type="search" data-plan-search maxlength="120" placeholder="${msg("market.search_hint")}" aria-label="${msg("market.search_label")}" value="${h(state.term)}"></label>
   </div>
-  <section class="industry-bar" aria-label="${msg("listing.industry")}">
-    ${Object.keys(tasks).map(k => `<button type="button" data-industry="${k}">${glyph(groupIcons[k])}${industries[k]}</button>`).join("")}
-  </section>
+  ${industryBar}
   <div class="plan-regions">${glyph("map-pin")}<strong>${msg("plan.regions")}</strong>
     <span>${regionSummary(directory.supplier_regions)}</span>
     <a href="#profile/regions">${msg("plan.edit")} ${glyph("arrow-up-right")}</a></div>
@@ -120,7 +122,7 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
       </article>`;
     }).join("") || `<p class="empty-state">${msg("market.empty")}</p>`);
     sync();
-    results.querySelectorAll("article").forEach((row,i) => showCover(row.querySelector(".market-symbol"),rows[i]));
+    results.querySelectorAll("article").forEach((row,i) => showCover(ctx, row.querySelector(".market-symbol"),rows[i]));
   }
   function draw() {
     const values = state.values;
@@ -186,8 +188,21 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
     timer = setTimeout(() => update(id),180);
   }
   form.onsubmit = e => e.preventDefault();
+  function chooseIndustry(key) {
+    const changed = state.industry !== key;
+    state.industry = fields.task.value = key;
+    history.replaceState({...history.state, industry:key}, "");
+    buttons.forEach(button => button.setAttribute("aria-pressed",String(button.dataset.industry === key)));
+    if (changed) {
+      state.model = state.gpu = "";
+      refresh();
+    }
+  }
+  chooseIndustry(state.industry);
+  buttons.forEach(button => button.onclick = () => chooseIndustry(button.dataset.industry));
   form.oninput = e => {
     const key = e.target.name;
+    if (key === "task") return chooseIndustry(fields.task.value);
     if (["model","gpu"].includes(key)) {
       state[key] = e.target.value;
       describeChoice(e.target);
@@ -196,21 +211,10 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
         cards.replaceChildren();
         return;
       }
+      if (state.values && cards.childElementCount) return draw();
     }
-    if (["model","gpu","task"].includes(key) && state.values && !cards.inert && cards.childElementCount) {
-      state.values.task = fields.task.value;
-      draw();
-    } else refresh();
+    refresh();
   };
-  buttons.forEach(b => {
-    b.setAttribute("aria-pressed",String(b.dataset.industry === state.industry));
-    b.onclick = () => {
-      state.industry = fields.task.value = b.dataset.industry;
-      state.model = state.gpu = "";
-      buttons.forEach(other => other.setAttribute("aria-pressed",String(other === b)));
-      refresh();
-    };
-  });
   search.oninput = () => { state.term = search.value; if (gpus && cards.childElementCount) matches(); };
   panel.querySelector("[data-available]").onchange = e => { state.only = e.target.checked; if (gpus && cards.childElementCount) matches(); };
   const summary = panel.querySelector(".plan-summary");
@@ -236,7 +240,8 @@ export const renderSolutions = marketPage(async (ctx, panel) => {
     const query = kind === "TOKEN_API" ? {monthly_input,monthly_output} : {starts_at,duration_hours};
     if (required_deployment_country) query.required_deployment_country = required_deployment_country;
     const item = kind === "TOKEN_API" ? models.find(p=>p.id === fields.model.value) : gpus.find(p=>p.id === fields.gpu.value);
-    if (item) query.q = item.specification.model ?? item.specification.gpu_model;
+    query.industry = state.industry;
+    if (item?.market_info?.industry === state.industry) query.q = item.specification.model ?? item.specification.gpu_model;
     ctx.marketSearch[kind] = {query, selected:ctx.marketSearch[kind]?.selected};
   };
   ctx.viewSignal.addEventListener("abort",()=>clearTimeout(timer),{once:true});

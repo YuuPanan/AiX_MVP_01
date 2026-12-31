@@ -7,10 +7,11 @@ from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 from sqlalchemy import case, func, literal, select, union_all
 
+from .adapters.telemetry import monitored_provision
 from .audit import SYSTEM_ACTIONS
 from .db import utcnow
 from .dependencies import CurrentUser, DB
-from .domain.compute import ComputeReservationSummary, ProvisionView, ReservationView
+from .domain.compute import ComputeReservationSummary, ProvisionView, ReservationView, ServiceWindow
 from .domain.trade import ComputeScheduleView, ShortText, StatementView
 from .models import (
     AuditLog, Order, Payment, Product, Provision, Reservation, Resource, RFQ, SLAEvent, Supplier, Usage,
@@ -168,6 +169,7 @@ class SupplierOrder(BaseModel):
 
 
 class SupplierOrderListItem(SupplierOrder):
+    service_window: ServiceWindow | None
     compute_reservation: ComputeReservationSummary | None
 
 
@@ -242,7 +244,7 @@ def list_supplier_orders(
     limit: PageLimit = 25, offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ):
     require_role(db, user, organization_id, *SELLERS)
-    query = (select(Order, pending_receipt_amount().is_not(None), Provision.opened_at.is_not(None), Reservation)
+    query = (select(Order, pending_receipt_amount().is_not(None), Provision, Reservation)
              .select_from(Order)
              .outerjoin(Provision, Provision.order_id == Order.id)
              .outerjoin(Reservation, Reservation.order_id == Order.id)
@@ -252,9 +254,9 @@ def list_supplier_orders(
     rows = db.execute(query.order_by(Order.created_at.desc(), Order.id).limit(limit).offset(offset)).all()
     usage = confirmed_usage(db, [row[0] for row in rows])
     now = utcnow()
-    return [{**supplier_order(order, pending, opened, usage.get(order.id)).model_dump(),
-             "compute_reservation": reservation_summary(hold, now)}
-            for order, pending, opened, hold in rows]
+    return [{**supplier_order(order, pending, bool(provision and provision.opened_at), usage.get(order.id)).model_dump(),
+             "service_window": provision, "compute_reservation": reservation_summary(hold, now)}
+            for order, pending, provision, hold in rows]
 
 
 @router.get("/supplier-orders/{order_id}", response_model=SupplierOrderMonitor)
@@ -281,7 +283,7 @@ def read_supplier_order(organization_id: str, order_id: UUID, db: DB, user: Curr
         reservation=ReservationView.model_validate(reservation).model_copy(
             update={"status": reservation_status(reservation, utcnow())},
         ) if reservation else None,
-        provisioning=ProvisionView.model_validate(provision, from_attributes=True) if provision else None,
+        provisioning=monitored_provision(provision, order.state, utcnow()) if provision else None,
         statement=statement(order, payment, order_refunds(db, order.id), pending),
         sla_events=[SLAActivity.model_validate(event) for event in sla_events],
         events=[SupplierEvent.model_validate(event) for event in events],

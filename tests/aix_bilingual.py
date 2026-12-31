@@ -46,7 +46,7 @@ def exercise(page, entry, data, output, calls):
             if lang == "en":
                 check_labels(page, allowed=("封面 & {name}.png",))
                 if name.startswith("order"):
-                    expect(page.locator(".order-total")).to_contain_text("USD 15.00")
+                    expect(page.locator(".purchase-amount")).to_contain_text("USD 15.00")
             titles.append(page.title())
             page.screenshot(path=output / f"{name}-{lang}.png", full_page=True, animations="disabled")
         assert titles[0] != titles[1], titles
@@ -88,7 +88,7 @@ def exercise(page, entry, data, output, calls):
 
     page.goto(entry + "#orders/" + data.trade["id"])
     check_detail(page, True)
-    pair("order", page.locator(".order-total"))
+    pair("order", page.locator(".purchase-amount"))
     if not mobile:
         page.set_viewport_size({"width": 390, "height": 844})
         expect(page.locator(".board-header .source-art")).to_have_count(0)

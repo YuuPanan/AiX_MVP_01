@@ -190,6 +190,7 @@ def expire_and_verify_credit(client, winner, loser, loser_contract, buyer, selle
     queue(client, operator, {**winner, "state": "PAID"}, "PENDING_START", present=False)
     request(client, "POST", f"{path}/start-fulfillment", operator, status=409)
     request(client, "GET", f"/compute{path}/provisioning", operator, status=404)
+    assert request(client, "GET", f"/compute{path}/provisioning?allow_unprovisioned=true", operator).json() is None
     route = f"/compute{path}/reservation"
     request(client, "POST", route, operator, status=409)
     queue(client, operator, {**winner, "state": "PAID"}, "COMPUTE_CAPACITY_REVIEW")

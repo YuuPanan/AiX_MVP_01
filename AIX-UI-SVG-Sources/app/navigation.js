@@ -39,6 +39,7 @@ function productTerms(query = {}) {
   if (query.starts_at && Number.isFinite(Date.parse(query.starts_at))) {
     terms.starts_at = new Date(query.starts_at).toISOString();
   }
+  if (query.renewal) terms.renewal = query.renewal;
   return terms;
 }
 
@@ -52,17 +53,19 @@ export function rememberRental(query) {
 export function productNavigation(search, id, scope) {
   const saved = history.state?.productOrigin;
   const hash = location.hash;
-  if (saved?.hash === hash && saved.scope === scope && /^market(?:\/(?:api|gpu|solutions|suppliers(?:\/[\da-f-]+)?))?$/.test(saved.parent)) {
+  if (saved?.hash === hash && saved.scope === scope && /^(?:market(?:\/(?:api|gpu|solutions|suppliers(?:\/[\da-f-]+)?))?|orders\/[\da-f-]+)$/.test(saved.parent)) {
     search.returnTo = saved.parent;
     search.productReturn = {from: "#" + saved.parent, top: saved.top};
     search.conditions = {ids: [id], query: productTerms(saved.terms)};
   } else {
+    if (search.returnTo?.startsWith("orders/") && !search.conditions?.ids.includes(id)) search.returnTo = "market";
     const top = search.productReturn?.top ?? 0;
     const terms = productTerms(search.conditions?.ids.includes(id) ? search.conditions.query : {});
     history.replaceState({productOrigin: {hash, scope, parent: search.returnTo ?? "market", top, terms}}, "");
   }
   const parent = search.returnTo ?? "market";
-  const backLabel = parent === "market/solutions" ? msg("product.back_solutions")
+  const backLabel = parent.startsWith("orders/") ? msg("renewal.back")
+    : parent === "market/solutions" ? msg("product.back_solutions")
     : parent === "market/suppliers" ? msg("vendor.back_list")
     : parent.startsWith("market/suppliers/") ? msg("product.back_supplier") : msg("product.back");
   return {back: "#" + parent, backLabel};

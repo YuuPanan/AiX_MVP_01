@@ -89,9 +89,11 @@ def check_orders(page, entry, data, role, ui, snap):
         expect(expired.locator("[data-payment-instructions]")).to_have_count(0)
     snap("expired", expired.locator(warning))
     page.locator(f'a[href="#orders/{data.expired["id"]}"]').click()
-    expect(page.locator(".order-guide")).to_contain_text(ui["order.guide.expired"])
-    expect(page.locator('input[name="channel"]')).to_have_count(0 if seller else 1)
-    snap("guide", page.locator(".order-guide"))
+    detail = page.locator(".order-detail" if seller else "[data-focused-order] .order-detail")
+    expect(detail.locator(".order-guide")).to_contain_text(ui["order.guide.expired"])
+    expect(detail.locator('select[name="channel"]')).to_have_count(0 if seller else 1)
+    expect(detail.locator(".order-guide + .purchase-columns .purchase-statement")).to_be_visible()
+    snap("guide", detail.locator(".order-guide"))
     page.go_back()
     expect(expired).to_be_visible()
     select = page.locator('select[name="state"]')
@@ -207,17 +209,45 @@ def check_boundary(page, entry, data, role, ui, snap):
         page.goto(entry + "#orders/" + data.held["id"])
         instructions = page.locator("dl[data-payment-instructions]")
         expect(instructions).to_be_visible()
-        channel = page.locator("input[name=channel]")
+        page.locator("select[name=channel]").select_option("custom")
+        channel = page.locator("input[name=channel_name]")
         channel.fill("Test transfer")
         page.clock.fast_forward(2999)
         expect(instructions).to_be_visible()
         page.clock.fast_forward(1)
         expect(instructions).to_have_count(0)
         expect(page.locator("[data-hold-expired]")).to_be_visible()
-        expect(page.locator(".order-guide")).to_contain_text(ui["order.guide.expired"])
+        expect(page.locator("[data-focused-order] .order-guide")).to_contain_text(ui["order.guide.expired"])
         expect(channel).to_have_value("Test transfer")
         expect(page.locator("form:has([name=channel]) button[type=submit]")).to_have_text(ui["payment.submit_paid"])
         snap("hold-boundary", page.locator("[data-hold-expired]"))
+
+
+def check_resume(page, entry, data, role, ui):
+    # Simulate the wall clock advancing while the page's timeout queue is suspended.
+    def resume(at):
+        page.clock.set_system_time(at)
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+
+    page.clock.set_system_time(data.start_at - timedelta(minutes=1))
+    page.goto(entry + "#rfqs/" + data.future["rfq_id"])
+    action = page.locator("[data-quote] button[type=submit]" if role == "supplier" else "[data-accept-quote]")
+    expect(action).to_be_visible()
+    resume(data.start_at)
+    expect(action).to_be_hidden()
+    expect(page.locator("[data-rfq-window]")).to_be_visible()
+
+    if role == "buyer":
+        page.clock.set_system_time(data.expires_at - timedelta(minutes=1))
+        page.goto(entry + "#orders/" + data.held["id"])
+        card = page.locator("[data-focused-order]")
+        expect(card.locator("dl[data-payment-instructions]")).to_be_visible()
+        reference = card.locator("[name=external_reference]")
+        reference.fill("Resume test")
+        resume(data.expires_at)
+        expect(card.locator("[data-payment-instructions]")).to_have_count(0)
+        expect(card.locator("[data-hold-expired]")).to_contain_text(ui["order.guide.expired"])
+        expect(reference).to_have_value("Resume test")
 
 
 def check_retry(page, entry, role):
@@ -335,6 +365,7 @@ def run(client, browser, output):
                     if language == "en":
                         check_retry(page, entry, role)
                         check_boundary(page, entry, data, role, ui, snap)
+                        check_resume(page, entry, data, role, ui)
                         if role == "supplier":
                             check_notice_trace(page, entry, ui, snap)
                     assert not errors, errors

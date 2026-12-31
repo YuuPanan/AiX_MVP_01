@@ -2,6 +2,7 @@ import { msg, decimal, amount, markup, dateText, errorText, setText } from "./i1
 
 import { region, restriction, selectedConditions } from "./regions.js";
 import { rememberRental } from "./navigation.js";
+import { bindEstimate } from "./pricing.js";
 
 export const rates = {
   MILLION_TOKEN: msg("listing.million"), THOUSAND_TOKEN: msg("listing.thousand"), SINGLE_TOKEN: msg("listing.single"),
@@ -217,7 +218,51 @@ export async function detailFacts(ctx, product, panel, unit, offerForWindow) {
   });
 }
 
-export function useRentalWindow(ctx, form) {
+export function inquiryBlock(ctx, product) {
+  if (product.paused_at || product.status === "DRAFT") return msg("error.listing_unavailable");
+  const draft = selectedConditions(ctx, product.id).renewal;
+  if (draft && ctx.productBack.back.startsWith("#orders/") && (
+    product.market !== "COMPUTE" || draft.unit !== product.unit || draft.supplier !== product.supplier_id ||
+    (draft.gpu_model && draft.gpu_model !== product.specification?.gpu_model)
+  )) return msg("error.product_changed");
+  return restriction(product) || ctx.purchaseBlocked;
+}
+
+export function bindBlockedInquiry(ctx, panel, blocked) {
+  if (!blocked) return;
+  const explain = () => ctx.showPurchaseIssue(blocked);
+  panel.querySelector("[data-blocked-inquiry]").addEventListener("click", explain);
+  if (location.hash.endsWith("/quote")) explain();
+}
+
+export function bindInquiry(ctx, form, product, scheduled) {
+  const query = selectedConditions(ctx, product.id);
+  const draft = query.renewal;
+  if (draft && ctx.productBack?.back.startsWith("#orders/")) {
+    const previous = ctx.productBack.back.split("/")[1];
+    markup(form, `<p class="notice" data-renewal-draft>${msg("renewal.draft", { id: previous.slice(0,8).toUpperCase() })}</p>`, "afterbegin");
+    if (scheduled) {
+      form.elements.starts_at.value = "";
+      form.elements.gpu_count.value = query.gpu_count ?? "";
+      form.elements.duration_hours.value = query.duration_hours ?? "";
+    } else form.elements.quantity.value = draft.quantity;
+  }
+  if (scheduled) useRentalWindow(ctx, form);
+  bindEstimate(form, product, scheduled);
+  ctx.bind(form, async fields => {
+    const body = { organization_id: ctx.organizationId, product_id: product.id, requirements: fields.requirements.trim() };
+    if (scheduled) {
+      const start = new Date(fields.starts_at);
+      if (!Number.isFinite(start.getTime())) throw new Error(msg("rfq.invalid_start"));
+      body.compute_schedule = {
+        gpu_count: Number(fields.gpu_count), starts_at: start.toISOString(), duration_hours: Number(fields.duration_hours),
+      };
+    } else body.quantity = fields.quantity;
+    await ctx.submitInquiry(body);
+  });
+}
+
+function useRentalWindow(ctx, form) {
   const query = selectedConditions(ctx, location.hash.split("/")[1]);
   const { starts_at, duration_hours } = estimateArgs(query);
   if (!starts_at || !form?.elements.starts_at) return;

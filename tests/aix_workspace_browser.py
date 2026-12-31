@@ -132,6 +132,7 @@ def home(page, mode):
 
 def check_wordmark(mark):
     expect(mark).to_have_text("AIX")
+    expect(mark).to_have_css("white-space", "nowrap")
     expect(mark.locator("span")).to_have_text("X")
     expect(mark.locator("span")).to_have_css("color", "rgb(255, 100, 26)")
     assert mark.evaluate("el => getComputedStyle(el, '::before').content") == "none"
@@ -171,7 +172,7 @@ def sign_out(page):
 
 def check_detail(page, buying):
     expect(page.locator(".order-summary")).to_contain_text("已完成")
-    expect(page.locator(".order-total")).to_contain_text("15.00 USD")
+    expect(page.locator(".purchase-amount")).to_contain_text("15.00 USD")
     for text in ("Synthetic test ledger only", "local-payment.pdf"):
         expect(page.get_by_text(text, exact=False)).to_have_count(int(buying))
 
@@ -299,15 +300,24 @@ def check_exclusive(page, entry, client, data, mode, output):
             expect(page.locator("[data-page-count]")).to_have_text("2")
             expect(page.locator("[data-procurement]")).to_have_count(int(buying))
         results = page.locator("[data-results]")
-        links = results.locator('a[href^="#orders/"]:not([href$="/bill"],[href$="/manage"])')
         if buying and route == "orders":
-            assert {a.get_attribute("href").rsplit("/",1)[0] for a in results.locator(
-                'a[href$="/bill"],a[href$="/manage"]').all()} == {a.get_attribute("href") for a in links.all()}
-        expect(links).to_have_count(2)
-        assert {a.get_attribute("href") for a in links.all()} == {
-            "#orders/" + data.trade["id"], "#orders/" + data.extra[mode]["id"]}
+            cards = results.locator(".purchase-card")
+            expect(cards).to_have_count(2)
+            for order, action in ((data.trade, "bill"), (data.extra[mode], "overview")):
+                card = results.locator(f'.purchase-card[data-order-id="{order["id"]}"]')
+                link = "#orders/" + order["id"]
+                expect(card).to_have_attribute("data-stage", order["state"])
+                expect(card.locator("h2 a")).to_have_attribute("href", link)
+                expect(card.locator(":scope > a")).to_have_attribute("href", f"{link}/{action}")
+            expect(cards.locator('a[href^="#orders/"]')).to_have_count(4)
+            expect(results).to_contain_text("15.00 USD")
+        else:
+            links = results.locator('a[href^="#orders/"]:not([href$="/bill"],[href$="/manage"])')
+            expect(links).to_have_count(2)
+            assert {a.get_attribute("href") for a in links.all()} == {
+                "#orders/" + data.trade["id"], "#orders/" + data.extra[mode]["id"]}
+            expect(results).to_contain_text("15.00 USD")
         expect(results).to_contain_text("已完成")
-        expect(results).to_contain_text("15.00 USD")
         page.screenshot(path=output / f"{mode}-{route}.png")
     results.locator(f'a[href="#orders/{data.trade["id"]}"]').click()
     check_detail(page, buying)
@@ -534,7 +544,7 @@ def check_english(page, entry, account, data, output):
             expect(page.locator("[data-search]")).to_be_visible()
             page.screenshot(path=output / "english-market.png")
             page.goto(entry + "#orders/" + data.trade["id"])
-            expect(page.locator(".order-total")).to_contain_text("USD 15.00")
+            expect(page.locator(".purchase-amount")).to_contain_text("USD 15.00")
             expect(page.locator(".order-summary")).to_contain_text("Completed")
             page.screenshot(path=output / "english-order.png")
         switch.click()

@@ -1,10 +1,10 @@
 import { msg, errorText, markup, setLabel, setText, dateText, decimal, amount } from "./i18n.js";
-import { bindEstimate, fixedDigits, price, quoteCents, usageUnits as units } from "./pricing.js";
+import { fixedDigits, price, quoteCents, usageUnits as units } from "./pricing.js";
 import { mobileProduct } from "./mobile-trade.js";
 import { showCover } from "./product-ui.js";
 import { glyph, marketIcon } from "./icons.js";
 import { restriction, eligibilityNote, productPath, requiredRegion, selectedConditions } from "./regions.js";
-import { bindContact, detailFacts, useRentalWindow } from "./listing.js";
+import { bindContact, bindInquiry, bindBlockedInquiry, inquiryBlock, detailFacts } from "./listing.js";
 import { buyerName, quoteBreakdown, short, watchDeadlines } from "./order-ui.js";
 import { buyerAvatar, markRead, renderInbox, watchMessages } from "./notifications.js";
 import { bindStatusFilters, statusFilters, supplierIcon } from "./supplier-ui.js";
@@ -73,9 +73,9 @@ function requestPicture(ctx, product) {
   return `<span class="request-picture">${product ? marketIcon(product.market) : ctx.navigationIcon("rfqs")}</span>`;
 }
 
-function requestCover(element, product) {
+function requestCover(ctx, element, product) {
   if (product?.has_cover && product.status === "PUBLISHED" && !product.paused_at) {
-    showCover(element.querySelector(".market-symbol"), product);
+    showCover(ctx, element.querySelector(".market-symbol"), product);
   }
 }
 
@@ -137,8 +137,7 @@ async function renderProduct(ctx, id) {
   const profile = await ctx.api(`/suppliers/${itemId(product.supplier_id)}/public-profile`);
   const scheduled = product.market === "COMPUTE" && product.unit === "GPU_HOUR";
   const step = discrete.has(product.unit) ? "1" : "0.001";
-  const blocked = product.paused_at || product.status === "DRAFT"
-    ? msg("error.listing_unavailable") : restriction(product) || ctx.purchaseBlocked;
+  const blocked = inquiryBlock(ctx, product);
   markup(panel, `<section class="stack product-detail">
     <figure class="product-hero"><img src="/mobile/assets/product.jpg" alt="${msg("product.illustration")}"></figure>
     <h2>${escape(product.name)}</h2>
@@ -167,8 +166,8 @@ async function renderProduct(ctx, id) {
   </section>`, "beforeend");
 
   const hero = panel.querySelector(".product-hero");
-  showCover(hero.querySelector("img"), product);
-  panel.querySelector("[data-blocked-inquiry]")?.addEventListener("click", () => ctx.showPurchaseIssue(blocked));
+  showCover(ctx, hero.querySelector("img"), product);
+  bindBlockedInquiry(ctx, panel, blocked);
   const form = panel.querySelector("[data-rfq]");
   bindContact(ctx,panel,product.supplier_id,id,() => {
     if (blocked) return ctx.showPurchaseIssue(blocked);
@@ -182,18 +181,7 @@ async function renderProduct(ctx, id) {
     form.closest("details").open = true;
     form.scrollIntoView({block: "center"});
   }
-  if (scheduled) useRentalWindow(ctx, form);
-  if (form) bindEstimate(form, product, scheduled);
-  if (form) ctx.bind(form, async (fields) => {
-    const body = {
-      organization_id: ctx.organizationId, product_id: product.id, requirements: fields.requirements.trim(),
-    };
-    if (scheduled) body.compute_schedule = {
-      gpu_count: Number(fields.gpu_count), starts_at: isoTime(fields.starts_at), duration_hours: Number(fields.duration_hours),
-    };
-    else body.quantity = fields.quantity;
-    await ctx.submitInquiry(body);
-  });
+  if (form) bindInquiry(ctx, form, product, scheduled);
   await renderTrust(ctx, panel, product.id);
 }
 
@@ -347,7 +335,7 @@ async function buyerInquiries(ctx, panel, header) {
         <a class="primary" href="#rfqs/${itemId(rfq.id)}">${msg("purchase.details")} <span aria-hidden="true">→</span></a>
       </div>
     </div>`);
-    requestCover(summary.querySelector(".request-picture"), product);
+    requestCover(ctx, summary.querySelector(".request-picture"), product);
     if (focus && summary.getBoundingClientRect().top >= rows.getBoundingClientRect().bottom - 1) {
       summary.focus({ preventScroll: true });
       summary.scrollIntoView({ block: "start" });
@@ -531,7 +519,7 @@ async function renderRfqList(ctx, route, system = false) {
       labels[index].dataset.state = "EXPIRED";
       setText(labels[index], msg("rfq.start_passed"));
     });
-    results.querySelectorAll(".request-picture").forEach((el,i) => requestCover(el, byId.get(items[i].product_id)));
+    results.querySelectorAll(".request-picture").forEach((el,i) => requestCover(ctx, el, byId.get(items[i].product_id)));
     if (!rfqId) bindPager(ctx, results, (next) => load(activeState, next));
   }
   const form = panel.querySelector("[data-state-filter]");
@@ -684,7 +672,7 @@ async function renderRfq(ctx, id, route) {
       <button type="submit" class="secondary">${msg("quote.decline")}</button>
     </form></details>` : ""}
   </div>`, "beforeend");
-  if (buyer || ctx.role === "supplier") requestCover(panel.querySelector(".request-picture"), product);
+  if (buyer || ctx.role === "supplier") requestCover(ctx, panel.querySelector(".request-picture"), product);
   const watch = watchDeadlines(ctx);
   const deadlines = [rfqStart(rfq)];
   if (buyer) deadlines.push(...quotes.map(q => q.state === "SENT" ? Date.parse(q.expires_at) : NaN));

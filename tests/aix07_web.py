@@ -90,13 +90,17 @@ def exercise_web(env, runtime, fixtures, output, provider_key):
             }, ready.text
             index = client.get("/")
             assert index.status_code == 200 and "AIX" in index.text and "Content-Security-Policy" in index.headers
+            favicon = "/source/design/aix_favicon.svg"
+            for page in (index, client.get("/source/"), client.get("/mobile/")):
+                assert page.status_code == 200 and f'rel="icon" type="image/svg+xml" href="{favicon}"' in page.text
+            assert client.head(favicon).status_code == 200
             for script in (ROOT / "AIX-UI-SVG-Sources/app").glob("*.js"):
                 served = client.get(f"/source/app/{script.name}")
                 assert served.status_code == 200 and served.content == script.read_bytes(), script.name
                 assert "javascript" in served.headers["content-type"]
             # Design boards contain simulated phone controls. Only individual icons belong on the site.
             design = ROOT / "AIX-UI-SVG-Sources"
-            icons = {"aix_supplier_icons.svg", "aix_monitor_icon.svg", "aix_monitor_icon_active.svg",
+            icons = {"aix_favicon.svg", "aix_supplier_icons.svg", "aix_monitor_icon.svg", "aix_monitor_icon_active.svg",
                      "aix_notifications_icon.svg", "aix_notifications_icon_active.svg"}
             for path in design.rglob("*.svg"):
                 relative = path.relative_to(design).as_posix()

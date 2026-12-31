@@ -3,7 +3,7 @@ import { msg, amount, decimal, markup, setText, dateText } from "./i18n.js";
 import { usageUnits, price } from "./pricing.js";
 import { showCover } from "./product-ui.js";
 import { rates, industries, bindContact, estimateArgs, availableText, rateText, marketPath } from "./listing.js";
-import { markets, options, searchForm, marketPage, groupIcons, guides, failure, dialog, compareBox, selectionBar, bindComparison } from "./market-search.js";
+import { markets, options, searchForm, marketPage, groupIcons, industryBar, failure, dialog, compareBox, selectionBar, bindComparison } from "./market-search.js";
 import { eligibilityNote, region, requiredRegion, requiredRegionText, restriction } from "./regions.js";
 import { glyph, marketIcon as icon } from "./icons.js";
 
@@ -13,6 +13,8 @@ const tabs = {
 const ranking = {
   popular: msg("store.by_requests"), low: msg("store.by_price"), performance: msg("store.by_specs"), latest: msg("store.by_date"),
 };
+const featuredIndustries = ["games", "marketing", "design", "ai"];
+const industryCards = [...featuredIndustries, ...Object.keys(industries).filter(key => !featuredIndustries.includes(key))];
 const arrow = glyph("arrow-right");
 const productLink = p => "#product/" + encodeURIComponent(p.id);
 const basePrice = p => `<strong class="catalog-amount">${amount(price(p.unit_price), p.currency)}</strong> / ${usageUnits[p.unit]}`;
@@ -31,10 +33,10 @@ function cards(ctx, items) {
   }).join("");
 }
 
-function covers(node, items) {
+function covers(ctx, node, items) {
   node.querySelectorAll("[data-product-item]").forEach((row, i) => {
     const placeholder = row.querySelector(".offer-picture > :first-child");
-    if (placeholder) showCover(placeholder, items[i]);
+    if (placeholder) showCover(ctx, placeholder, items[i]);
   });
 }
 
@@ -42,8 +44,6 @@ function home(ctx, panel, directory, state) {
   const h = ctx.escape;
   const tab = state.tab ?? "popular";
   const vendors = directory.suppliers;
-  const groups = Object.keys(industries);
-  const solutions = ["games", "marketing", "design", "ai"];
   const button = (market, detail) => `<a href="#${marketPath(market)}" data-market="${market}">
     ${icon(market)}<span><strong>${markets[market]}</strong><span>${detail}</span></span>${arrow}</a>`;
   markup(panel, `<section class="store-hero">
@@ -54,9 +54,7 @@ function home(ctx, panel, directory, state) {
   <section class="market-gates" aria-label="${msg("market.selector")}">
     ${button("TOKEN_API", msg("store.api_hint"))}${button("COMPUTE", msg("store.gpu_hint"))}
   </section>
-  <section class="industry-bar" aria-label="${msg("listing.industry")}">
-    ${groups.map(key => `<button type="button" data-industry="${key}">${glyph(groupIcons[key])}${industries[key]}</button>`).join("")}
-  </section>
+  ${industryBar}
   <section class="store-block">
     <div class="store-heading">
       <h2>${msg("store.featured")}</h2>
@@ -76,7 +74,7 @@ function home(ctx, panel, directory, state) {
   <section class="store-block" data-solutions>
     <div class="store-heading"><h2>${msg("store.solutions")}</h2>
       <a href="#market/solutions">${msg("store.all_guides")} ${arrow}</a></div>
-    <div class="solution-grid">${solutions.map(key => `<button type="button" data-industry="${key}">
+    <div class="solution-grid">${industryCards.map(key => `<button type="button" data-industry="${key}">
       <span class="solution-art">${glyph(groupIcons[key])}</span><strong>${industries[key]}${arrow}</strong></button>`).join("")}</div>
   </section>`);
   const form = panel.querySelector("form");
@@ -90,21 +88,19 @@ function home(ctx, panel, directory, state) {
     const v = vendors[b.dataset.vendor];
     open(v.market, {supplier_id:v.id});
   });
-  function choose(key) {
-    const modal = dialog(panel, industries[key] ?? msg("market.selector"),
-      `${key ? `<p>${guides[key]}</p>` : ""}<div class="guide-links">${Object.entries(markets).map(([kind, name]) =>
+  panel.querySelectorAll("[data-industry]").forEach(button => button.onclick = () => {
+    ctx.marketSearch.plans = {industry:button.dataset.industry};
+    ctx.route("market/solutions");
+  });
+  panel.querySelector("[data-all]").onclick = () => {
+    const modal = dialog(panel, msg("market.selector"),
+      `<div class="guide-links">${Object.entries(markets).map(([kind, name]) =>
         `<button class="secondary" type="button" data-kind="${kind}">${name} ${arrow}</button>`).join("")}</div>`);
     modal.querySelectorAll("[data-kind]").forEach(b => b.onclick = () => {
       modal.close();
-      open(b.dataset.kind, key ? {industry:key} : {});
+      open(b.dataset.kind, {});
     });
-  }
-  panel.querySelectorAll(".industry-bar [data-industry]").forEach(b => b.onclick = () => choose(b.dataset.industry));
-  panel.querySelectorAll("[data-solutions] [data-industry]").forEach(b => b.onclick = () => {
-    ctx.marketSearch.plans = {industry:b.dataset.industry};
-    ctx.route("market/solutions");
-  });
-  panel.querySelector("[data-all]").onclick = () => choose();
+  };
   const featured = panel.querySelector("[data-featured]");
   featured.onclick = e => {
     if (e.target.closest("[data-product-item]")) delete ctx.marketSearch.conditions;
@@ -122,7 +118,7 @@ function home(ctx, panel, directory, state) {
       const items = await ctx.api("/market/featured?tab=" + key);
       if (!ctx.current() || seq !== next) return;
       markup(featured, items.length ? cards(ctx, items) : empty(msg("store.no_featured")));
-      covers(featured, items);
+      covers(ctx, featured, items);
     } catch (error) {
       if (ctx.current() && seq === next) failure(featured, error, () => recommend(key));
     } finally {
@@ -322,7 +318,7 @@ async function browse(ctx, panel, directory, market, state, changeMarket) {
           <span>${offset + 1}–${offset + items.length} / ${total}</span>
           <button class="secondary" data-next ${offset + items.length >= total ? "disabled" : ""}>${msg("common.next")}</button>
         </div>` : ""}`);
-      covers(holder, items);
+      covers(ctx, holder, items);
       sync();
       if (items.length && map) void plot(ctx, holder, items);
       holder.querySelector("[data-prev]")?.addEventListener("click", () => { state.offset -= limit; reload(true); });
@@ -435,9 +431,9 @@ async function vendorHome(ctx, panel, vendor, state) {
         <button class="secondary" data-next ${offset+items.length < total ? "" : "disabled"}>${msg("common.next")}</button></div>` : ""}
     </section>
   </section>`);
-  if (vendor.cover_id) showCover(panel.querySelector(".vendor-cover > span"),{id:vendor.cover_id,has_cover:true});
+  if (vendor.cover_id) showCover(ctx, panel.querySelector(".vendor-cover > span"),{id:vendor.cover_id,has_cover:true});
   const portfolio = panel.querySelector("[data-portfolio]");
-  covers(portfolio,items);
+  covers(ctx, portfolio,items);
   portfolio.onclick = e => {
     const link = e.target.closest("[data-product-item]");
     if (link) ctx.marketSearch.conditions = {ids:[link.hash.split("/")[1]], query:filters};
@@ -494,7 +490,7 @@ async function suppliers(ctx, panel, target) {
   <section class="vendor-offers"></section>`);
   panel.querySelectorAll(".vendor-cover > span").forEach((node,i) => {
     const id = vendors[i].cover_id;
-    if (id) showCover(node, {id,has_cover:true,name:vendors[i].name});
+    if (id) showCover(ctx, node, {id,has_cover:true,name:vendors[i].name});
   });
   panel.querySelector("[data-vprev]")?.addEventListener("click", () => { state.offset -= 3; ctx.refresh(); });
   panel.querySelector("[data-vnext]")?.addEventListener("click", () => { state.offset += 3; ctx.refresh(); });

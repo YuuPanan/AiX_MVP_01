@@ -1,8 +1,8 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, computed_field, ConfigDict, Field, StringConstraints, model_validator
 
 
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -25,10 +25,47 @@ class ProvisionInput(BaseModel):
         return self
 
 
+Percent = Annotated[float, Field(ge=0, le=100)]
+Measurement = Annotated[float, Field(ge=0)]
+
+
+class DeviceReading(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+
+    observed_at: AwareDatetime
+    gpu_percent: Percent | None = None
+    cpu_percent: Percent | None = None
+    network_mbps: Measurement | None = None
+    gpu_hours: Measurement | None = None
+
+
+class DeviceTelemetry(DeviceReading):
+    order_id: str
+    resource_id: UUID
+    sample: bool = False
+    online_gpus: Annotated[int, Field(ge=0)] | None = None
+    hourly: list[DeviceReading] = Field(default_factory=list, max_length=24)
+
+    @computed_field
+    @property
+    def valid_until(self) -> datetime:
+        return self.observed_at + timedelta(minutes=5)
+
+
+class ServiceWindow(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    starts_at: datetime
+    ends_at: datetime
+    opened_at: datetime | None
+    gpu_count: int
+
+
 class ProvisionView(ProvisionInput):
     order_id: str
     gpu_count: int
     recorded_at: AwareDatetime
+    telemetry: DeviceTelemetry | None = None
 
 
 class ComputeReservationSummary(BaseModel):

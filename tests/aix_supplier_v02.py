@@ -64,6 +64,11 @@ def monitor_contract(client, org, seller, buyer, customer, order):
         item = request(client, "GET", path + "/" + row["id"], seller).json()
         assert item["id"] == row["id"] and item["rfq_id"] == row["rfq_id"]
         assert item["usage"] == row["usage"] is None
+        window = row["service_window"]
+        assert bool(window) == bool(item["provisioning"])
+        if window:
+            assert set(window) == {"gpu_count", "starts_at", "ends_at", "opened_at"}
+            assert all(item["provisioning"][key] == value for key, value in window.items())
         assert item["state"] == row["state"]
         assert item["statement"]["amount"] == row["amount"]
     target = path + "/" + order["id"]

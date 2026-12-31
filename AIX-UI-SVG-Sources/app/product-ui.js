@@ -37,18 +37,70 @@ export function coverButton(image, label) {
   return button;
 }
 
-export function showCover(placeholder, product) {
+// All cover lists in the view share two slots. Leave connections for navigation and API calls.
+const coverQueues = new WeakMap();
+
+function createCoverQueue(ctx) {
+  const stamp = Date.now();
+  const failed = new Set();
+  let pending = [];
+  let active = 0;
+
+  function pump() {
+    while (active < 2 && pending.length && ctx.current() && !ctx.viewSignal.aborted) {
+      const { target, load, id } = pending.shift();
+      if (!target.isConnected || failed.has(id)) continue;
+      active++;
+      load((ok = true) => {
+        if (!ok && id) failed.add(id);
+        active--;
+        pump();
+      }, stamp);
+    }
+  }
+
+  return (target, load, id) => {
+    // A redraw can remove a whole list while another (e.g. a comparison) is still open.
+    if (pending.length && !pending[pending.length - 1].target.isConnected) {
+      pending = pending.filter(job => job.target.isConnected);
+    }
+    pending.push({ target, load, id });
+    pump();
+  };
+}
+
+export function queueCover(ctx, target, load, id) {
+  const signal = ctx.viewSignal;
+  if (!coverQueues.has(signal)) coverQueues.set(signal, createCoverQueue(ctx));
+  coverQueues.get(signal)(target, load, id);
+}
+
+export function showCover(ctx, placeholder, product) {
   if (!product.has_cover) return;
   // Reserve the same space before the image arrives so inquiry controls stay put.
   placeholder.closest('.product-hero, .figma-hero')?.classList.add('cover-slot');
-  const image = new Image();
-  image.className = 'cover-image';
-  setLabel(image, "alt", placeholder.closest("[data-supplier-page] .vendor-cover") ? msg("vendor.cover") : placeholder.closest(".vendor-cover") ? msg("buyer.supplier_cover") : msg("cover.label"));
-  image.onload = () => {
-    // Mobile results already link the whole card to the product.
-    const label = placeholder.closest('[data-product-item]') ? msg("cover.for_product", { name: product.name }) : msg("cover.view");
-    placeholder.replaceWith(placeholder.closest('a') ? image : coverButton(image, label));
-  };
-  // Browsers can reuse a decoded image within the same document even with no-store.
-  image.src = '/api/v1/products/' + encodeURIComponent(product.id) + '/cover?t=' + Date.now();
+  queueCover(ctx, placeholder, (done, stamp) => {
+    const image = new Image();
+    image.className = 'cover-image';
+    setLabel(image, "alt", placeholder.closest("[data-supplier-page] .vendor-cover") ? msg("vendor.cover") : placeholder.closest(".vendor-cover") ? msg("buyer.supplier_cover") : msg("cover.label"));
+    const cancel = () => image.removeAttribute("src");
+    ctx.viewSignal.addEventListener("abort", cancel, { once: true });
+    image.onerror = () => {
+      ctx.viewSignal.removeEventListener("abort", cancel);
+      done(false);
+    };
+    image.onload = () => {
+      ctx.viewSignal.removeEventListener("abort", cancel);
+      try {
+        if (!ctx.current() || !placeholder.isConnected) return;
+        // Mobile results already link the whole card to the product.
+        const label = placeholder.closest('[data-product-item]') ? msg("cover.for_product", { name: product.name }) : msg("cover.view");
+        placeholder.replaceWith(placeholder.closest('a') ? image : coverButton(image, label));
+      } finally {
+        done();
+      }
+    };
+    // A filter can reuse the decoded image. A new view gets a fresh version.
+    image.src = '/api/v1/products/' + encodeURIComponent(product.id) + '/cover?t=' + stamp;
+  }, product.id);
 }

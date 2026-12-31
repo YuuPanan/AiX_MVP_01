@@ -45,7 +45,30 @@ def schedule(client, data, *, start=None):
     data.at_108 = start + timedelta(hours=108)
 
 
-def orders(p, entry, data, folder):
+def renewal_draft(p, entry, data, details):
+    writes = []
+
+    def record(req):
+        if req.method not in ("GET", "HEAD", "OPTIONS"):
+            writes.append((req.method, req.url))
+
+    p.on("request", record)
+    details.locator("[data-renew-order]").click()
+    expect(p).to_have_url(entry + "#product/" + data.product + "/quote")
+    draft = p.locator("form:has([data-renewal-draft])")
+    expect(draft).to_contain_text(data.running[:8].upper())
+    expect(draft.locator("[name=gpu_count]")).to_have_value("2")
+    expect(draft.locator("[name=duration_hours]")).to_have_value("168")
+    proposed = draft.locator("[name=starts_at]").evaluate("field => Date.parse(field.value)")
+    end = (data.at_108 + timedelta(hours=60)).timestamp() * 1000
+    assert end <= proposed < end + 60000, (proposed, end)
+    p.locator(f'a[href="#orders/{data.running}"]').first.click()
+    expect(details.locator(".order-reference")).to_contain_text(data.running)
+    p.remove_listener("request", record)
+    assert not writes, writes
+
+
+def orders(client, p, entry, data, folder):
     p.clock.set_fixed_time(data.at_108)
     p.goto(entry + "#orders")
     select = p.locator("select[name=state]")
@@ -61,14 +84,45 @@ def orders(p, entry, data, folder):
     check_layout(p)
     shot(p, folder, "orders")
     target.locator(f'a[href="#orders/{data.running}"]').click()
-    details = p.locator(".order-detail")
+    details = p.locator("[data-focused-order] .order-detail")
     expect(details.locator("[data-resources]")).to_contain_text("QA-stage-two")
     expect(details.locator("[data-resources] progress")).to_have_attribute("value", "64.3")
     expect(details.locator("[data-telemetry] dd")).to_have_text(["暂无数据"] * 4)
     expect(details.locator("[data-step=bill]")).to_be_attached()
+    expect(details.locator(".purchase-monitor [data-contact-support]")).to_be_visible()
+    expect(details.locator("[data-contact-support]")).to_have_count(1)
+    expect(details.locator(".device-metric")).to_have_count(3)
+    expect(details.locator("[data-sample-notice], [data-sample]")).to_have_count(0)
+    extras = details.locator(".order-docs > summary")
+    expect(extras).to_be_visible()
+    extras.click()
+    expect(details.locator("[data-step=bill]")).to_be_visible()
+    assert details.locator(".order-docs").bounding_box()["width"] >= details.bounding_box()["width"] - 2
+    details.locator("[data-toggle-panels]").click()
+    expect(details.locator("[data-section][open]")).to_have_count(5)
+    extras.click()
+    details.locator(".order-guide button").click()
+    expect(details.locator("[data-step=history]")).to_be_focused()
+    expect(details.locator("[data-step=bill]")).to_be_visible()
+    extras.click()
     assert data.running in p.url
     check_layout(p)
     shot(p, folder, "order-detail")
+    p.clock.set_fixed_time(data.at_108 + timedelta(minutes=12))
+    p.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(details.locator("[data-window]")).to_contain_text("108.2 / 168")
+    expect(details.locator("[data-resources] progress")).to_have_attribute("value", "64.4")
+    if p.viewport_size["width"] == 1440:
+        details.locator("[data-renew-order]").click()
+        notice = p.get_by_role("dialog")
+        expect(notice).to_contain_text("缺少必需的已核验地区")
+        expect(p.locator("[data-renewal-draft]")).to_have_count(0)
+        shot(p, folder, "renewal-blocked")
+        notice.locator("[data-action]").click()
+        expect(details.locator(".order-reference")).to_contain_text(data.running)
+        request(client, "PUT", f"/admin/products/{data.product}/region-scope", data.operator,
+                json={"deployment_country": "CN", "service_countries": ["CN"]})
+    renewal_draft(p, entry, data, details)
     p.locator("button[data-language]").click()
     expect(details.locator("[data-telemetry] dd")).to_have_text(["No data"] * 4)
     details.locator("[data-resources]").scroll_into_view_if_needed()
@@ -176,7 +230,7 @@ def run(client, browser, out):
         try:
             entry = base + ("mobile/" if mobile else "")
             sign_in(p, entry, data.buyer_account, "buyer")
-            orders(p, entry, data, folder)
+            orders(client, p, entry, data, folder)
             wallet(p, entry, data, folder)
             if width == 1280:
                 wallet_edges(client, data)

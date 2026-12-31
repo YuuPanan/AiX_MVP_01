@@ -9,7 +9,7 @@ DESIGN_DIR = Path(__file__).resolve().parent.parent / "AIX-UI-SVG-Sources"
 APP_ASSETS = dict.fromkeys(
     ("main.js", "network.js", "storage.js", "i18n.js", "trade.js", "orders.js", "purchase-orders.js", "supplier.js", "analytics.js", "monitor.js", "notifications.js",
      "compare.js", "solutions.js", "regions.js", "wallet.js", "operations.js", "region-review.js", "catalog-checks.js",
-     "navigation.js", "product-ui.js", "pricing.js", "order-ui.js"),
+     "navigation.js", "product-ui.js", "pricing.js", "order-ui.js", "order-resources.js"),
     "text/javascript",
 )
 APP_ASSETS["source.css"] = "text/css"
@@ -41,6 +41,7 @@ MOBILE_ARTWORK = {
 }
 # Full-screen mockups stay in the design sources, never in the public icon list.
 ARTWORK = {
+    "aix_favicon.svg",
     "aix_monitor_icon.svg",
     "aix_monitor_icon_active.svg",
     "aix_notifications_icon.svg",

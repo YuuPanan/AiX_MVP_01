@@ -197,8 +197,9 @@ def create_order(buyer, seller, ops, sku, evidence_dir, *, verify_pause, mobile=
     link = buyer.get_by_role("link", name=ui("quote.order"), exact=True)
     expect(link).to_have_attribute("href", f"#orders/{order_id}")
     link.click()
-    if mobile:
-        expect(buyer.locator(".figma-order-steps [aria-current=step]")).to_have_text(ui("attachment.contract"))
+    step = buyer.locator("[data-focused-order] .purchase-stages [aria-current=step]")
+    expect(step).to_have_attribute("data-marker", "1")
+    expect(step).to_have_text("1" + ui("attachment.contract"))
     button(ops, ui("ops.refresh")).click()
     ops.get_by_role("link", name=ui("ops.archive"), exact=True).and_(
         ops.locator(f'a[href="#orders/{order_id}"]')
@@ -226,7 +227,7 @@ def verify_credit(buyer, seller, ops, order, evidence_dir):
     submit(seller, ui("contract.confirm"), "/contract/confirm")
     button(buyer, ui("order.refresh")).click()
     buyer.get_by_text(instructions, exact=True).first.wait_for()
-    expect(buyer.locator(".order-summary")).to_contain_text(ui("order.status.pending_payment"))
+    expect(buyer.locator("[data-focused-order] .order-summary")).to_contain_text(ui("order.status.pending_payment"))
     expect(buyer.locator("#notice")).to_be_hidden()
     buyer.screenshot(path=evidence_dir / f"{market}-awaiting-payment.png")
     with buyer.expect_download() as contract_download:
@@ -235,10 +236,10 @@ def verify_credit(buyer, seller, ops, order, evidence_dir):
 
     receipt = form(buyer, ui("payment.submit"))
     reference = f"aix08-local-{uuid4()}"
-    fill(receipt, channel="local-qa-bank", external_reference=reference)
+    fill(receipt, channel="custom", channel_name="local-qa-bank", external_reference=reference)
     receipt_bytes = file(receipt, f"{market}-buyer-receipt")
     submit(buyer, ui("payment.submit"), "/payment-receipts", 201)
-    expect(buyer.locator(".order-summary")).to_contain_text(ui("payment.status.pending_verification"))
+    expect(buyer.locator("[data-focused-order] .order-summary")).to_contain_text(ui("payment.status.pending_verification"))
     view(seller, "orders")
     listed = seller.locator("[data-results] article").filter(has=seller.locator(f'a[href="#orders/{order_id}"]'))
     expect(listed).to_contain_text(ui("payment.status.pending_verification"))
@@ -274,7 +275,7 @@ def resolve_dispute(buyer, ops, output):
     buyer.get_by_text(ui("order.after_sales"), exact=True).click()
     fill(form(buyer, ui("dispute.open")), reason="Confirm the included support period")
     dispute = submit(buyer, ui("dispute.open"), "/disputes", 201).json()
-    expect(buyer.locator(".order-summary")).to_contain_text(ui("order.status.disputed"))
+    expect(buyer.locator("[data-focused-order] .order-summary")).to_contain_text(ui("order.status.disputed"))
     attachment = form(buyer, ui("dispute.add"))
     buyer.get_by_text(ui("order.after_sales"), exact=True).click()
     fill(attachment, summary="Local test statement of work")
@@ -289,7 +290,7 @@ def resolve_dispute(buyer, ops, output):
     result = submit(ops, ui("dispute.resolve"), f"/disputes/{dispute['id']}/resolve").json()
     assert result["resolved_at"]
     button(buyer, ui("order.refresh")).click()
-    expect(buyer.locator(".order-summary")).to_contain_text(ui("order.status.delivered"))
+    expect(buyer.locator("[data-focused-order] .order-summary")).to_contain_text(ui("order.status.delivered"))
     print("PASS Chromium disputed delivery, file evidence, resolution and return to acceptance")
 
 
@@ -339,7 +340,10 @@ def fulfill(buyer, seller, ops, order, evidence_dir):
     ).click()
     submit(ops, ui("ops.complete"), "/complete")
     button(buyer, ui("order.refresh")).click()
-    expect(buyer.locator(".record").get_by_text(ui("order.status.completed"), exact=False).first).to_be_visible()
+    complete = buyer.locator("[data-focused-order] .order-summary [data-order-status]")
+    expect(complete).to_be_visible()
+    expect(complete).to_have_attribute("data-state", "COMPLETED")
+    expect(complete).to_have_text(ui("order.status.completed"))
     return timeout_request
 
 

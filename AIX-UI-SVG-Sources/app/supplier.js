@@ -1,6 +1,6 @@
 import { listingFields, bindListing, listingData } from "./listing.js";
 import { msg, errorText, markup, setLabel, setText, dateText, amount } from "./i18n.js";
-import { coverButton, productSpecs } from "./product-ui.js";
+import { coverButton, productSpecs, queueCover } from "./product-ui.js";
 import { navigationIcon } from "./navigation.js";
 import { marketIcon } from "./icons.js";
 import { price } from "./pricing.js";
@@ -428,7 +428,13 @@ function bindCover(ctx, card, path, product) {
       if (ctx.current() && id === loadId && !card.matches("a")) setText(current, msg("cover.failed"));
     }
   }
-  if (product.has_cover) void loadSaved();
+  if (product.has_cover) {
+    queueCover(ctx, card, done => {
+      // A manual upload may already have refreshed this card while it was waiting.
+      if (loadId) done();
+      else loadSaved().finally(done);
+    });
+  }
   const form = card.querySelector("[data-cover]");
   if (!form) return;
   const input = form.elements.file;

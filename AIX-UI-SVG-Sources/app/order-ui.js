@@ -9,10 +9,15 @@ export const capacityReviewReasons = {
   CAPACITY_UNAVAILABLE: msg("reservation.insufficient"),
 };
 
-const statusLabels = {
+const orderLabels = {
   CONTRACT_PENDING: msg("order.status.contract_pending"), PAYMENT_PENDING: msg("order.payment_stage"), PAID: msg("event.payment_verified"),
   FULFILLING: msg("order.status.fulfilling"), DELIVERED: msg("order.status.delivered"), ACCEPTED: msg("order.status.accepted"), COMPLETED: msg("order.status.completed"),
-  CANCELLED: msg("order.status.cancelled"), DISPUTED: msg("order.status.disputed"), UNPAID: msg("payment.status.unpaid"),
+  CANCELLED: msg("order.status.cancelled"), DISPUTED: msg("order.status.disputed"),
+};
+const orderStates = Object.keys(orderLabels);
+const statusLabels = {
+  ...orderLabels,
+  UNPAID: msg("payment.status.unpaid"),
   REFUND_REQUESTED: msg("payment.status.refund_requested"), REFUND_APPROVED: msg("payment.status.refund_approved"),
   PARTIALLY_REFUNDED: msg("payment.status.partial"), REFUNDED: msg("payment.status.refunded"),
   PENDING_VERIFICATION: msg("payment.status.pending_verification"),
@@ -36,29 +41,42 @@ const timelineLabels = {
   TOKEN_USAGE_RECORDED: msg("event.usage_recorded"),
   TOKEN_CALL_RECONCILED: msg("event.reconciled"),
 };
-const orderStates = Object.keys(statusLabels).slice(0, 9);
 const pageSize = 30;
 const latestListRequest = new WeakMap();
 const status = (key) => statusLabels[key] ?? key;
 // Reschedule when a page, order list or conversation changes. Only the next deadline needs a timer.
 export function watchDeadlines(ctx) {
-  let timer;
-  ctx.viewSignal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  const signal = ctx.viewSignal;
+  let timer, resume;
+  signal.addEventListener("abort", () => {
+    resume = null;
+    clearTimeout(timer);
+  }, { once: true });
+  // A suspended tab may become visible before its next timeout runs.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) resume?.();
+  }, { signal });
   return (deadlines = [], onDue) => {
     clearTimeout(timer);
+    resume = null;
+    if (!deadlines.length || signal.aborted) return;
     const pending = deadlines.slice();
     function check() {
-      if (!ctx.current()) return;
+      if (!ctx.current() || resume !== check) return;
+      clearTimeout(timer);
       let next = Infinity;
       const now = Date.now();
-      pending.forEach((deadline, index) => {
+      for (const [index, deadline] of pending.entries()) {
         if (deadline <= now) {
           pending[index] = NaN;
           onDue(index);
+          if (resume !== check) return; // The callback replaced this order or page.
         } else if (deadline < next) next = deadline;
-      });
+      }
       if (Number.isFinite(next)) timer = setTimeout(check, Math.min(next - now, 2_147_483_647));
+      else resume = null;
     }
+    resume = check;
     check();
   };
 }
@@ -73,39 +91,64 @@ export function holdDeadline(order) {
   return hold?.status === "HELD" ? Date.parse(hold.expires_at) : NaN;
 }
 
-export function hasExpiredHold(order) {
-  return pendingHold(order)?.status === "EXPIRED" || holdDeadline(order) <= Date.now();
+export function hasExpiredHold(order, now = Date.now()) {
+  return pendingHold(order)?.status === "EXPIRED" || holdDeadline(order) <= now;
 }
 
 export function reservationWarning(order) {
   const expired = hasExpiredHold(order);
   if (!expired && !Number.isFinite(holdDeadline(order))) return "";
-  return `<p class="notice" aria-live="polite" data-reservation-warning${expired ? "" : " hidden"}>${msg("order.guide.expired")}</p>`;
+  const verification = pendingVerification(order) ? ` ${status("PENDING_VERIFICATION")}` : "";
+  return `<p class="notice" aria-live="polite" data-reservation-warning${expired ? "" : " hidden"}>${msg("order.guide.expired")}${verification}</p>`;
 }
 
-export function watchOrderHolds(ctx, panel) {
-  const watch = watchDeadlines(ctx);
-  return items => watch((items ?? []).map(holdDeadline), i => {
-    const order = items[i];
-    const card = panel.querySelector(`[data-order-id="${CSS.escape(order.id)}"]`);
-    const warning = card?.querySelector("[data-reservation-warning]");
-    if (!warning) return;
-    warning.hidden = false;
-    setText(card.querySelector("[data-order-status]"), orderStatus(order));
+// Only the next distinct boundary needs a timer, even when many orders share a period.
+export function orderDeadlines(orders) {
+  const now = Date.now();
+  const times = orders.flatMap(order => {
+    if (order.state !== "FULFILLING") return [holdDeadline(order)];
+    const period = serviceTimes(order);
+    if (period?.activeFrom == null) return [];
+    const telemetry = (order.service_window ?? order.provisioning)?.telemetry;
+    return [period.activeFrom, period.end, Date.parse(telemetry?.valid_until)];
   });
+  return [...new Set(times.filter(time => time > now))];
+}
+
+export function refreshOrderCard(card, order, escape) {
+  const warning = card.querySelector("[data-reservation-warning]");
+  if (warning) warning.hidden = !hasExpiredHold(order);
+  const badge = card.querySelector("[data-order-status]");
+  badge.dataset.state = hasExpiredHold(order) ? "EXPIRED" : order.state;
+  setText(badge, orderLabel(order));
+  const usage = card.querySelector("[data-order-usage]");
+  if (usage) markup(usage, usageContent(order, escape));
+}
+
+export function watchOrderCards(ctx, panel) {
+  const watch = watchDeadlines(ctx);
+  return items => watch(orderDeadlines(items ?? []), () => {
+    for (const item of items) {
+      const card = panel.querySelector(`[data-order-id="${CSS.escape(item.id)}"]`);
+      if (card) refreshOrderCard(card, item, ctx.escape);
+    }
+  });
+}
+
+export function pendingVerification(order) {
+  return order.payment_pending_verification || (order.statement ?? order).payment_status === "PENDING_VERIFICATION";
 }
 
 export function orderStatus(order) {
   const state = order.state ?? order.order_state;
   if (state !== "PAYMENT_PENDING") return status(state);
-  const pending = order.payment_pending_verification || (order.statement ?? order).payment_status === "PENDING_VERIFICATION";
-  if (pending) return status("PENDING_VERIFICATION");
+  if (pendingVerification(order)) return status("PENDING_VERIFICATION");
   return hasExpiredHold(order) ? msg("event.expired_reservation") : msg("order.status.pending_payment");
 }
 
 export const buyerName = (record) => record.buyer_account_type === "PERSONAL"
   ? msg("workspace.personal_buyer") : record.buyer_organization_name ?? record.buyer_name ?? record.buyer_title;
-const date = (value) => value ? dateText(value) : "—";
+const date = value => value != null && Number.isFinite(new Date(value).getTime()) ? dateText(value) : "—";
 const short = (value) => value.slice(0, 8).toUpperCase();
 export { orderStates, status, reservationLabels, timelineLabels, date, short };
 
@@ -116,6 +159,22 @@ export const amountAttrs = 'type="text" inputmode="decimal" maxlength="24" requi
 export const pair = (key, value, escape) => `<dt>${key}</dt><dd>${escape(value ?? "—")}</dd>`;
 
 export const usageLabels = { RECORDED: msg("usage.recorded"), PENDING: msg("usage.running"), REVIEW_REQUIRED: msg("usage.review"), NO_CHARGE: msg("usage.no_charge") };
+
+export function checkOrderStatement(order) {
+  const bill = order.statement;
+  if (!orderStates.includes(order.state) || bill?.order_id !== order.id || bill.order_state !== order.state ||
+      bill.currency !== order.currency || bill.amount !== order.amount) {
+    throw new Error(msg("order.inconsistent"));
+  }
+}
+
+export function statementFields(bill, escape, supplier) {
+  return pair(supplier ? msg("billing.total") : msg("billing.due"), amount(bill.amount, bill.currency), escape) +
+    pair(supplier ? msg("billing.verified_payments") : msg("resource.verified"), amount(bill.verified_paid, bill.currency), escape) +
+    pair(msg("fleet.unverified"), amount(bill.pending_verification, bill.currency), escape) +
+    pair(supplier ? msg("billing.verified_refunds") : msg("payment.status.refunded"), amount(bill.verified_refunded, bill.currency), escape) +
+    pair(msg("billing.payment_status"), status(bill.payment_status), escape);
+}
 
 export function quoteBreakdown(snapshot, id, escape) {
   const { currency, fee_items: items, tax_and_fees: fees, subtotal } = snapshot;
@@ -199,13 +258,57 @@ export async function records(ctx, panel, path, query, row, empty, onPage, backg
 export const sideNames = { buyer: msg("role.buyer"), supplier: msg("role.supplier") };
 export const personalSides = { buyer: msg("workspace.personal_buyer"), supplier: msg("workspace.personal_supplier") };
 
-export function orderSteps(order) {
-  const phase = { CONTRACT_PENDING: 0, PAYMENT_PENDING: 1, PAID: 2, FULFILLING: 2, DELIVERED: 3, ACCEPTED: 4, COMPLETED: 4 }[order.state];
-  if (phase == null) return "";
-  const stages = [msg("attachment.contract"), msg("order.verify"), msg("order.deliver"), msg("order.accept"), msg("order.close")];
-  return `<ol class="figma-order-steps" aria-label="${msg("order.stage")}">${stages.map((item, index) => {
-    const done = index < phase || order.state === "COMPLETED";
-    return `<li data-marker="${done ? "✓" : index + 1}"${index === phase ? ' aria-current="step"' : ""}${done ? ' data-done="true"' : ""}>${item}</li>`;
+// Elapsed time begins at provisioning, with the contracted duration as denominator.
+export function serviceTimes(order, provision = order.service_window ?? order.provisioning) {
+  const period = order.snapshot?.compute_schedule ?? order.compute_schedule ?? provision;
+  if (!period) return null;
+  const start = Date.parse(period.starts_at);
+  const end = Date.parse(period.ends_at);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+  const opened = Date.parse(provision?.opened_at);
+  return { start, end, activeFrom: Number.isFinite(opened) ? Math.max(start, opened) : null };
+}
+
+// The service window is not a delivery, acceptance or settlement event.
+export function servicePhase(order, times = serviceTimes(order), now = Date.now()) {
+  if (order.state !== "FULFILLING") return "inactive";
+  if (order.market === "TOKEN_API") return "running";
+  if (times?.activeFrom == null) return "unopened";
+  if (now >= times.end) return "ended";
+  return now < times.activeFrom ? "scheduled" : "running";
+}
+
+export function orderLabel(order, now = Date.now()) {
+  if (hasExpiredHold(order, now)) return msg("event.expired_reservation");
+  if (servicePhase(order, serviceTimes(order), now) === "running") return msg("purchase.live");
+  return orderStatus(order);
+}
+
+export function orderBadge(order, escape, now = Date.now()) {
+  const expired = hasExpiredHold(order, now);
+  const label = orderLabel(order, now);
+  return `<span class="purchase-badge" data-order-status data-state="${expired ? "EXPIRED" : escape(order.state)}">${escape(label)}</span>`;
+}
+
+export function orderSteps(order, compact = false) {
+  const active = order.state === "FULFILLING";
+  const compute = order.market === "COMPUTE";
+  let position = { CONTRACT_PENDING: 0, PAYMENT_PENDING: 1, PAID: 2, FULFILLING: 2, DELIVERED: 3, ACCEPTED: 4, COMPLETED: 4 }[order.state];
+  if (position == null) return "";
+  const labels = [msg(position === 0 ? "attachment.contract" : "purchase.contract_step"), msg("order.verify"), msg("order.deliver"), msg("order.accept"), msg("order.close")];
+  if (active) {
+    const phase = servicePhase(order);
+    position = { unopened: 2, scheduled: 2, running: 3, ended: 4 }[phase];
+    labels[0] = msg("purchase.quoted");
+    labels[1] = msg("purchase.paid");
+    labels[2] = phase === "scheduled" ? msg("fleet.waiting_start") : compute ? msg("purchase.open") : msg("event.started");
+    labels[3] = compute ? msg("purchase.live") : msg("order.status.fulfilling");
+    labels[4] = phase === "ended" ? msg("purchase.period_ended") : msg("purchase.ended");
+  }
+  return `<ol class="${compact ? "figma-order-steps" : "purchase-stages"}" aria-label="${msg("order.stage")}">${labels.map((label, i) => {
+    const done = i < position || order.state === "COMPLETED";
+    const marker = done ? "✓" : i + 1;
+    return `<li data-marker="${marker}"${i === position ? ' aria-current="step"' : ""}${done ? ' data-done="true"' : ""}>${compact ? "" : `<span>${marker}</span>`}${label}</li>`;
   }).join("")}</ol>`;
 }
 
@@ -234,17 +337,22 @@ export function syncTime(panel) {
 }
 
 export function orderUsage(order, escape) {
+  return `<div class="order-usage" data-order-usage>${usageContent(order, escape)}</div>`;
+}
+
+function usageContent(order, escape) {
   const { usage } = order;
   const pending = ["CONTRACT_PENDING", "PAYMENT_PENDING", "PAID"].includes(order.state);
   const waiting = order.market === "COMPUTE" && !order.provisioned;
+  const phase = servicePhase(order);
   const stage = pending ? msg("monitor.not_started") : order.state !== "FULFILLING" ? orderStatus(order)
-    : waiting ? msg("monitor.waiting") : order.provisioned ? msg("monitor.opened") : orderStatus(order);
+    : waiting ? msg("monitor.waiting") : phase === "scheduled" ? msg("fleet.waiting_start")
+    : phase === "ended" ? msg("purchase.period_ended") : order.provisioned ? msg("monitor.opened") : orderLabel(order);
   const measured = !pending && !waiting && usage?.used != null && usage.unit && usage.updated_at;
   const unit = measured ? escape(usageUnits[usage.unit] ?? usage.unit) : "";
   const value = number => decimal(String(number).replace(/\.0+$/, ""));
   const percent = measured && Number(usage.quota) > 0 ? Number(usage.used) * 100 / Number(usage.quota) : null;
-  return `<div class="order-usage" data-order-usage>
-    ${orderSteps(order)}
+  return `${orderSteps(order, true)}
     ${percent != null ? `<div class="row between">
       <span>${msg("monitor.usage_progress")}</span><strong>${decimal(Number(percent.toFixed(2)))}%</strong></div>
       <progress max="100" value="${Math.min(100, percent)}" aria-label="${msg("monitor.usage_progress")}"></progress>
@@ -252,9 +360,8 @@ export function orderUsage(order, escape) {
         ${percent > 100 ? `<strong class="over-quota">${msg("monitor.over")}</strong>` : ""}</div>`
       : `<div class="row between"><span>${msg("monitor.stage")}</span><strong>${escape(stage)}</strong></div>
          ${measured ? `<div>${msg("monitor.confirmed")} · ${value(usage.used)} ${unit} · ${msg("monitor.no_quota")}</div>`
-           : pending ? "" : `<small>${msg("monitor.no_usage")}</small>`}`}
-    ${measured ? `<small>${msg("monitor.usage_updated", { time: date(usage.updated_at) })}</small>` : ""}
-  </div>`;
+           : pending ? "" : `<small>${msg("analytics.no_usage")}</small>`}`}
+    ${measured ? `<small>${msg("monitor.usage_updated", { time: date(usage.updated_at) })}</small>` : ""}`;
 }
 
 export function supplierOrderCard(order, escape, monitor = false) {
@@ -262,7 +369,7 @@ export function supplierOrderCard(order, escape, monitor = false) {
   return `<article class="record supplier-order" data-order-id="${escape(order.id)}">
     <div class="row between">
       <h2>${msg("order.reference", { id: short(order.id) })}</h2>
-      <span class="status-pill" data-order-status data-state="${escape(order.state)}">${escape(orderStatus(order))}</span>
+      ${orderBadge(order, escape)}
     </div>
     ${reservationWarning(order)}
     <p>${escape(order.product_name)} · ${escape(buyerName(order))}</p>

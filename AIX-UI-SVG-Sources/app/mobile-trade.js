@@ -1,9 +1,9 @@
 import { msg, markup, amount } from "./i18n.js";
-import { restriction, eligibilityNote, productPath, requiredRegion, selectedConditions } from "./regions.js";
-import { bindContact, detailFacts, useRentalWindow } from "./listing.js";
+import { eligibilityNote, productPath, requiredRegion, selectedConditions } from "./regions.js";
+import { bindContact, bindInquiry, bindBlockedInquiry, inquiryBlock, detailFacts } from "./listing.js";
 import { art, icon } from "./navigation.js";
 import { showCover } from "./product-ui.js";
-import { discrete, price, bindEstimate } from "./pricing.js";
+import { discrete, price } from "./pricing.js";
 
 const units = { GPU_HOUR: msg("unit.gpu_per_hour"), INPUT_TOKEN: msg("unit.input_token"), OUTPUT_TOKEN: msg("unit.output_token"), TOKEN: 'Token', REQUEST: msg("unit.per_request"), IMAGE: msg("unit.per_image"), SECOND: msg("unit.second"), INSTANCE: msg("unit.instance"), RESERVATION: msg("unit.reservation"), SERVICE: msg("unit.service") };
 const idPart = encodeURIComponent;
@@ -17,15 +17,14 @@ export async function mobileProduct(ctx,id,quote,renderTrust) {
   const h = ctx.escape;
   const p = await ctx.api(productPath(ctx,id));
   const vendor = await ctx.api('/suppliers/' + idPart(p.supplier_id) + '/public-profile');
-  const blocked = p.paused_at || p.status === 'DRAFT'
-    ? msg("error.listing_unavailable") : restriction(p) || ctx.purchaseBlocked;
+  const blocked = inquiryBlock(ctx, p);
   const canQuote = !blocked;
   const scheduled = p.market === 'COMPUTE' && p.unit === 'GPU_HOUR';
   const unit = units[p.unit] ?? p.unit;
   const cost = amount(price(p.unit_price), p.currency) + ' / ' + h(unit);
   const panel = ctx.mountMobile({
     title:quote && canQuote ? msg("rfq.create") : msg("product.details"),
-    ...(quote && canQuote ? {back:productLink(id)} : ctx.productBack), hideNav:true,
+    ...(quote && canQuote && !ctx.productBack.back.startsWith("#orders/") ? {back:productLink(id)} : ctx.productBack), hideNav:true,
   });
   const verified = vendor.verified ? `<span class="figma-verified">${msg("product.verified")}</span>` : '';
   if (!quote || !canQuote) {
@@ -42,10 +41,9 @@ export async function mobileProduct(ctx,id,quote,renderTrust) {
       ctx.marketSearch.firstContact = id;
       ctx.route("product/" + idPart(id) + "/quote");
     });
-    showCover(panel.querySelector('.figma-hero img'), p);
+    showCover(ctx, panel.querySelector('.figma-hero img'), p);
     void detailFacts(ctx, p, panel, unit);
-    panel.querySelector('[data-blocked-inquiry]')?.addEventListener('click', () => ctx.showPurchaseIssue(blocked));
-    if (quote && blocked) ctx.showPurchaseIssue(blocked);
+    bindBlockedInquiry(ctx, panel, blocked);
     const trust = panel.querySelector('[data-trust]');
     trust.addEventListener('toggle', () => {
       if (trust.open) void renderTrust(ctx, panel, id);
@@ -65,18 +63,6 @@ export async function mobileProduct(ctx,id,quote,renderTrust) {
     delete ctx.marketSearch.firstContact;
     markup(panel,`<p class="notice">${msg("vendor.first_item")}</p>`,"afterbegin");
   }
-  showCover(panel.querySelector('.figma-quote-product img'), p);
-  const form = panel.querySelector('form');
-  if (scheduled) useRentalWindow(ctx, form);
-  bindEstimate(form, p, scheduled);
-  ctx.bind(form, async fields => {
-    const body = {organization_id:ctx.organizationId,product_id:p.id,requirements:fields.requirements.trim()};
-    if (scheduled) {
-      const starts = new Date(fields.starts_at);
-      if (!Number.isFinite(+starts)) throw new Error(msg("rfq.invalid_start"));
-      body.compute_schedule = {gpu_count:Number(fields.gpu_count),starts_at:starts.toISOString(),duration_hours:Number(fields.duration_hours)};
-    } else body.quantity = fields.quantity;
-    await ctx.submitInquiry(body);
-  });
+  showCover(ctx, panel.querySelector('.figma-quote-product img'), p);
+  bindInquiry(ctx, panel.querySelector('form'), p, scheduled);
 }
-

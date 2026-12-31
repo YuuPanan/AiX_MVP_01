@@ -63,7 +63,7 @@ function navigation(role, page, id, navigationIcon, user, returnTo) {
   const views = role === "supplier" && supplierViews.find((group) => Object.hasOwn(group, page));
   let active = views ? Object.keys(views)[0] : page;
   if (role === "buyer" && page === "product") {
-    const parent = returnTo?.split("/").slice(0, 2).join("/");
+    const parent = returnTo?.startsWith("orders/") ? "orders" : returnTo?.split("/").slice(0, 2).join("/");
     active = Object.hasOwn(menu, parent) ? parent : "market";
   }
   if (!Object.hasOwn(menu, active) && !common.includes(page)) return null;
@@ -221,6 +221,7 @@ function bind(form, action) {
     const controls = [...form.querySelectorAll('button:not([type]), button[type="submit"], input[type="file"], [data-clear-attachment]')]
       .filter((control) => !control.disabled);
     busy = true;
+    form.setAttribute("aria-busy", "true");
     controls.forEach((control) => { control.disabled = true; });
     error.hidden = true;
     try {
@@ -231,6 +232,7 @@ function bind(form, action) {
       error.scrollIntoView({ block: "nearest" });
     } finally {
       busy = false;
+      form.removeAttribute("aria-busy");
       controls.forEach((control) => { control.disabled = false; });
     }
   });
@@ -659,6 +661,9 @@ async function render() {
       if (current()) showWorkNotice(root, title, message, actionLabel, action);
     };
     const showPurchaseIssue = (message = purchaseBlocked, title = msg("workspace.inquiry_failed")) => {
+      if (productBack?.back.startsWith("#orders/")) {
+        return showNotice(msg("renewal.unavailable"), message, msg("renewal.back"), () => route(productBack.back.slice(1)));
+      }
       if (message === purchaseBlocked && isPersonal && buyerCompanies.length) {
         const multiple = buyerCompanies.length > 1;
         showNotice(title, message, multiple ? msg("workspace.choose_company") : msg("workspace.switch_company"),

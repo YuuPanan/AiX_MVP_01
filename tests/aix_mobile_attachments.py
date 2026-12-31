@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from tests.aix02_authorization import create_company, credentials, issue_quote, login, request, rfq_body, upload
 from tests.aix03_trade import product
 from tests.aix07_recovery import PROFILE, ROOT, clean_env
-from tests.aix08_browser import browser_login, button, fill, form, submit, view
+from tests.aix08_browser import browser_login, button, fill, submit, view
 from tests.aix10_stream import local_web
 from tests.scratch import scratch_url, verify_scratch
 
@@ -99,8 +99,10 @@ def check_attachments(client, browser_path, output):
         try:
             browser_login(page, base, buyer_account, "market", mobile=True)
             view(page, path.lstrip("/"))
-            payment = form(page, "提交付款凭证")
-            fill(payment, channel="local-bank-qa", external_reference=f"qa-mobile-{uuid4()}")
+            # The submit label changes while the upload is in flight.
+            payment = page.locator("[data-focused-order] form:has([data-drop-receipt])")
+            expect(payment.get_by_role("button", name="提交付款凭证")).to_be_visible()
+            fill(payment, channel="custom", channel_name="local-bank-qa", external_reference=f"qa-mobile-{uuid4()}")
             file_input = payment.locator('input[type="file"]')
             clear = payment.locator("[data-clear-attachment]")
             expect(file_input).to_have_attribute("accept", ".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg")
@@ -164,6 +166,9 @@ def check_attachments(client, browser_path, output):
             digest = sha256(pdf).hexdigest()
             assert (attachment["filename"], attachment["size"], attachment["sha256"]) == (FILENAME, LIMIT, digest)
             assert receipt["attachment_id"] == attachment["id"]
+            files = page.locator('[data-focused-order] [data-section="files"]')
+            files.locator("summary").click()
+            expect(files).to_contain_text(FILENAME)
             with page.expect_download() as download:
                 button(page, "下载付款回单").click()
             assert download.value.suggested_filename == FILENAME

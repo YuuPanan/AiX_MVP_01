@@ -147,7 +147,7 @@ def verify_renewals(page, client, owner, seller, orders, output):
 def verify_procurement(page, browser, base, client, company, alternate, owner, reader, reader_account, orders, output):
     from tests.aix02_authorization import request
 
-    booked = datetime.fromisoformat(orders[0]["created_at"])
+    booked = datetime.fromisoformat(orders[0]["created_at"]).astimezone(UTC)
     month = booked.strftime("%Y-%m")
     next_month = (booked.replace(day=28) + timedelta(days=4)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     page.clock.set_fixed_time(next_month - timedelta(hours=4))

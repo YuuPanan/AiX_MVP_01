@@ -2,15 +2,16 @@ import { msg, errorText, markup, setText, decimal, amount } from "./i18n.js";
 import { glyph, marketIcon } from "./icons.js";
 import { bindStatusFilters, statusFilters } from "./supplier-ui.js";
 import { usageUnits } from "./pricing.js";
+import { computeResources, hourMs, serviceProgress, watchServiceProgress } from "./order-resources.js";
 import {
-  orderPages, purchaseList, purchaseBoard, purchaseFilter, bindDetailFilter, purchaseSummary, runningResources,
-  receiptFields, bindReceipt, purchaseFacts, bindPurchaseFacts,
+  orderPages, readOrderUsage, purchaseList, purchaseBoard, purchaseSummary, modelUsage,
+  receiptFields, bindReceipt, purchaseFacts, bindPurchaseFacts, revealOrderSection,
 } from "./purchase-orders.js";
 import {
-  status, reservationLabels, timelineLabels, orderStates, date, short, orderStatus, buyerName, pair,
+  status, reservationLabels, timelineLabels, orderStates, date, short, orderDeadlines, orderLabel, buyerName, pair,
   capacityReviewReasons, usageLabels, reviewReasons, pager, records, sideNames, personalSides, followOrders,
-  supplierOrderCard, reservationWarning, watchOrderHolds, watchDeadlines, holdDeadline, hasExpiredHold,
-  quoteBreakdown, usageRows, orderSteps, input, currencyField, amountAttrs
+  supplierOrderCard, reservationWarning, watchOrderCards, watchDeadlines, holdDeadline, hasExpiredHold,
+  quoteBreakdown, usageRows, orderBadge, orderSteps, serviceTimes, servicePhase, checkOrderStatement, statementFields, input, currencyField, amountAttrs
 } from "./order-ui.js";
 
 const labelRef = (kind) => ({
@@ -24,62 +25,45 @@ function currentOrder(ctx, order) {
   return ctx.role === "buyer" ? buyer : ctx.role === "supplier" ? supplier : ctx.role === "finance" && (buyer || supplier);
 }
 
-function serviceProgress(order, window, compact = false) {
-  if (order.market !== "COMPUTE" || order.state !== "FULFILLING") return "";
-  if (!window?.opened_at) return `<p class="muted">${msg("buyerorder.wait")}</p>`;
-  const period = order.snapshot.compute_schedule ?? window;
-  const start = Date.parse(period.starts_at);
-  const end = Date.parse(period.ends_at);
-  const now = Date.now();
-  if (now < Math.max(start, Date.parse(window.opened_at))) return `<p class="muted">${msg("buyerorder.notstarted")}</p>`;
-  const elapsed = Math.max(0, Math.min(now,end) - Math.max(start,Date.parse(window.opened_at)));
-  const hours = ms => decimal(Math.floor(ms / 36000) / 100);
-  const percent = Math.round(1000 * elapsed / (end - start)) / 10;
-  const duration = {elapsed:hours(elapsed), total:hours(end-start)};
-  return `<div class="service-progress" data-window>
-    <span>${compact ? msg("buyerorder.ran",duration) : msg("buyerorder.elapsed")}</span>
-    <strong>${compact ? "" : msg("buyerorder.run",duration) + " · "}${decimal(percent)}%</strong>
-    <progress value="${percent}" max="100" aria-label="${msg("buyerorder.elapsed")}"></progress>
-  </div>`;
+function servicePeriod(times) {
+  if (!times) return "";
+  return `<span>${msg("buyerorder.period")} · ${date(times.start)} – ${date(times.end)}</span>`;
 }
 
-function servicePeriod(order, window) {
-  const period = order.snapshot.compute_schedule ?? window;
-  if (!period) return "";
-  return `<span>${msg("buyerorder.period")} · ${date(period.starts_at)} – ${date(period.ends_at)}</span>`;
+function compactPeriod(times) {
+  if (!times) return "";
+  const day = value => new Date(value).toISOString().slice(0, 10);
+  const start = day(times.start), end = day(times.end);
+  const from = start.slice(0, 4) === end.slice(0, 4) ? 5 : 0;
+  const label = iso => iso.slice(from).replaceAll("-", ".");
+  return `<p title="${date(times.start)} – ${date(times.end)}">${label(start)} – ${label(end)} UTC</p>`;
 }
 
-function purchaseCard(order, escape, running) {
+function purchaseCard(order, escape, now) {
   const info = order.snapshot;
   const link = "#orders/" + encodeURIComponent(order.id);
   const region = info.specification?.physical_region || info.service_region;
   const period = info.compute_schedule ?? order.service_window;
-  const expired = hasExpiredHold(order);
+  const times = serviceTimes(order);
+  const expired = hasExpiredHold(order, now);
   const active = order.state === "FULFILLING";
   const payment = order.state === "PAYMENT_PENDING";
   const contract = order.state === "CONTRACT_PENDING";
   const completed = order.state === "COMPLETED";
-  const badge = running ? msg("purchase.live") : expired ? msg("event.expired_reservation") : orderStatus(order);
   let action = msg("buyerorder.manage"), target = "manage", detail = "";
   if (active) {
     target = "overview";
-    action = msg("buyerorder.running");
+    if (servicePhase(order,times,now) === "running") action = msg("buyerorder.running");
     if (order.market === "TOKEN_API") {
       detail = `<div class="service-progress" data-quota>${msg("common.loading")}</div>`;
     } else {
-      if (period) {
-        const day = value => new Date(value).toISOString().slice(0,10);
-        const start = day(period.starts_at), end = day(period.ends_at);
-        const from = start.slice(0,4) === end.slice(0,4) ? 5 : 0;
-        detail = `<p title="${date(period.starts_at)} – ${date(period.ends_at)}">${start.slice(from).replaceAll("-",".")} – ${end.slice(from).replaceAll("-",".")} UTC</p>`;
-      }
-      detail += serviceProgress(order, order.service_window, true);
+      detail = compactPeriod(times) + serviceProgress(order, times, true, now);
     }
   } else if (payment || contract) {
     target = "overview";
     action = contract && !expired ? msg("purchase.contract") : msg("buyerorder.verification");
-    if (period) {
-      const hours = (Date.parse(period.ends_at) - Date.parse(period.starts_at)) / 3600000;
+    if (times) {
+      const hours = (times.end - times.start) / hourMs;
       detail = `<p>${msg("unit.gpu_count",{count:period.gpu_count})} × ${msg("purchase.hours",{hours:decimal(hours)})}</p>`;
     }
     if (expired) {
@@ -92,12 +76,12 @@ function purchaseCard(order, escape, running) {
     action = msg("order.bill");
     target = "bill";
   }
-  const total = order.currency === "USD" ? "$" + decimal(order.amount) : amount(order.amount,order.currency);
+  const total = amount(order.amount, order.currency);
   return `<article class="record purchase-card" data-order-id="${escape(order.id)}" data-stage="${escape(order.state)}">
     <div class="purchase-picture">${marketIcon(order.market)}</div>
     <div class="purchase-item">
       <header><h2><a href="${link}" title="${msg("monitor.details")}">${escape(info.name)}${period ? ` × ${decimal(period.gpu_count)}` : ""}</a></h2>
-        <span class="purchase-badge" data-order-status data-state="${expired ? "EXPIRED" : escape(order.state)}">${badge}</span></header>
+        ${orderBadge(order, escape, now)}</header>
       <p><span title="${escape(order.id)}">${escape(short(order.id))}</span><span class="sr-only">${escape(order.id)}</span>
         / ${escape(info.supplier_organization_name) || msg("common.not_provided")}${region && !completed ? ` / ${escape(region)}` : ""}</p>
       ${detail}
@@ -108,34 +92,14 @@ function purchaseCard(order, escape, running) {
   </article>`;
 }
 
-function buyerResources(order, provision, escape) {
-  const spec = order.snapshot.specification;
-  const entries = [
-    [msg("product.gpu_model"),escape(spec?.gpu_model) || "—"],
-    [msg("product.physical_region"),escape(spec?.physical_region) || msg("buyer.confirm_region")],
-    [msg("order.instance"),escape(provision?.instance_reference) || "—"],
-    [msg("buyerorder.gpu"),provision?.opened_at ? decimal(provision.gpu_count) : "—"],
-    [msg("order.provisioned"),date(provision?.opened_at)],
-  ];
-  const telemetry = [msg("buyerorder.util"),msg("buyerorder.online"),msg("buyerorder.hours"),msg("buyerorder.network")];
-  return `<section class="record buyer-resources" data-resources>
-    <h2>${msg("buyerorder.resources")}</h2>
-    ${servicePeriod(order,provision)}
-    ${serviceProgress(order,provision)}
-    <dl>${entries.map(([key,value]) => `<div><dt>${key}</dt><dd>${value}</dd></div>`).join("")}</dl>
-    <dl data-telemetry>${telemetry.map(key => `<div><dt>${key}</dt><dd>${msg("buyer.nodata")}</dd></div>`).join("")}</dl>
-    <small>${msg("buyerorder.missing")} ${msg("buyerorder.note")}</small>
-  </section>`;
-}
-
 export async function renderOrders(ctx, id, target) {
   if (ctx.role === "buyer") {
     const saved = ctx.supplierView.purchases ??= {offset:0};
     if (!id) return purchaseList(ctx, ctx.mount(), saved, purchaseCard);
-    if (target === "overview") {
-      const { panel } = ctx.mount({title: msg("nav.purchases"), back: "#orders", backLabel: msg("order.back")});
-      return purchaseBoard(ctx, panel, saved, id, renderOrder);
-    }
+    const order = await readOrder(ctx, id);
+    if (!ctx.current()) return;
+    const { panel } = ctx.mount({title: msg("nav.purchases"), back: "#orders", backLabel: msg("order.back")});
+    return purchaseBoard(ctx, panel, saved, order, target, renderOrder);
   }
   if (id) return renderOrder(ctx, id, target);
   if (ctx.role === "operator") ctx.opsState.fromCase = null;
@@ -154,7 +118,7 @@ export async function renderOrders(ctx, id, target) {
   const path = supplier ? `/organizations/${encodeURIComponent(ctx.organizationId)}/supplier-orders` : "/orders";
   const select = panel.querySelector("select");
   select.value = query.state ?? "";
-  const watchHolds = watchOrderHolds(ctx, panel);
+  const watchCards = watchOrderCards(ctx, panel);
   const empty = () => query.state
     ? `${msg("order.empty_filtered", { state: status(query.state) })} <button class="secondary" type="button" data-reset-orders>${msg("market.reset")}</button>`
     : ctx.isPersonal ? msg("order.empty_personal") : msg("order.empty_company");
@@ -164,13 +128,13 @@ export async function renderOrders(ctx, id, target) {
     const info = order.snapshot;
     return `<article class="record" data-order-id="${ctx.escape(order.id)}">
       <h2>${ctx.escape(info.name)}</h2>
-      <p><span data-order-status>${ctx.escape(orderStatus(order))}</span> · ${ctx.escape(amount(order.amount, order.currency))}</p>
+      <p>${orderBadge(order, ctx.escape)} · ${ctx.escape(amount(order.amount, order.currency))}</p>
       ${reservationWarning(order)}
       ${buyerName(info) ? `<p class="muted">${msg("rfq.buyer", { name: buyerName(info) })}</p>` : ""}
       <p class="muted">${short(order.id)} · ${date(order.created_at)}</p>
       <div class="actions"><a class="secondary" href="#orders/${encodeURIComponent(order.id)}">${msg("quote.order")}</a>
       </div></article>`;
-  }, empty(), watchHolds, background);
+  }, empty(), watchCards, background);
   const filter = (value) => {
     query.offset = 0;
     query.state = value || undefined;
@@ -278,6 +242,28 @@ async function readModelStream(response, append) {
   }
 }
 
+// Running compute orders can start an independent RFQ. Only the normal RFQ form submits it.
+function openRenewal(ctx, order, provision) {
+  if (ctx.purchaseBlocked) return ctx.showPurchaseIssue(ctx.purchaseBlocked, msg("renewal.unavailable"));
+  const times = serviceTimes(order, provision);
+  if (servicePhase(order,times) !== "running") return ctx.showPurchaseIssue(msg("purchase.changed"));
+  const info = order.snapshot;
+  const schedule = info.compute_schedule;
+  const query = {
+    required_deployment_country: info.required_deployment_country,
+    renewal: { unit: info.unit, quantity: info.quantity, supplier: order.supplier_id, gpu_model: info.specification?.gpu_model },
+  };
+  if (info.unit === "GPU_HOUR") {
+    query.gpu_count = schedule?.gpu_count ?? provision.gpu_count;
+    query.duration_hours = schedule?.duration_hours ?? (times.end - times.start) / hourMs;
+    // datetime-local has minute precision. Never round into the existing service period.
+    query.starts_at = new Date(Math.ceil(times.end / 60000) * 60000).toISOString();
+  }
+  ctx.marketSearch.returnTo = "orders/" + encodeURIComponent(order.id);
+  ctx.marketSearch.conditions = { ids: [info.product_id], query };
+  ctx.route("product/" + encodeURIComponent(info.product_id) + "/quote");
+}
+
 function mountOrder(ctx, order) {
   const title = order.state === "CONTRACT_PENDING" ? msg("order.contract_title")
     : order.state === "PAYMENT_PENDING" ? msg("order.payment_title")
@@ -287,34 +273,36 @@ function mountOrder(ctx, order) {
   return ctx.mount({ loading: true, title, back: "#orders", backLabel: msg("order.back") });
 }
 
-async function maybe(ctx, path) {
-  try {
-    return await ctx.api(path);
-  } catch (e) {
-    if (e.status !== 404) throw e;
-    return null;
-  }
-}
-
 async function orderHistory(ctx, path, buyer) {
   const history = [];
   while (ctx.current()) {
     const page = await ctx.api(ctx.scoped(`${path}/timeline`, {
       limit: 100, after_id: history.at(-1)?.id, include_receipts: buyer || undefined,
     }));
+    let previous = history.at(-1)?.id ?? 0;
+    if (!Array.isArray(page) || page.length > 100) throw new Error(msg("order.inconsistent"));
+    for (const event of page) {
+      if (!Number.isSafeInteger(event?.id) || event.id <= previous) throw new Error(msg("order.inconsistent"));
+      previous = event.id;
+    }
     history.push(...page);
     if (page.length < 100) break;
   }
   return history;
 }
 
+async function readOrder(ctx, id) {
+  const order = await ctx.api(ctx.scoped(`/orders/${encodeURIComponent(id)}`));
+  if (order?.id !== id || !currentOrder(ctx, order)) throw Object.assign(new Error(msg("order.denied")), { status: 404 });
+  checkOrderStatement(order);
+  return order;
+}
+
 async function renderOrder(ctx, id, target, slot) {
   const orderPath = `/orders/${encodeURIComponent(id)}`;
   const computePath = `/compute/orders/${encodeURIComponent(id)}`;
-  const order = await ctx.api(ctx.scoped(orderPath));
-  if (order.id !== id || !currentOrder(ctx, order)) throw Object.assign(new Error(msg("order.denied")), { status: 404 });
+  const order = slot?.initial ?? await readOrder(ctx, id);
   if (!ctx.current()) return;
-  if (slot && slot.item.state !== order.state) throw Object.assign(new Error(msg("purchase.changed")), { status: 409 });
   const { panel } = slot ?? mountOrder(ctx, order);
   const { escape } = ctx;
   const platform = ctx.role === "operator";
@@ -324,19 +312,6 @@ async function renderOrder(ctx, id, target, slot) {
   const supplier = ctx.role === "supplier" && ctx.organizationId === order.supplier_organization_id;
   const finance = ctx.role === "finance" && ctx.organizationId === order.buyer_organization_id;
   const compute = order.market === "COMPUTE";
-  if (slot?.kind === "running") {
-    const provision = compute ? await maybe(ctx, ctx.scoped(`${computePath}/provisioning`)) : null;
-    const metrics = compute ? null : await ctx.api(ctx.scoped("/usage/summary", { order_id: id }));
-    if (!ctx.current()) return;
-    if (provision?.opened_at) {
-      const period = order.snapshot.compute_schedule ?? provision;
-      const start = Math.max(Date.parse(period.starts_at), Date.parse(provision.opened_at));
-      slot.watch([start, Date.parse(period.ends_at)].filter(t => t > Date.now()), slot.reload);
-    }
-    markup(panel, purchaseSummary(ctx, order, provision, servicePeriod(order, provision))
-      + runningResources(ctx, order, provision, metrics, serviceProgress(order, provision)));
-    return;
-  }
   const scheduledCompute = compute && Boolean(order.snapshot.compute_schedule || order.compute_reservation);
   const capacityReview = order.compute_capacity_review;
   const tokenOrder = order.market === "TOKEN_API";
@@ -350,16 +325,20 @@ async function renderOrder(ctx, id, target, slot) {
   const usagePath = platform ? "/admin/token/usage" : "/usage/records";
   const usePath = ctx.scoped(usagePath, { order_id: order.id, limit: 200 });
   const mayReadPayment = platform || buyer || finance;
-  const [files, timeline, reservation, provision, receipts, usage] = await Promise.all([
+  const [files, timeline, reservation, provision, receipts, usage, metering] = await Promise.all([
     orderPages(ctx, `${orderPath}/attachments`),
     orderHistory(ctx, orderPath, buyer),
-    compute && order.compute_reservation ? maybe(ctx, `${computePath}/reservation`) : null,
+    compute && order.compute_reservation ? ctx.api(`${computePath}/reservation`) : null,
     compute && !["CONTRACT_PENDING", "PAYMENT_PENDING", "PAID"].includes(order.state)
-      ? maybe(ctx, `${computePath}/provisioning`) : null,
+      ? ctx.api(`${computePath}/provisioning?allow_unprovisioned=true`) : null,
     mayReadPayment ? ctx.api(ctx.scoped(`${orderPath}/payment-receipts`, { limit: 50 })) : [],
     tokenOrder ? ctx.api(usePath) : [],
+    tokenOrder && buyer ? readOrderUsage(ctx, id) : null,
   ]);
   if (!ctx.current()) return;
+  if ([reservation, provision, ...receipts, ...files, ...usage].some(row => row?.order_id != null && row.order_id !== id)) {
+    throw new Error(msg("order.inconsistent"));
+  }
   const attachments = files.filter(({kind}) => verifyFunds || (kind !== "BANK_CREDIT" &&
     (mayReadPayment || !["PAYMENT", "REFUND"].includes(kind))));
   const activeReceipt = receipts.find((receipt) => receipt.state === "PENDING");
@@ -370,14 +349,24 @@ async function renderOrder(ctx, id, target, slot) {
   const refreshImageBill = async () => {
     const details = panel.querySelector("[data-image-statement]");
     if (!details) return;
-    const fresh = await ctx.api(ctx.scoped(orderPath)).catch(() => null);
+    const fresh = await readOrder(ctx, id).catch(() => null);
     if (ctx.current() && fresh?.statement?.billed_images != null) markup(details, imageBillDetails(fresh.statement));
   };
+  let usageVersion = 0;
   const updateUsage = (entry) => {
+    if (entry.order_id !== order.id || !ctx.current()) return;
     const index = usage.findIndex((item) => item.id === entry.id);
     if (index === -1) usage.push(entry);
     else usage[index] = entry;
     markup(panel.querySelector("[data-model-usage]"), usageRows(usage, escape, operator));
+    if (metering) {
+      const version = ++usageVersion;
+      readOrderUsage(ctx, id).then(summary => {
+        if (ctx.current() && version === usageVersion) markup(panel.querySelector("[data-meter]"), modelUsage(ctx, order, summary));
+      }).catch(error => {
+        if (ctx.current() && version === usageVersion) setText(panel.querySelector("[data-meter]"), errorText(error));
+      });
+    }
     updateGuide();
   };
   const approvedRefund = order.refunds.some((refund) => refund.state === "APPROVED");
@@ -387,11 +376,8 @@ async function renderOrder(ctx, id, target, slot) {
   const unsettledUsage = usage.some((entry) => ["REVIEW_REQUIRED", "PENDING"].includes(entry.status));
   const rejectedReceipt = receipts.find((receipt) => receipt.state === "REJECTED");
   // The second read can cross the hold deadline after the order summary was fetched.
-  const summaryOrder = reservation ? { ...order, compute_reservation: reservation } : order;
+  const summaryOrder = { ...order, compute_reservation: reservation ?? order.compute_reservation, service_window: provision };
   let reservationExpired = hasExpiredHold(summaryOrder);
-  const summaryText = () => sideNames[ctx.role]
-    ? msg("order.role_summary", { role: sideNames[ctx.role], id: short(order.id), state: orderStatus(summaryOrder) })
-    : msg("order.summary", { id: short(order.id), detail: orderStatus(summaryOrder) });
   const paymentInstructions = !reservationExpired && mayReadPayment && contractConfirmed && !capacityReview && (!scheduledCompute ||
     (reservation && !["EXPIRED", "RELEASED"].includes(reservation.status))) ? contract.payment_instructions : null;
   const contractFile = contract && attachments.find((attachment) => attachment.reference === contract.evidence_ref);
@@ -404,8 +390,9 @@ async function renderOrder(ctx, id, target, slot) {
   const change = (path, body, message) => async (fields, el) => {
     const value = typeof body === "function" ? await body(fields, el) : body;
     await post(path, value);
+    if (!ctx.current()) return;
     ctx.notify(message);
-    return ctx.refresh();
+    return slot ? slot.reload() : ctx.refresh();
   };
   const staged = new WeakMap();
   const upload = async (fields, el, kind) => {
@@ -419,7 +406,7 @@ async function renderOrder(ctx, id, target, slot) {
   const downloadButtons = [];
   const download = (path, name, label) => {
     const index = downloadButtons.push(() => ctx.download(path, name)) - 1;
-    return `<button type="button" class="secondary" data-order-download="${index}">${escape(label)}</button>`;
+    return `<button type="button" class="secondary" data-order-download="${index}">${glyph("download")}${escape(label)}</button>`;
   };
   const downloadAttachment = (attachment, label) => download(ctx.scoped(`${orderPath}/attachments/${encodeURIComponent(attachment.id)}`), attachment.filename, label);
 
@@ -446,9 +433,8 @@ async function renderOrder(ctx, id, target, slot) {
     }
   }
   const deadline = holdDeadline(summaryOrder);
-  if (!slot && (reservationExpired || Number.isFinite(deadline))) {
-    actions += `<p class="notice" role="status" data-hold-expired${reservationExpired ? "" : " hidden"}>${msg("payment.expired", { note: contractConfirmed ? msg("payment.paid_hint") : msg("payment.check_window") })}</p>`;
-    if (operator && reservationExpired) actions += form("", msg("payment.update"), change(`${computePath}/reservation`, undefined, msg("payment.updated")));
+  if (operator && reservationExpired) {
+    actions += form("", msg("payment.update"), change(`${computePath}/reservation`, undefined, msg("payment.updated")));
   }
   if (order.state === "PAYMENT_PENDING") {
     if (rejectedReceipt && !awaitingCredit) {
@@ -472,15 +458,14 @@ async function renderOrder(ctx, id, target, slot) {
       actions += form(textarea("note", msg("payment.return_reason")), msg("payment.return"), change(reviewPath,
         (fields) => ({ decision: "REJECT", note: fields.note }), msg("payment.returned_status")), "secondary");
     } else if (awaitingCredit) {
-      actions += `<p class="muted" data-credit-pending>${reservationExpired && !slot ? msg("payment.capacity_submitted") : msg("payment.submitted")}</p>`;
+      actions += `<p class="muted" data-credit-pending>${reservationExpired ? msg("payment.capacity_submitted") : msg("payment.submitted")}</p>`;
     } else if ((buyer || finance) && contractConfirmed && (paymentInstructions || scheduledCompute)) {
       actions += paymentInstructions ? `<p data-payment-instructions>${msg("payment.instructions")}</p>
         <dl data-payment-instructions>${pair(msg("payment.due"), amount(order.amount, order.currency), escape)}
         ${pair(msg("contract.instructions"), paymentInstructions, escape)}</dl>` :
-        slot && reservationExpired ? "" : `<p class="muted">${msg("payment.closed")}</p>`;
+        reservationExpired ? "" : `<p class="muted">${msg("payment.closed")}</p>`;
       const file = fileField(msg("attachment.receipt"));
-      const fields = slot ? receiptFields(file) : input("channel", msg("payment.channel"), "required maxlength=160")
-        + input("external_reference", msg("payment.transaction_id"), "required maxlength=160") + file;
+      const fields = receiptFields(file);
       actions += form(fields,
         paymentInstructions ? msg("payment.submit") : msg("payment.submit_paid"), change(`${orderPath}/payment-receipts`, async (fields, el) => ({
           channel: fields.channel_name ?? fields.channel, external_reference: fields.external_reference, amount: order.amount,
@@ -720,7 +705,7 @@ async function renderOrder(ctx, id, target, slot) {
           }
         });
     }
-    if ((supplier || operator) && (compute ? provision : !unsettledUsage && usage.some((event) => event.status === "RECORDED"))) {
+    if ((supplier || operator) && (compute ? provision?.opened_at : !unsettledUsage && usage.some((event) => event.status === "RECORDED"))) {
       actions += form(textarea("summary", msg("delivery.notes")) + fileField(msg("delivery.optional"), false) + input("evidence_ref", msg("delivery.reference"), "maxlength=500"),
         msg("delivery.submit"), change(`${orderPath}/delivery-evidences`, async (fields, el) => {
           const evidence = fields.file?.size ? (await upload(fields, el, "DELIVERY")).reference : fields.evidence_ref.trim();
@@ -729,7 +714,7 @@ async function renderOrder(ctx, id, target, slot) {
         }, msg("delivery.submitted")));
     }
     if (!actions && compute) {
-      actions = provision ? `<p class="muted">${msg("delivery.provisioned")}</p>`
+      actions = provision?.opened_at ? `<p class="muted">${msg("delivery.provisioned")}</p>`
         : `<p class="muted">${msg("delivery.waiting")}</p>`;
     } else if (!actions && tokenOrder && unsettledUsage) {
       actions = `<p class="muted">${msg("delivery.usage")}</p>`;
@@ -877,30 +862,29 @@ async function renderOrder(ctx, id, target, slot) {
     details.push([msg("product.gpu_model"), modelSpec.gpu_model], [msg("product.physical_region"), modelSpec.physical_region],
       [msg("product.region"), order.snapshot.service_region]);
   }
-  if (slot && compute) {
-    details.push([msg("order.instance"), provision?.instance_reference], [msg("buyerorder.gpu"), provision?.opened_at ? decimal(provision.gpu_count) : "—"],
-      [msg("order.provisioned"), date(provision?.opened_at)]);
-  }
   if (order.snapshot.terms) details.push([msg("order.terms"), order.snapshot.terms]);
   if (reservation) {
     details.push([msg("order.reservation_status"), reservationLabels[reservation.status], "hold"],
       [msg("order.reserved"), msg("order.schedule", { count: reservation.gpu_count, start: date(reservation.starts_at), end: date(reservation.ends_at) })]);
     if (["HELD", "EXPIRED"].includes(reservation.status)) details.push([msg("order.expires"), date(reservation.expires_at)]);
   }
-  if (provision) details.push([msg("order.instance"), provision.instance_reference], [msg("order.provisioned"), date(provision.opened_at)], [msg("provisioning.lead"), provision.delivery_owner]);
   if (contract) {
-    details.push([msg("contract.version"), contract.version]);
-    if (order.state !== "CONTRACT_PENDING" || slot) details.push([msg("contract.buyer"), confirmation(contract.buyer_confirmed_at)], [msg("contract.supplier"), confirmation(contract.supplier_confirmed_at)]);
+    details.push([msg("contract.version"), contract.version, "verification"],
+      [msg("contract.buyer"), confirmation(contract.buyer_confirmed_at), "verification"],
+      [msg("contract.supplier"), confirmation(contract.supplier_confirmed_at), "verification"]);
     if (paymentInstructions && (platform || ((buyer || finance) && (activeReceipt || order.payment)))) {
       details.push([msg("contract.instructions"), paymentInstructions, "instructions"]);
     }
   }
-  if (order.payment) details.push([msg("order.verified_at"), date(order.payment.verified_at)], [msg("order.credited_at"), date(order.payment.bank_credited_at)]);
-  const orderFacts = () => details.map(([key, value, kind]) => {
+  if (order.payment) details.push([msg("order.verified_at"), date(order.payment.verified_at), "verification"],
+    [msg("order.credited_at"), date(order.payment.bank_credited_at), "verification"]);
+  const orderFacts = (rows = details) => rows.map(([key, value, kind]) => {
     if (reservationExpired && kind === "instructions") return "";
     return pair(key, reservationExpired && kind === "hold" ? reservationLabels.EXPIRED : value, escape);
   }).join("");
-  const actionTitle = order.state === "PAYMENT_PENDING" ? mayReadPayment ? msg("order.receipts") : msg("order.payment_status") : msg("order.next");
+  const verified = buyer && order.state === "PAID";
+  const actionTitle = order.state === "PAYMENT_PENDING" ? msg(mayReadPayment ? "order.receipts" : "order.payment_status")
+    : msg(verified ? "order.payment_title" : "order.next");
   const nextStep = () => {
     const state = order.state;
     const issues = [];
@@ -908,7 +892,7 @@ async function renderOrder(ctx, id, target, slot) {
     if (approvedRefund) issues.push(msg("order.guide.approved_refund"));
     else if (pendingRefund) issues.push(msg("order.guide.pending_refund"));
     if (order.refunds.some((item) => item.capacity_review === "PENDING")) issues.push(msg("order.guide.capacity_refund"));
-    if (issues.length) return [issues.join(""), "support"];
+    if (issues.length) return [issues.join(" "), "support"];
     if (state === "CANCELLED" || state === "COMPLETED") {
       return [bill.payment_status === "PARTIALLY_REFUNDED" ? msg("order.guide.partial") : msg("order.guide.closed"), "bill"];
     }
@@ -932,7 +916,7 @@ async function renderOrder(ctx, id, target, slot) {
     if (missingCredit) return [msg("order.guide.missing_credit"), "bill"];
     if (state === "PAID") return [msg("order.guide.verified"), operator ? "actions" : "history"];
     if (state === "FULFILLING") {
-      if (compute && !provision) return [msg("order.guide.provisioning"), operator ? "actions" : "history"];
+      if (compute && !provision?.opened_at) return [msg("order.guide.provisioning"), operator ? "actions" : "history"];
       if (tokenOrder) {
         if (usage.some((item) => item.status === "REVIEW_REQUIRED")) return [msg("order.guide.usage"), "usage"];
         if (usage.some((item) => item.status === "PENDING")) return [msg("order.guide.running"), "usage"];
@@ -950,81 +934,115 @@ async function renderOrder(ctx, id, target, slot) {
 
   const statement = `<section class="record stack purchase-statement"><h2 data-step="bill" tabindex="-1">${supplier ? msg("nav.sales_billing") : msg("billing.statement")}</h2><dl>
       ${bill.buyer_title ? pair(msg("billing.buyer"), buyerName(order.snapshot) ?? bill.buyer_title, escape) : ""}
-      ${pair(supplier ? msg("billing.total") : msg("billing.due"), amount(bill.amount, bill.currency), escape)}${pair(msg("resource.verified"), amount(bill.verified_paid, bill.currency), escape)}
-      ${pair(msg("fleet.unverified"), amount(bill.pending_verification, bill.currency), escape)}
-      ${pair(msg("payment.status.refunded"), amount(bill.verified_refunded, bill.currency), escape)}${pair(msg("billing.payment_status"), status(bill.payment_status), escape)}</dl>
-      ${(!ctx.mobile || supplier || slot) && bill.billed_images != null ? `<dl data-image-statement>${imageBillDetails(bill)}</dl>` : ""}
+      ${statementFields(bill, escape, supplier)}</dl>
+      ${bill.billed_images != null ? `<dl data-image-statement>${imageBillDetails(bill)}</dl>` : ""}
       ${download(ctx.scoped(`${orderPath}/statement.csv`), `aix-statement-${order.id}.csv`, msg("billing.download"))}</section>`;
   const fileList = attachments.length ? `${attachments.map((item) => `<div class="attachment-row">
       <div><strong>${escape(labelRef(item.kind))}</strong><span>${escape(item.filename)}</span></div>
       ${downloadAttachment(item, provision?.opening_attachment_id === item.id ? msg("order.download_proof") : msg("order.download_file", { name: labelRef(item.kind) }))}</div>`).join("")}` : "";
-  const history = timeline.length ? `<ol class="event-timeline">${timeline.map((event, index) => {
-        const note = event.action === "order.delivered" ? event.details?.summary :
-          event.action === "COMPUTE_CAPACITY_REVIEW" ? capacityReviewReasons[event.details?.reason] : null;
-        const org = event.details?.organization_id;
-        const party = event.action === "contract.confirmed" && org && (
-          org === order.buyer_organization_id ? msg("event.buyer_confirmed")
-            : org === order.supplier_organization_id ? msg("event.supplier_confirmed") : null);
-        const review = event.action === "payment_receipt.reviewed" && (event.details?.state === "REJECTED"
-          ? msg("payment.returned_status") : msg("purchase.approved"));
-        const rejected = event.action === "refund.reviewed" && event.details?.state === "REJECTED";
-        const title = rejected ? msg("purchase.refund_rejected") : party || review || timelineLabels[event.action] || event.action;
-        return `<li data-event-id="${event.id}"><div class="event-heading"><strong>${escape(title)}${event.details?.to_state === "CANCELLED" ? ` · ${msg("event.canceled")}` : ""}</strong>
-          ${index === timeline.length - 1 ? `<small>${msg("progress.latest")}</small>` : ""}</div>
-          <time datetime="${escape(event.created_at)}">${date(event.created_at)}</time>
-          ${note ? `<p>${escape(note)}</p>` : ""}</li>`;
-      }).join("")}</ol>` : `<p class="muted">${msg("monitor.no_activity")}</p>`;
-  if (slot) {
-    const facts = `<dl data-order-facts>${orderFacts()}</dl>${quoteBreakdown(order.snapshot, order.quote_id, escape)}
-      ${compute ? `<p class="muted">${msg("buyerorder.missing")}</p>` : ""}`;
-    markup(panel, `${purchaseSummary(ctx, summaryOrder, provision, servicePeriod(order, reservation))}
-      <p class="purchase-warning" role="status" data-hold-expired${reservationExpired ? "" : " hidden"}>
-        ${msg("payment.expired", { note: awaitingCredit ? msg("payment.capacity_submitted") : contractConfirmed ? msg("payment.paid_hint") : msg("payment.check_window") })}</p>
-      <div class="purchase-columns"><section class="record stack purchase-payment">
-        <h2 data-step="actions" tabindex="-1">${actionTitle}</h2>${actions}</section>${statement}</div>
-      ${purchaseFacts(ctx, order, reservation, contractFile, downloadAttachment, facts, fileList, history)}`);
-    bindPurchaseFacts(panel);
-  } else markup(panel, `<div class="stack order-detail">
-    <nav class="actions" aria-label="${msg("order.navigation")}">${buyer ? purchaseFilter : ""}${ctx.role === "finance" || ctx.duty === "finance" ? "" :
-      `<a href="#rfqs/${encodeURIComponent(order.rfq_id)}">${msg("order.related")}</a>`}
-      ${supplier ? `<a class="secondary inspect-order" href="#monitor/${encodeURIComponent(order.id)}">${msg("monitor.inspect")}</a>` : ""}
-      <button type="button" class="secondary" data-order-refresh>${msg("order.refresh")}</button></nav>
-    <section class="record order-summary"><h2>${escape(order.snapshot.name)}</h2>
-      ${buyer ? `<p class="muted">${msg("order.id")} · ${escape(order.id)}</p>
-        <p>${msg("buyerorder.supplier")} · ${escape(order.snapshot.supplier_organization_name) || msg("common.not_provided")}</p>` : ""}
-      <p class="order-total">${msg("billing.total")} <strong>${escape(amount(order.amount, order.currency))}</strong></p>
-      <p data-order-status>${summaryText()}</p>
-      ${order.snapshot.buyer_organization_name ? `<p data-procurement-subject>${msg("rfq.buyer", { name: buyerName(order.snapshot) })}</p>` : ""}
-      ${contractFile ? downloadAttachment(contractFile, msg("order.download_contract")) : ""}</section>
-    ${orderSteps(order)}
-    ${buyer && compute ? buyerResources(order,provision,escape) : ""}
-    <div class="order-guide"><p aria-live="polite"></p><button type="button" class="secondary"></button></div>
-    ${actions ? `<section class="record stack"><h2 data-step="actions" tabindex="-1">${actionTitle}</h2>${actions}</section>` : ""}
-    <section class="record"><h2>${msg("order.info")}</h2><dl data-order-facts>${orderFacts()}</dl>
-      ${quoteBreakdown(order.snapshot, order.quote_id, escape)}</section>
-    ${statement}
-    ${fileList ? `<section class="record stack"><h2>${msg("order.attachments")}</h2>${fileList}</section>` : ""}
-    ${tokenOrder ? `<section class="record stack"><h2 data-step="usage" tabindex="-1">${msg("usage.title")}</h2>
-      <p class="muted">${msg("usage.per_request", { note: imageOrder && !ctx.mobile ? msg("usage.image_summary") : msg("usage.summary") })}</p>
-      <ul data-model-usage>${usageRows(usage, escape, operator)}</ul>${reconcile}</section>` : ""}
-    ${afterSale.length ? `<details class="record"><summary data-step="support">${msg("order.after_sales")}</summary><div class="stack">${afterSale.join("")}</div></details>` : ""}
-    <details class="record"><summary data-step="history">${msg("order.progress")}</summary>
-      ${history}
-    </details>
+  const events = timeline.map(event => {
+    const note = event.action === "order.delivered" ? event.details?.summary :
+      event.action === "COMPUTE_CAPACITY_REVIEW" ? capacityReviewReasons[event.details?.reason] : null;
+    const org = event.details?.organization_id;
+    const party = event.action === "contract.confirmed" && org && (
+      org === order.buyer_organization_id ? msg("event.buyer_confirmed")
+        : org === order.supplier_organization_id ? msg("event.supplier_confirmed") : null);
+    const review = event.action === "payment_receipt.reviewed" && (event.details?.state === "REJECTED"
+      ? msg("payment.returned_status") : msg("purchase.approved"));
+    const rejected = event.action === "refund.reviewed" && event.details?.state === "REJECTED";
+    const title = rejected ? msg("purchase.refund_rejected") : party || review || timelineLabels[event.action] || event.action;
+    return { event, note, title: escape(title) + (event.details?.to_state === "CANCELLED" ? ` · ${msg("event.canceled")}` : "") };
+  });
+  const none = `<p class="muted">${msg("monitor.no_activity")}</p>`;
+  const history = events.length ? `<ol class="event-timeline">${events.map(({event, note, title}, index) => `
+      <li data-event-id="${escape(event.id)}"><div class="event-heading"><strong>${title}</strong>
+        ${index === events.length - 1 ? `<small>${msg("progress.latest")}</small>` : ""}</div>
+        <time datetime="${escape(event.created_at)}">${date(event.created_at)}</time>
+        ${note ? `<p>${escape(note)}</p>` : ""}</li>`).join("")}</ol>` : none;
+  const operations = events.length ? `<ol class="order-log">${events.slice().reverse().map(({event,title}) => `
+      <li><strong>${title}</strong><time>${date(event.created_at)}</time>
+        <small>${msg("order.operation_ref", {id:event.id})}${event.request_id ? ` · ${escape(event.request_id)}` : ""}</small></li>`).join("")}</ol>` : none;
+  const times = serviceTimes(order, provision);
+  const facts = `<dl data-order-facts>${orderFacts()}</dl>${quoteBreakdown(order.snapshot, order.quote_id, escape)}`;
+  const navigation = slot ? "" : `<nav class="actions" aria-label="${msg("order.navigation")}">
+    ${ctx.role === "finance" || ctx.duty === "finance" ? "" : `<a href="#rfqs/${encodeURIComponent(order.rfq_id)}">${msg("order.related")}</a>`}
+    ${supplier ? `<a class="secondary inspect-order" href="#monitor/${encodeURIComponent(order.id)}">${msg("monitor.inspect")}</a>` : ""}
+    <button type="button" class="secondary" data-order-refresh>${msg("order.refresh")}</button></nav>`;
+  const paymentFirst = ["CONTRACT_PENDING", "PAYMENT_PENDING"].includes(order.state);
+  const supportInCard = buyer && compute && !paymentFirst;
+  const contact = buyer ? `<a class="${supportInCard ? "primary" : "secondary"}" data-contact-support href="#messages/${encodeURIComponent(order.rfq_id)}"
+    title="${msg("renewal.recipient")}">${msg("renewal.contact")}</a>` : "";
+  const actionPanel = `<section class="record stack purchase-payment">
+    <h2 data-step="actions" tabindex="-1">${actionTitle}</h2>
+    ${actions || `<p class="muted">${msg("order.no_action")}</p>`}
+    ${verified ? `<dl data-verification>${orderFacts(details.filter(([, , kind]) => kind === "verification"))}</dl>` : ""}</section>`;
+  const renderResources = () => computeResources(ctx, order, provision, supportInCard ? contact : "");
+  const resources = compute ? `<div data-compute>${renderResources()}</div>`
+    : metering ? `<div data-meter>${modelUsage(ctx, order, metering)}</div>` : "";
+  const transaction = `<div class="purchase-columns">${actionPanel}${statement}</div>`;
+  const runFacts = compute
+    ? pair(msg("order.instance"), provision?.instance_reference, escape)
+      + pair(msg("buyerorder.gpu"), provision?.opened_at ? decimal(provision.gpu_count) : "—", escape)
+      + pair(msg("order.provisioned"), date(provision?.opened_at), escape)
+      + pair(msg("provisioning.lead"), provision?.delivery_owner, escape)
+    : pair(msg("order.unit"), usageUnits[order.snapshot.unit] ?? order.snapshot.unit, escape)
+      + pair(msg("purchase.quota"), order.snapshot.quantity, escape);
+  const guide = `<div class="order-guide"><p aria-live="polite"></p>
+    <button type="button" class="secondary"></button>${supportInCard ? "" : contact}</div>`;
+  const support = afterSale.length ? `<details class="record"><summary data-step="support">${msg("order.after_sales")}</summary>
+    <div class="stack">${afterSale.join("")}</div></details>` : "";
+  const usagePanel = tokenOrder ? `<section class="record stack"><h2 data-step="usage" tabindex="-1">${msg("usage.title")}</h2>
+    <p class="muted">${msg("usage.per_request", { note: imageOrder && !ctx.mobile ? msg("usage.image_summary") : msg("usage.summary") })}</p>
+    <ul data-model-usage>${usageRows(usage, escape, operator)}</ul>${reconcile}</section>` : "";
+  // Before payment there is no live compute. Keep its details with the order's service information.
+  const deferResources = buyer && compute && paymentFirst;
+  const info = purchaseFacts(ctx, summaryOrder, reservation, {
+    contractFile, downloadAttachment, facts, runFacts, fileList, history, operations, restingResources: deferResources ? resources : "",
+  });
+  const panels = paymentFirst ? transaction + (deferResources ? "" : resources) : resources + transaction;
+  const compact = buyer && compute && order.state === "FULFILLING" && !capacityReview;
+  const body = compact ? `${resources}<div class="order-disclosures">${guide}
+    <details class="order-docs"><summary>${msg("purchase.detailed_bill")}</summary>${transaction}${info}</details>${support}</div>`
+    : `${guide}${panels}${usagePanel}${support}${info}`;
+  markup(panel, `<div class="purchase-work order-work order-detail">
+    ${navigation}
+    ${purchaseSummary(ctx, summaryOrder, servicePeriod(times))}
+    ${body}
   </div>`);
-  if (buyer && !slot) bindDetailFilter(ctx, panel, summaryOrder);
+  bindPurchaseFacts(panel);
+  if (!slot && compute && order.state === "FULFILLING") watchServiceProgress(ctx, panel);
+  function bindRenewal() {
+    panel.querySelector("[data-renew-order]")?.addEventListener("click", () => openRenewal(ctx, order, provision));
+  }
+  bindRenewal();
+  if (compute && order.state === "FULFILLING" && times?.activeFrom != null) {
+    // Update just the time-sensitive sections. Preserve in-progress uploads and dispute drafts.
+    const watch = slot?.watch ?? watchDeadlines(ctx);
+    watch(orderDeadlines([summaryOrder]), () => {
+      markup(panel.querySelector("[data-compute]"), renderResources());
+      const summary = panel.querySelector(".order-overview");
+      summary.querySelector(".purchase-stages")?.remove();
+      markup(summary, orderSteps(summaryOrder), "beforeend");
+      const badge = summary.querySelector("[data-order-status]");
+      setText(badge, orderLabel(summaryOrder));
+      setText(panel.querySelector('[data-section="service"] summary small'), orderLabel(summaryOrder));
+      bindRenewal();
+    });
+  }
   function updateGuide() {
-    if (slot) return;
     const [message, step] = nextStep();
     const target = panel.querySelector(`[data-step="${step}"]`);
     const button = panel.querySelector(".order-guide button");
-    setText(panel.querySelector(".order-guide p"), message);
+    const guide = panel.querySelector(".order-guide p");
+    if (reservationExpired) {
+      const note = awaitingCredit ? msg("payment.capacity_submitted")
+        : contractConfirmed && mayReadPayment ? msg("payment.paid_hint") : msg("payment.check_window");
+      guide.classList.add("purchase-warning");
+      guide.toggleAttribute("data-hold-expired", true);
+      setText(guide, [msg("order.guide.expired"), note, step === "support" ? message : ""].join(" ").trim());
+    } else setText(guide, message);
     setText(button, { actions: msg("order.actions"), bill: msg("order.bill"), history: msg("order.history"), usage: msg("order.usage"), support: msg("order.support") }[step]);
-    button.onclick = () => {
-      if (target.matches("summary")) target.parentElement.open = true;
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: "start" });
-    };
+    button.onclick = () => revealOrderSection(target);
   }
   updateGuide();
   if (!reservationExpired && Number.isFinite(deadline)) {
@@ -1032,21 +1050,23 @@ async function renderOrder(ctx, id, target, slot) {
     const watch = slot?.watch ?? watchDeadlines(ctx);
     watch([deadline], () => {
       reservationExpired = true;
-      panel.querySelector("[data-hold-expired]").hidden = false;
       for (const node of panel.querySelectorAll("[data-payment-instructions]")) node.remove();
       const pending = panel.querySelector("[data-credit-pending]");
-      if (pending && !slot) setText(pending, msg("payment.capacity_submitted"));
+      if (pending) setText(pending, msg("payment.capacity_submitted"));
       const submit = panel.querySelector('form:has([name=channel]) button[type=submit]');
       if (submit && !submit.disabled) setText(submit, verifyFunds ? msg("payment.verify") : msg("payment.submit_paid"));
-      setText(panel.querySelector("[data-order-status]"), slot ? orderStatus(summaryOrder) : summaryText());
+      const badge = panel.querySelector("[data-order-status]");
+      badge.dataset.state = "EXPIRED";
+      setText(badge, msg("event.expired_reservation"));
+      setText(panel.querySelector('[data-section="service"] summary small'), orderLabel(summaryOrder));
       markup(panel.querySelector("[data-order-facts]"), orderFacts());
       updateGuide();
     });
   }
   if (buyer && (target === "bill" || target === "manage")) {
     const section = panel.querySelector(target === "bill" ? '[data-step="bill"]' : ".order-guide button");
-    section.focus({preventScroll:true});
-    section.closest("section.record,.order-guide").scrollIntoView({block:"start"});
+    if (target === "bill") revealOrderSection(section);
+    else section.focus({preventScroll:true});
   }
   if (!slot) panel.querySelector("[data-order-refresh]").onclick = () => {
     ctx.notify("");
@@ -1074,12 +1094,10 @@ async function renderOrder(ctx, id, target, slot) {
       bindReceipt(el);
       ctx.bind(el, async (fields, form) => {
         const submit = el.querySelector("[type=submit]");
-        el.setAttribute("aria-busy", "true");
         setText(submit, msg("purchase.submitting"));
         try {
           await handler(fields, form);
         } finally {
-          el.removeAttribute("aria-busy");
           setText(submit, !reservationExpired && paymentInstructions ? msg("payment.submit") : msg("payment.submit_paid"));
         }
       });
@@ -1109,4 +1127,5 @@ async function renderOrder(ctx, id, target, slot) {
       }
     });
   }
+  return summaryOrder;
 }

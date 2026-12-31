@@ -290,7 +290,7 @@ def check_list(page, entry, ids, capture):
     expect(cards).to_contain_text(ui["buyerorder.verification"])
     capture("expiry-card")
     cards.locator(f'a[href="#orders/{ids.expired}"]').click()
-    expect(page.locator(".order-summary")).to_contain_text(ids.expired)
+    expect(page.locator("[data-focused-order] .order-summary")).to_contain_text(ids.expired)
     select.select_option("COMPLETED")
     expect(page).to_have_url(entry + "#orders")
     expect(select).to_have_value("COMPLETED")
@@ -305,7 +305,32 @@ def check_list(page, entry, ids, capture):
     page.locator('[data-order-filter=""]').click()
     search.fill(ids.model)
     expect(cards).to_have_count(1)
+    check_card_retries(page, ids.model, ui)
     print("PASS buyer cards, count, all states, search and detail transitions", page.viewport_size)
+
+
+def check_card_retries(page, order_id, ui):
+    # Failed reads must not look like missing bills or zero usage. Retry only the affected read.
+    for endpoint in ("billing/statements", "usage/summary"):
+        page.route(f"**/{endpoint}?*", lambda route: route.fulfill(status=503, json={}), times=1)
+    page.locator("[data-order-more]").click()
+    page.locator("[data-order-refresh]").click()
+    card = page.locator(f'.purchase-card[data-order-id="{order_id}"]')
+    paid = card.locator("[data-payment-status]")
+    quota = card.locator("[data-quota]")
+    expect(paid.get_by_role("button")).to_have_text(ui["buyerorder.retry_payment"])
+    expect(quota.get_by_role("button")).to_have_text(ui["buyerorder.retry_usage"])
+    paid.get_by_role("button").click()
+    expect(paid).to_have_text(ui["wallet.paid"])
+    expect(quota.get_by_role("button")).to_be_visible()
+    page.route("**/usage/summary?*", lambda route: route.fulfill(
+        json={"order_id": "different-order", "billable_units": 42}), times=1)
+    quota.get_by_role("button").click()
+    expect(quota.get_by_role("button")).to_be_visible()
+    expect(quota.locator("progress")).to_have_count(0)
+    quota.get_by_role("button").click()
+    expect(quota.locator("progress")).to_be_visible()
+    expect(page.locator("[data-order-search]")).to_have_value(order_id)
 
 
 def check_orders(page, entry, ids, capture, mobile):
@@ -379,7 +404,7 @@ def check_orders(page, entry, ids, capture, mobile):
     active.locator("[data-order-refresh]").click()
     expect(gpu.locator("progress")).to_be_visible()
     expect(gpu.locator("[data-window]")).to_contain_text("1 / 52")
-    expect(gpu.locator("[data-telemetry] dd")).to_have_count(2)
+    expect(gpu.locator("[data-telemetry] dd")).to_have_count(4)
     expect(gpu.locator("[data-api-usage]")).to_have_count(0)
     assert not any(label in gpu.inner_text() for label in ["1.2 Gbps", "92%", "8 / 8"])
     expired = choose_order(page, ids.expired)
@@ -390,6 +415,16 @@ def check_orders(page, entry, ids, capture, mobile):
     expect(expired.locator(".purchase-stages li:nth-child(2)")).to_have_attribute("aria-current", "step")
     expect(expired.locator(".purchase-statement")).to_contain_text("10.00")
     expect(expired.locator("details[open]")).to_have_count(0)
+    expect(expired.locator(".file-choice svg")).to_be_visible()
+    expect(expired.locator("[name=external_reference]")).to_have_attribute(
+        "placeholder", catalog(page.locator("html").get_attribute("lang"))["purchase.reference_hint"]
+    )
+    expect(expired.locator("[data-resources]")).not_to_be_visible()
+    service = expired.locator('[data-section="service"] > summary')
+    service.click()
+    expect(expired.locator("[data-resources]")).to_be_visible()
+    expect(expired.locator("[data-observed], [data-renew-order], progress")).to_have_count(0)
+    service.click()
     capture("orders")
     capture("resources")
     capture("expired")
@@ -412,7 +447,10 @@ def check_orders(page, entry, ids, capture, mobile):
     assert all("GMT" in stamp for stamp in events.locator("time").all_inner_texts())
     capture("timeline")
     all_panels.click()
-    expect(expired.locator("details[open]")).to_have_count(3)
+    expect(expired.locator(".purchase-facts details[open]")).to_have_count(5)
+    expect(expired.locator('[data-section="operations"]')).to_contain_text(
+        catalog(page.locator("html").get_attribute("lang"))["order.operations"]
+    )
     expect(all_panels).to_have_attribute("aria-expanded", "true")
     expect(expired.locator("[data-order-facts]")).to_contain_text("aix05-fixture")
     capture("expanded")
@@ -451,12 +489,12 @@ def check_orders(page, entry, ids, capture, mobile):
     expect(other).to_contain_text("USD")
     other.locator('a[href$="/bill"]').click()
     expect(page.locator("[data-step=bill]")).to_be_visible()
-    expect(page.locator(".order-summary")).to_contain_text(ids.completed)
+    expect(page.locator("[data-focused-order] .order-summary")).to_contain_text(ids.completed)
     page.go_back()
     expect(held).to_be_visible()
     expect(token).to_be_visible()
     active.locator(f'a[href="#orders/{ids.model}"]').click()
-    expect(page.locator(".order-summary")).to_contain_text(ids.model)
+    expect(page.locator("[data-focused-order] .order-summary")).to_contain_text(ids.model)
     expect(page.locator("[data-model-usage]")).to_be_attached()
     page.go_back()
     expect(held.locator(".purchase-statement")).to_be_visible()
@@ -606,7 +644,7 @@ def check_acceptance(client, page, entry, data, capture):
         accept.locator("button").click()
     assert response.value.status == 200
     order = response.value.json()
-    expect(page.locator(".order-summary")).to_contain_text(order["id"])
+    expect(page.locator("[data-focused-order] .order-summary")).to_contain_text(order["id"])
     page.locator(f'a[href="#rfqs/{inquiry}"]').click()
     expect(accept).to_have_count(0)
     expect(page.locator(f'.quote-history a[href="#orders/{order["id"]}"]')).to_be_visible()

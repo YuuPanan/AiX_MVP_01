@@ -11,6 +11,9 @@ export const groupIcons = {
   games: "gamepad-2", marketing: "megaphone", design: "pencil-ruler", mobility: "car-front",
   ai: "code-xml", training: "layers", other: "layout-grid",
 };
+export const industryBar = `<section class="industry-bar" aria-label="${msg("listing.industry")}">
+  ${Object.keys(industries).map(key => `<button type="button" data-industry="${key}">${glyph(groupIcons[key])}${industries[key]}</button>`).join("")}
+</section>`;
 export const guides = {
   games: msg("guide.games"), marketing: msg("guide.marketing"), design: msg("guide.design"),
   mobility: msg("guide.mobility"), ai: msg("guide.ai"), training: msg("guide.training"), other: msg("guide.other"),
