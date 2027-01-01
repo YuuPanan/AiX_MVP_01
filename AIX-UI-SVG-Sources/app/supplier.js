@@ -1,10 +1,10 @@
 import { listingFields, bindListing, listingData } from "./listing.js";
-import { msg, errorText, markup, setLabel, setText, dateText, amount } from "./i18n.js";
+import { msg, errorText, markup, setLabel, setText, dateText, dateRange, amount } from "./i18n.js";
 import { coverButton, productSpecs, queueCover } from "./product-ui.js";
 import { navigationIcon } from "./navigation.js";
 import { marketIcon } from "./icons.js";
 import { price } from "./pricing.js";
-import { orderStatus, short } from "./order-ui.js";
+import { watchPaymentLabels, short } from "./order-ui.js";
 import { renderAnalytics } from "./analytics.js";
 import { supplierIcon } from "./supplier-ui.js";
 
@@ -74,7 +74,7 @@ function rentalLinks(ctx, periods, now) {
       Date.parse(item.starts_at) <= now ? msg("fleet.rented") : msg("fleet.waiting_start");
     return `<a class="rental-link" href="#monitor/${encodeURIComponent(item.order_id)}">
       <strong>${msg("fleet.lease_gpu", { model: item.gpu_model, count: item.gpu_count })}</strong>
-      <span>${dateText(item.starts_at, "rental")} – ${dateText(item.ends_at, "rental")}</span>
+      <span>${dateRange(item.starts_at, item.ends_at)}</span>
       <span>${label} ›</span>
     </a>`;
   }).join("");
@@ -242,8 +242,9 @@ async function dashboard(ctx) {
         if (!ctx.current()) return;
         markup(fleet, `<section class="fleet-inventory"><h2>${msg("dashboard.recent")}</h2>
           ${recent.map((item) => `<a class="rental-link" href="#monitor/${encodeURIComponent(item.id)}">
-            <strong>${ctx.escape(item.product_name)}</strong><span>${ctx.escape(orderStatus(item))}</span>
+            <strong>${ctx.escape(item.product_name)}</strong><span data-payment-label></span>
             <span>${msg("dashboard.fulfillment")}</span></a>`).join("")}</section>`, "beforeend");
+        watchPaymentLabels(ctx, fleet)(recent);
       }
     }
   } catch (error) {

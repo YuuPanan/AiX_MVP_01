@@ -5,17 +5,17 @@ from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from .audit import audit
 from .dependencies import ActiveSession, CurrentUser, DB, DutyUser, recheck_workspace
-from .models import Attachment, MAX_BYTES as MAX_BYTES, User
+from .models import Attachment, MAX_BYTES as MAX_BYTES, Order, User
 from .services.accounts import require_role
 from .services.catalog import check_supplier_access, get_supplier
-from .services.documents import OrderKind
+from .services.documents import OrderKind, archived_contract, attachment_use
 from .services.orders import BUYERS, get_order, may_read_private_order_docs, SELLERS
 from .uploads import FILE_TYPES, read_file, scan_file as scan_file, Scanner
 
@@ -38,6 +38,9 @@ class AttachmentView(BaseModel):
     uploaded_by: str
     created_at: datetime
     reference: str
+    use_status: Literal["LINKED", "UNLINKED", "PENDING", "APPROVED", "REJECTED"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 Limit = Annotated[int, Query(ge=1, le=100)]
@@ -113,17 +116,34 @@ async def upload_supplier_attachment(supplier_id: UUID, request: Request, db: DB
                                     supplier_id=str(supplier_id))
 
 
-@router.get("/orders/{order_id}/attachments", response_model=list[AttachmentView])
-def list_order_attachments(
-    order_id: UUID, db: DB, user: CurrentUser, limit: Limit = 50, offset: Offset = 0, organization_id: str | None = None,
-):
-    order = get_order(db, user, str(order_id), organization_id=organization_id)
+def visible_order_attachments(order: Order, user: User):
+    """Apply the same restrictions before pagination and before serving file bytes."""
     query = select(Attachment).where(Attachment.order_id == order.id)
     if not user.is_operator or user.operator_duty == "operations":
         query = query.where(Attachment.kind != "BANK_CREDIT")
     if not may_read_private_order_docs(order, user):
         query = query.where(Attachment.kind.not_in(PRIVATE_ORDER_KINDS))
-    return db.scalars(query.order_by(Attachment.created_at.desc(), Attachment.id.desc()).limit(limit).offset(offset)).all()
+    # Upload and archive are separate transactions. Only the archiving team can inspect drafts.
+    if not user.is_operator or user.operator_duty == "finance":
+        query = query.where(or_(Attachment.kind != "CONTRACT", archived_contract(order.id)))
+    return query
+
+
+@router.get("/orders/{order_id}/attachments", response_model=list[AttachmentView])
+def list_order_attachments(
+    order_id: UUID, db: DB, user: CurrentUser, limit: Limit = 50, offset: Offset = 0, organization_id: str | None = None,
+    with_status: bool = False,
+):
+    order = get_order(db, user, str(order_id), organization_id=organization_id)
+    query = visible_order_attachments(order, user).order_by(
+        Attachment.created_at.desc(), Attachment.id.desc(),
+    ).limit(limit).offset(offset)
+    if not with_status:
+        return db.scalars(query).all()
+    return [
+        AttachmentView.model_validate(file).model_copy(update={"use_status": status})
+        for file, status in db.execute(query.add_columns(attachment_use(order.id)))
+    ]
 
 
 @router.get("/suppliers/{supplier_id}/attachments", response_model=list[AttachmentView])
@@ -153,12 +173,8 @@ def download(db: Session, user: User, attachment: Attachment) -> Response:
 @router.get("/orders/{order_id}/attachments/{file_id}")
 def get_order_attachment(order_id: UUID, file_id: UUID, db: DB, user: CurrentUser, organization_id: str | None = None):
     order = get_order(db, user, str(order_id), organization_id=organization_id)
-    attachment = db.get(Attachment, str(file_id))
-    if (
-        attachment is None or attachment.order_id != order.id
-        or (attachment.kind == "BANK_CREDIT" and (not user.is_operator or user.operator_duty == "operations"))
-        or (attachment.kind in PRIVATE_ORDER_KINDS and not may_read_private_order_docs(order, user))
-    ):
+    attachment = db.scalar(visible_order_attachments(order, user).where(Attachment.id == str(file_id)))
+    if attachment is None:
         raise HTTPException(404, "Attachment not found")
     return download(db, user, attachment)
 

@@ -70,10 +70,19 @@ const dateOptions = {
   datetime: { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" },
   utc: { timeZone: "UTC", year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" },
   day: { month: "numeric", day: "numeric" },
+  rangeStart: { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" },
+  rangeEnd: { hour: "2-digit", minute: "2-digit", timeZoneName: "short" },
   rental: { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" },
   clock: { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short" },
 };
 export const dateText = (value, style = "datetime") => msg("@date", { value, style });
+export function dateRange(start, end) {
+  const from = new Date(start), to = new Date(end);
+  // Keep both offsets visible across a daylight saving change.
+  return from.toDateString() === to.toDateString() && from.getTimezoneOffset() === to.getTimezoneOffset()
+    ? `${dateText(start, "rangeStart")} – ${dateText(end, "rangeEnd")}`
+    : `${dateText(start)} – ${dateText(end)}`;
+}
 export const relativeTime = (value, unit) => msg("@relative", { value, unit });
 export const decimal = value => msg("@decimal", { value: String(value) });
 export const amount = (value, currency) => msg("common.money", { value: decimal(value), currency });
@@ -172,7 +181,8 @@ export function markup(node, source, position = "replace") {
     form.querySelector("input[type=datetime-local]").closest("label").after(note);
   }
   walk(template.content, bind);
-  if (position === "beforeend") node.append(template.content);
+  if (position === "beforebegin") node.before(template.content);
+  else if (position === "beforeend") node.append(template.content);
   else if (position === "afterbegin") node.prepend(template.content);
   else node.replaceChildren(template.content);
 }

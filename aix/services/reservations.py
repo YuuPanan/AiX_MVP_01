@@ -10,6 +10,7 @@ from ..db import utcnow
 from ..domain.compute import ComputeReservationSummary, ReservationView, free_cards
 from ..errors import BusinessError
 from ..models import Order, Product, Provision, Reservation, Resource, SupplierEvidence, User
+from .catalog import published_products
 from .orders import require_order_authorization
 
 
@@ -134,6 +135,21 @@ def capacity_snapshot(db, rows, start, end, now):
     return pools
 
 
+def scheduled_availability(db: Session, product_id: str, schedule: dict | None) -> int | None:
+    """A public single-pool preview, never a reservation or a promise of capacity."""
+    if not schedule:
+        return None
+    now = utcnow()
+    start = datetime.fromisoformat(schedule["starts_at"])
+    if start <= now:
+        return 0
+    product = db.scalar(published_products(now).where(Product.id == product_id))
+    if product is None:
+        return None
+    end = datetime.fromisoformat(schedule["ends_at"])
+    return capacity_snapshot(db, [product], start, end, now)[product_id].available
+
+
 def capacity_available(db: Session, resource: Resource, starts_at: datetime, ends_at: datetime,
                        gpu_count: int, now: datetime, *, exclude_order_id: str | None = None) -> bool:
     periods = occupied_periods(db, [resource.id], starts_at, ends_at, now, exclude_order_id)
@@ -171,7 +187,7 @@ def available_compute_resource(
     raise BusinessError(409, "No verified capacity for the scheduled window")
 
 
-def check_reorder_compute_window(db: Session, product: Product, schedule: dict) -> None:
+def check_compute_window(db: Session, product: Product, schedule: dict) -> None:
     starts_at = datetime.fromisoformat(schedule["starts_at"])
     ends_at = datetime.fromisoformat(schedule["ends_at"])
     require_window_rights(db, product, ends_at)

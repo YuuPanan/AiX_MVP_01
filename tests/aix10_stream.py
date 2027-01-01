@@ -26,7 +26,7 @@ from aix.settings import WEB_LOOP
 from aix.token import USAGE_ID_HEADER, Usage
 from tests.aix02_authorization import create_company, credentials, funded_order, issue_quote, login, request
 from tests.aix03_trade import mock_provider, product, verify_statement
-from tests.scratch import verify_scratch
+from tests.scratch import LOCAL_WEB_LIMITS, verify_scratch
 
 
 class SyntheticSSE(httpx.AsyncByteStream):
@@ -112,7 +112,7 @@ def local_web():
         while worker.is_alive() and not server.started and monotonic() < deadline:
             sleep(0.05)
         assert server.started, "Isolated Web service did not start"
-        with httpx.Client(base_url=base, trust_env=False, timeout=12) as client:
+        with httpx.Client(base_url=base, trust_env=False, timeout=12, limits=httpx.Limits(**LOCAL_WEB_LIMITS)) as client:
             assert client.get("/readyz").status_code == 200
             yield client
     finally:

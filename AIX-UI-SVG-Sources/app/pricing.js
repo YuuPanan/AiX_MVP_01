@@ -10,16 +10,16 @@ export const usageUnits = {
   IMAGE: msg("unit.image"), SECOND: msg("unit.second"),
 };
 
-// Match the server's eight-place catalog price and three-place quantity, rounding before fees.
 export function fixedDigits(value, places) {
   const [whole, fraction = ''] = String(value).split('.');
   return BigInt(whole + fraction.padEnd(places, '0'));
 }
 
-export function quoteCents(unitPrice, quantity) {
-  const subtotal = fixedDigits(unitPrice, 8) * fixedDigits(quantity, 3);
-  return (subtotal + 500000000n) / 1000000000n;
-}
+// Eight price digits × three quantity digits. Keep sub-cent estimates out of settlement.
+const cent = 1000000000n;
+const subtotal = (unitPrice, quantity) => fixedDigits(unitPrice, 8) * fixedDigits(quantity, 3);
+const roundCents = total => (total + cent / 2n) / cent;
+export const quoteCents = (unitPrice, quantity) => roundCents(subtotal(unitPrice, quantity));
 
 export function bindEstimate(form, product, scheduled) {
   const fields = form.elements;
@@ -38,10 +38,15 @@ export function bindEstimate(form, product, scheduled) {
       return;
     }
     const count = quantity.reduce((n, input) => n * input.valueAsNumber, 1);
-    const cents = quoteCents(product.unit_price, count.toFixed(3));
+    const total = subtotal(product.unit_price, count.toFixed(3));
+    if (total > 0n && total < cent) {
+      setText(estimate, msg("estimate.below_minimum", { currency: product.currency }));
+      return;
+    }
+    const cents = roundCents(total);
     const decimals = String(cents % 100n).padStart(2, '0').replace(/0+$/, '');
     const value = String(cents / 100n) + (decimals ? '.' + decimals : '');
-    setText(estimate, cents ? amount(value, product.currency) : msg("estimate.below_minimum", { currency: product.currency }));
+    setText(estimate, amount(value, product.currency));
   }
   for (const button of steps) button.addEventListener('click', () => {
     const count = fields.gpu_count;
@@ -86,6 +91,9 @@ export function readUsage(form) {
 
 export function rentalCost(p, values) {
   if (p?.unit !== "GPU_HOUR" || !values.gpu_count || !values.duration_hours) return null;
-  const cents = quoteCents(p.unit_price, String(Number(values.gpu_count) * Number(values.duration_hours)));
+  const quantity = Number(values.gpu_count) * Number(values.duration_hours);
+  const total = subtotal(p.unit_price, String(quantity));
+  if (total > 0n && total < cent) return price("0." + String(total).padStart(11, "0"));
+  const cents = roundCents(total);
   return `${cents / 100n}.${String(cents % 100n).padStart(2,"0")}`;
 }

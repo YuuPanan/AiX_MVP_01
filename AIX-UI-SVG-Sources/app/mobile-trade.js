@@ -13,7 +13,7 @@ const firstDate = () => {
 };
 const quoteLink = (id) => '#product/' + idPart(id) + '/quote';
 const productLink = (id) => '#product/' + idPart(id);
-export async function mobileProduct(ctx,id,quote,renderTrust) {
+export async function mobileProduct(ctx,id,quote,bindTrust) {
   const h = ctx.escape;
   const p = await ctx.api(productPath(ctx,id));
   const vendor = await ctx.api('/suppliers/' + idPart(p.supplier_id) + '/public-profile');
@@ -24,7 +24,7 @@ export async function mobileProduct(ctx,id,quote,renderTrust) {
   const cost = amount(price(p.unit_price), p.currency) + ' / ' + h(unit);
   const panel = ctx.mountMobile({
     title:quote && canQuote ? msg("rfq.create") : msg("product.details"),
-    ...(quote && canQuote && !ctx.productBack.back.startsWith("#orders/") ? {back:productLink(id)} : ctx.productBack), hideNav:true,
+    ...(quote && canQuote && !/^#(orders|rfqs)\//.test(ctx.productBack.back) ? {back:productLink(id)} : ctx.productBack), hideNav:true,
   });
   const verified = vendor.verified ? `<span class="figma-verified">${msg("product.verified")}</span>` : '';
   if (!quote || !canQuote) {
@@ -36,18 +36,15 @@ export async function mobileProduct(ctx,id,quote,renderTrust) {
        <div class="figma-actions"><button type="button" class="figma-quiet" data-contact>${msg("vendor.contact")}</button>
        ${canQuote ? `<a class="figma-cta" href="${quoteLink(id)}">${msg("rfq.create")}</a>` :
           `<button type="button" class="figma-cta" data-blocked-inquiry>${msg("rfq.create")}</button>`}</div>`);
+    const explainBlock = bindBlockedInquiry(ctx, panel, blocked, p);
     bindContact(ctx,panel,p.supplier_id,id,() => {
-      if (blocked) return ctx.showPurchaseIssue(blocked);
+      if (blocked) return explainBlock(true);
       ctx.marketSearch.firstContact = id;
       ctx.route("product/" + idPart(id) + "/quote");
     });
     showCover(ctx, panel.querySelector('.figma-hero img'), p);
     void detailFacts(ctx, p, panel, unit);
-    bindBlockedInquiry(ctx, panel, blocked);
-    const trust = panel.querySelector('[data-trust]');
-    trust.addEventListener('toggle', () => {
-      if (trust.open) void renderTrust(ctx, panel, id);
-    });
+    bindTrust(ctx, panel, id);
     return;
   }
   const step = discrete.has(p.unit) ? '1' : '0.001';

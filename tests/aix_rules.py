@@ -33,6 +33,16 @@ class RegionTests(TestCase):
                 self.assertEqual(result["code"], expected)
                 self.assertEqual(result["can_inquire"], expected == "eligible")
 
+    def test_review_guidance_distinguishes_subject_and_product(self):
+        for choices in (None, ["HK"]):
+            missing = eligibility(self.product, "HK", {}, choices)
+            self.assertEqual(missing["review_target"], "buyer")
+            self.assertFalse(missing["can_inquire"])
+        self.product.version += 1
+        outdated = eligibility(self.product, "HK", self.policy, ["HK"])
+        self.assertEqual(outdated["review_target"], "product")
+        self.assertFalse(outdated["can_inquire"])
+
     def test_absent_selection_differs_from_empty_selection(self):
         self.assertTrue(eligibility(self.product, "HK", self.policy, None)["can_inquire"])
         self.assertFalse(eligibility(self.product, "HK", self.policy, [])["can_inquire"])

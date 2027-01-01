@@ -204,6 +204,11 @@ def contract(client, order, buyer, finance, seller, operator):
     return {**order, "state": "PAYMENT_PENDING"}
 
 
+def evidence_states(client, order, actor):
+    rows = request(client, "GET", f"/orders/{order['id']}/attachments?with_status=true", actor).json()
+    return {row["reference"]: row.get("use_status") for row in rows}
+
+
 def receipt(client, order, buyer, operator, external_reference):
     path = f"/orders/{order['id']}"
     content = pdf("buyer payment")
@@ -215,6 +220,7 @@ def receipt(client, order, buyer, operator, external_reference):
     item = request(client, "POST", f"{path}/payment-receipts", buyer, status=201, json=payload).json()
     repeated = request(client, "POST", f"{path}/payment-receipts", buyer, status=201, json=payload).json()
     assert item["id"] == repeated["id"] and item["state"] == "PENDING"
+    assert evidence_states(client, order, buyer)[file["reference"]] == "PENDING"
     queued = queue(client, operator, order, "PENDING_RECEIPT")
     assert queued["record_id"] == item["id"] and queued["currency"] == order["currency"]
     assert Decimal(queued["pending_verification"]) == Decimal(order["amount"])
@@ -263,6 +269,8 @@ def approve_competing_receipts(client, orders, prepared, buyer, operator):
         reservation = request(client, "GET", f"/compute/orders/{losing_order['id']}/reservation", operator).json()
         assert reservation["status"] == "HELD"
     original_credit = prepared[loser][1]["bank_credit"]
+    assert evidence_states(client, losing_order, operator)[original_credit["evidence_ref"]] == "UNLINKED"
+    assert original_credit["evidence_ref"] not in evidence_states(client, losing_order, buyer)
     duplicate = {key: value for key, value in original_credit.items() if key != "credited_at"}
     duplicate["evidence_ref"] = prepared[loser][2]["reference"]
     receipt_path = f"/orders/{losing_order['id']}/payment-receipts"
@@ -273,11 +281,19 @@ def approve_competing_receipts(client, orders, prepared, buyer, operator):
     queue(client, operator, losing_order, "PENDING_RECEIPT", present=False)
     verify_statement(client, losing_order, buyer, "PAYMENT_PENDING", "0")
     request(client, "POST", receipt_path, buyer, status=409, json=duplicate)
+    rejected = prepared[loser][2]["reference"]
+    assert evidence_states(client, losing_order, buyer)[rejected] == "REJECTED"
     replacement = receipt(client, losing_order, buyer, operator, str(uuid4()))
     for position, order in enumerate(orders):
         path, approval, _, _ = replacement if position == loser else prepared[position]
         confirmed = request(client, "POST", path, operator, json=approval).json()
         assert confirmed["state"] == "APPROVED"
+        evidence = evidence_states(client, order, operator)
+        assert evidence[approval["bank_credit"]["evidence_ref"]] == "LINKED"
+        assert evidence[confirmed["evidence_ref"]] == "APPROVED"
+        if position == loser:
+            assert evidence[original_credit["evidence_ref"]] == "UNLINKED"
+            assert evidence[rejected] == "REJECTED"
         assert request(client, "POST", path, operator, json=approval).json() == confirmed
         queue(client, operator, order, "PENDING_RECEIPT", present=False)
         queue(client, operator, {**order, "state": "PAID"}, "PENDING_START")

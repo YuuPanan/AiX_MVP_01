@@ -15,12 +15,14 @@ from .audit import audit
 from .db import utcnow
 from .dependencies import CurrentUser, DB
 from .domain.catalog import Currency
+from .domain.compute import ComputeReservationSummary
 from .domain.trade import csv_cell, Fees, StatementView, ZERO
 from .domain.wallet import build_wallet, WalletReport
-from .models import Order, Payment, PaymentReceipt, ProcurementBudget, Refund
+from .models import Order, Payment, PaymentReceipt, ProcurementBudget, Refund, Reservation
 from .services.accounts import require_role
 from .services.billing import statement
 from .services.orders import BUYERS
+from .services.reservations import reservation_summary
 from .services.wallet import wallet_events
 
 router = APIRouter(prefix="/organizations/{organization_id}", tags=["Purchasing"])
@@ -45,6 +47,10 @@ class PriceHistory(StatementView):
     unit: str | None
     unit_price: Decimal | None
     quantity: Decimal | None
+
+
+class PriceHistoryView(PriceHistory):
+    compute_reservation: ComputeReservationSummary | None
 
 
 class OrderTotals(BaseModel):
@@ -78,7 +84,7 @@ class ProcurementReport(BaseModel):
     month: Month
     currencies: list[CurrencyBudget]
     suppliers: list[SupplierTotals]
-    history: list[PriceHistory]
+    history: list[PriceHistoryView]
     next_offset: int | None
 
 
@@ -106,23 +112,24 @@ def read_wallet(
 
 
 def history_rows(db: Session, organization_id: str, start: datetime, end: datetime):
-    query = select(Order, Payment, PaymentReceipt.amount, Refund).select_from(Order).outerjoin(
+    now = utcnow()
+    query = select(Order, Payment, PaymentReceipt.amount, Refund, Reservation).select_from(Order).outerjoin(
         Payment, Payment.order_id == Order.id,
     ).outerjoin(PaymentReceipt, and_(
         PaymentReceipt.order_id == Order.id, PaymentReceipt.state == "PENDING", Order.state == "PAYMENT_PENDING",
-    )).outerjoin(Refund, Refund.order_id == Order.id).where(
+    )).outerjoin(Refund, Refund.order_id == Order.id).outerjoin(Reservation, Reservation.order_id == Order.id).where(
         Order.buyer_organization_id == organization_id, Order.created_at >= start, Order.created_at < end,
     ).order_by(Order.created_at.desc(), Order.id)
 
     # The joined read keeps payment, receipts and refunds in a single database snapshot.
     for _, records in groupby(db.execute(query).yield_per(500), key=lambda row: row[0].id):
-        order, payment, pending, first_refund = next(records)
+        order, payment, pending, first_refund, hold = next(records)
         refunds = [first_refund] if first_refund is not None else []
         refunds.extend(row[3] for row in records if row[3] is not None)
         bill = statement(order, payment, refunds, pending)
         snapshot = order.snapshot
-        yield PriceHistory(
-            **bill.model_dump(),
+        yield PriceHistoryView(
+            **bill.model_dump(), compute_reservation=reservation_summary(hold, now),
             created_at=order.created_at, market=order.market, supplier_id=order.supplier_id,
             supplier_name=snapshot.get("supplier_organization_name"), product_id=snapshot.get("product_id"),
             product_name=snapshot.get("name"), product_version=snapshot.get("product_version"),
@@ -199,7 +206,7 @@ def export_procurement(organization_id: str, db: DB, user: CurrentUser, month: M
         cells = row.model_dump(mode="json")
         for name in ("buyer_title", "supplier_name", "product_name", "unit", "product_id"):
             cells[name] = csv_cell(cells[name])
-        csv.writerow(cells.values())
+        csv.writerow(cells[key] for key in PriceHistory.model_fields)
     return Response(
         content=output.getvalue(), media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="aix-procurement-{start.date().isoformat()[:7]}.csv"'},

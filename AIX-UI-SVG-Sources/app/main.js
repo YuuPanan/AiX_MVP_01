@@ -63,7 +63,7 @@ function navigation(role, page, id, navigationIcon, user, returnTo) {
   const views = role === "supplier" && supplierViews.find((group) => Object.hasOwn(group, page));
   let active = views ? Object.keys(views)[0] : page;
   if (role === "buyer" && page === "product") {
-    const parent = returnTo?.startsWith("orders/") ? "orders" : returnTo?.split("/").slice(0, 2).join("/");
+    const parent = returnTo?.split("/")[0] === "market" ? returnTo.split("/").slice(0, 2).join("/") : returnTo?.split("/")[0];
     active = Object.hasOwn(menu, parent) ? parent : "market";
   }
   if (!Object.hasOwn(menu, active) && !common.includes(page)) return null;
@@ -98,6 +98,39 @@ const savedToken = tab.getItem("aix.token");
 let session = savedToken ? { token: savedToken, key: tab.getItem("aix.workspace") } : null;
 let currentRoot;
 let currentView;
+
+// A response can arrive before a tap produces a click, or before the browser
+// commits the clicked fragment. Keep the link alive until navigation or cancellation.
+let linkPress;
+function finishLink() {
+  linkPress?.resume();
+  linkPress = null;
+}
+
+function watchLink(event) {
+  if (event.type === "keydown" && event.key !== "Enter") return;
+  if (event.type === "pointerdown" && !event.isPrimary) return;
+  finishLink();
+  if (event.button > 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+  const link = event.target.closest?.('a[href^="#"]');
+  if (!link) return;
+  const pending = { link };
+  pending.done = new Promise(resolve => { pending.resume = resolve; });
+  linkPress = pending;
+}
+
+for (const type of ["pointerdown", "keydown", "click"]) {
+  window.addEventListener(type, watchLink, true);
+}
+window.addEventListener("pointerup", event => {
+  if (linkPress && event.isPrimary && !linkPress.link.contains(event.target)) finishLink();
+}, true);
+window.addEventListener("click", event => {
+  if (event.defaultPrevented || linkPress?.link.hash === location.hash) finishLink();
+});
+for (const type of ["pointercancel", "dragstart", "contextmenu", "blur"]) {
+  window.addEventListener(type, finishLink);
+}
 
 function storageWarning() {
   return storageLimited ? `<p data-storage-warning role="status">${msg("account.storage_limited")}</p>` : "";
@@ -176,7 +209,7 @@ async function request(path, { method = "GET", body, token, headers = {}, raw = 
     const label = msg(code, { status: response.status });
     const message = response.status >= 500 ? problem(label) : label;
     const workspaceChanged = code === "error.workspace_changed";
-    throw Object.assign(new Error(message), { status: response.status, workspaceChanged, usageId: response.headers.get("X-AIX-Usage-ID") });
+    throw Object.assign(new Error(message), { status: response.status, code, workspaceChanged, usageId: response.headers.get("X-AIX-Usage-ID") });
   }
   if (path === "/auth/workspaces" && result?.user) result.user.release = response.headers.get("X-AIX-Release");
   return result;
@@ -273,7 +306,7 @@ function mount(root, navigation, navigationIcon, { title, back, backLabel = msg(
   return { panel, header };
 }
 
-async function renderAuth(root, page, intent) {
+async function renderAuth(root, page, intent, stillCurrent) {
   const register = page === "register";
   const paths = {
     buyer: [msg("auth.buy"), msg("auth.buy_hint")],
@@ -346,7 +379,7 @@ async function renderAuth(root, page, intent) {
     setText(submit, msg("auth.loading"));
     const workspace = await workspaceReady;
     setText(submit, label);
-    if (currentRoot !== root) return;
+    if (!await stillCurrent()) return;
     if (!workspace) {
       showWorkNotice(root, msg("auth.load_error"), msg("auth.check_connection"), msg("common.refresh_page"), () => location.reload());
       return;
@@ -354,14 +387,14 @@ async function renderAuth(root, page, intent) {
     if (createsAccount) await request("/auth/register", {
       method: "POST", body: { ...body, intent, invitation_code: code },
     });
-    if (currentRoot !== root) return;
+    if (!await stillCurrent()) return;
     const { access_token: token } = await request("/auth/login", { method: "POST", body });
     try {
-      if (currentRoot !== root) return;
+      if (!await stillCurrent()) return;
       if (acceptsInvite) await request("/organization-invitations/accept", {
         method: "POST", token, body: { invitation_code: code },
       });
-      if (currentRoot !== root) return;
+      if (!await stillCurrent()) return;
       tab.setItem("aix.token", token);
       session = { token, restore: !code };
     } finally {
@@ -445,6 +478,7 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
       <details data-help><summary>${supplierIcon("messages")}${msg("buyerprofile.help")}</summary>
         ${user.release ? `<p data-release>${msg("check.release", {label:user.release})}</p>` : ""}
         <p>${msg("buyerprofile.help_contact")}</p><p>${msg("buyerprofile.help_pay")}</p><p>${msg("buyerprofile.help_rules")}</p>
+        <a href="#profile/regions" data-help-regions>${msg("region.next")}</a>
       </details>
     </section>` : ""}
     ${supplier ? `<section class="panel profile-menu">
@@ -478,7 +512,9 @@ async function renderProfile(ctx, user, options, organization, switchContext) {
       ${invite}
     </section>`}</div>`);
   panel.querySelector(".profile-cover")?.prepend(logo);
-  panel.querySelector("[data-preferences]")?.addEventListener("click", () => { ctx.marketSearch.regionReturn = "profile"; });
+  for (const link of panel.querySelectorAll("[data-preferences], [data-help-regions]")) {
+    link.addEventListener("click", () => { ctx.marketSearch.regionReturn = "profile"; });
+  }
   const inbox = panel.querySelector("[data-inbox-default]");
   if (inbox) {
     inbox.value = ctx.inboxDefault;
@@ -541,6 +577,7 @@ async function applyWorkspace(token, { organization_id, mode }) {
 }
 
 async function render() {
+  finishLink();
   currentView?.abort();
   const view = new AbortController();
   currentView = view;
@@ -567,14 +604,25 @@ async function render() {
   delete document.body.dataset.mode;
   document.body.dataset.page = active ? "loading" : "auth";
   let home, productBack, loadingPanel;
-  const current = () => currentRoot === root && session === active;
+  // Native links update the address before hashchange replaces the view.
+  const current = () => currentRoot === root && session === active && location.hash.slice(1) === fragment;
+  async function stillCurrent() {
+    while (linkPress) await linkPress.done;
+    return current();
+  }
+  function updateFragment(hash, replace = false) {
+    if (!current()) return;
+    if (replace) history.replaceState(null, "", hash);
+    else history.pushState(null, "", hash);
+    fragment = location.hash.slice(1);
+  }
   try {
     if (!active) {
       if (!["login", "register"].includes(page)) {
         page = "login";
-        history.replaceState(null, "", "#login");
+        updateFragment("#login", true);
       }
-      await renderAuth(root, page, id);
+      await renderAuth(root, page, id, stillCurrent);
       return;
     }
     if (active.switching) await active.switching;
@@ -627,7 +675,7 @@ async function render() {
     if (!links) {
       page = home;
       id = undefined;
-      history.replaceState(null, "", `#${page}`);
+      updateFragment(`#${page}`, true);
       links = navigation(role, page, null, navigationIcon, user);
     }
     const api = async (path, options) => {
@@ -696,7 +744,9 @@ async function render() {
         });
       },
       passwordChanged() { if (session === active) logout(msg("workspace.password_changed")); },
-      api, escape, bind, navigationIcon, route: (next) => current() && route(next), refresh: () => current() && render(),
+      api, escape, bind, navigationIcon, updateFragment,
+      route: async next => await stillCurrent() && route(next),
+      refresh: async () => await stillCurrent() && render(),
       notify: (message) => current() && notify(message),
       mobile: mobile && role !== "operator",
       mount: (options = {}) => {
@@ -822,6 +872,7 @@ function fitFocusedField() {
 (window.visualViewport ?? window).addEventListener("resize", fitFocusedField);
 
 window.addEventListener("pagehide", () => {
+  finishLink();
   currentView?.abort();
   currentRoot = null;
   content.replaceChildren();

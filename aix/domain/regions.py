@@ -49,6 +49,7 @@ def eligibility(product, registration, policy, preferences, required=None, *, ve
     deployments = policy.get("deployment_countries")
     country = policy.get("buyer_country")
     code = "eligible"
+    target = "product"
     changed = scope_changed(product, registration, verified_only=verified_only)
     if changed:
         actual = service = None
@@ -56,14 +57,18 @@ def eligibility(product, registration, policy, preferences, required=None, *, ve
         registration = None
     if preferences is not None and registration not in preferences:
         code = "preference"
-    elif changed or (verified_only and policy.get("reviewed") is not True):
+    elif changed:
         code = "unknown"
+    elif verified_only and policy.get("reviewed") is not True:
+        code = "unknown"
+        target = "buyer"
     elif suppliers is not None and (not registration or not scope):
         code = "unknown"
     elif suppliers is not None and registration not in suppliers:
         code = "supplier"
     elif service is not None and not country:
         code = "unknown"
+        target = "buyer"
     elif service is not None and country not in service:
         code = "service"
     elif (required or deployments is not None) and not actual:
@@ -75,6 +80,7 @@ def eligibility(product, registration, policy, preferences, required=None, *, ve
         code = "unknown" if verified_only else "pending"
     return {
         "code": code,
+        **({"review_target": target} if code == "unknown" else {}),
         "can_inquire": code in ("eligible", "pending"),
         "supplier_country": registration,
         "deployment_country": actual,

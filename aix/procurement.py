@@ -30,7 +30,7 @@ from .services.billing import (
 )
 from .services.catalog import paused_markets, published_products
 from .services.orders import get_order, get_rfq, may_read_private_order_docs, visible_to
-from .services.reservations import compute_reservation_allows_payment, reservation_summary
+from .services.reservations import compute_reservation_allows_payment, reservation_summary, scheduled_availability
 
 router = APIRouter(tags=["procurement"])
 RFQState = Literal["SUBMITTED", "QUOTED", "ACCEPTED", "REJECTED"]
@@ -59,6 +59,7 @@ class RFQView(BaseModel):
     compute_schedule: ComputeScheduleView | None
     state: str
     created_at: datetime
+    available_gpus: int | None = Field(default=None, exclude_if=lambda value: value is None)
     overview: RFQOverview | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
@@ -164,9 +165,11 @@ class StatementListItem(StatementView):
     billed_images: int | None = None
     image_usage_amount: Decimal | None = None
     buyer_account_type: str | None = None
+    compute_reservation: ComputeReservationSummary | None = None
 
 
 class OrderDetail(OrderView):
+    available_gpus: int | None = Field(default=None, exclude_if=lambda value: value is None)
     contract: ContractView | None
     payment: PaymentView | None
     statement: BillingStatement
@@ -255,7 +258,11 @@ def list_rfqs(db: DB, user: CurrentUser, organization_id: str | None = None, sta
 
 @router.get("/rfqs/{rfq_id}", response_model=RFQView)
 def read_rfq(rfq_id: str, db: DB, user: CurrentUser, organization_id: str | None = None):
-    return get_rfq(db, user, rfq_id, organization_id=organization_id)
+    rfq = get_rfq(db, user, rfq_id, organization_id=organization_id)
+    view = RFQView.model_validate(rfq)
+    if rfq.state in ("SUBMITTED", "QUOTED"):
+        view.available_gpus = scheduled_availability(db, rfq.product_id, rfq.compute_schedule)
+    return view
 
 
 @router.post("/rfqs/{rfq_id}/decline", response_model=RFQView)
@@ -380,6 +387,8 @@ def read_order(order_id: str, db: DB, user: CurrentUser, organization_id: str | 
         visible_payment = PaymentView.model_validate(payment).model_copy(update={"evidence_ref": None})
     return {
         **OrderView.model_validate(order).model_dump(),
+        "available_gpus": scheduled_availability(db, order.snapshot.get("product_id"), order.snapshot.get("compute_schedule"))
+        if order.state == "CONTRACT_PENDING" and not contract and not reservation else None,
         "contract": visible_contract(db, order, contract, reservation, may_read_payment=may_read_payment),
         "payment": visible_payment,
         "statement": read_statement(db, order, payment, refunds),
@@ -535,7 +544,8 @@ def resolve_refund_capacity_review(order_id: str, refund_id: str, payload: Refun
 @router.get("/billing/statements", response_model=list[StatementListItem], response_model_exclude_unset=True)
 def billing_statements(db: DB, user: CurrentUser, organization_id: str | None = None,
                        limit: Annotated[int, Query(ge=1, le=100)] = 50,
-                       offset: Annotated[int, Query(ge=0)] = 0, with_buyer_type: bool = False):
+                       offset: Annotated[int, Query(ge=0)] = 0, with_buyer_type: bool = False,
+                       with_reservation: bool = False):
     if organization_id is not None and not user.is_operator:
         require_role(db, user, organization_id)
     page = visible_to(select(Order.id), Order, user, organization_id).order_by(
@@ -544,22 +554,25 @@ def billing_statements(db: DB, user: CurrentUser, organization_id: str | None = 
     image_usage = image_usage_rollup(select(page.c.id)).subquery()
     # Fetch the page, refunds and metered usage in one snapshot.
     query = select(Order, Payment, PaymentReceipt.amount, Refund, image_usage.c.billed_images,
-                   image_usage.c.image_usage_amount).select_from(Order).join(
+                   image_usage.c.image_usage_amount, Reservation).select_from(Order).join(
         page, page.c.id == Order.id,
     ).outerjoin(Payment, Payment.order_id == Order.id).outerjoin(PaymentReceipt, and_(
         PaymentReceipt.order_id == Order.id, PaymentReceipt.state == "PENDING", Order.state == "PAYMENT_PENDING",
     )).outerjoin(Refund, Refund.order_id == Order.id).outerjoin(
         image_usage, image_usage.c.order_id == Order.id,
-    ).order_by(Order.created_at.desc(), Order.id)
+    ).outerjoin(Reservation, Reservation.order_id == Order.id).order_by(Order.created_at.desc(), Order.id)
     entries = {}
-    for order, payment, pending, refund, images, usage_amount in db.execute(query):
+    now = utcnow()
+    for order, payment, pending, refund, images, usage_amount, hold in db.execute(query):
         totals = (images, usage_amount) if is_image_order(order) else None
-        _, _, _, refunds, _ = entries.setdefault(order.id, (order, payment, pending, [], totals))
+        _, _, _, refunds, _, _ = entries.setdefault(order.id, (order, payment, pending, [], totals, hold))
         if refund is not None:
             refunds.append(refund)
     result = []
-    for order, payment, pending, refunds, totals in entries.values():
+    for order, payment, pending, refunds, totals, hold in entries.values():
         row = statement(order, payment, refunds, pending, image_usage=totals).model_dump()
+        if with_reservation:
+            row["compute_reservation"] = reservation_summary(hold, now)
         if with_buyer_type:
             row["buyer_account_type"] = order.snapshot.get("buyer_account_type")
         result.append(row)

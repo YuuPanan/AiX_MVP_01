@@ -217,4 +217,6 @@ def monthly_estimate(inputs: int, outputs: int):
     )
     incoming = info["input_price"].as_string().cast(Numeric)
     outgoing = info["output_price"].as_string().cast(Numeric)
-    return func.round((incoming * inputs + outgoing * outputs) * scale, 2)
+    total = (incoming * inputs + outgoing * outputs) * scale
+    # A positive estimate below one cent is distinct from a free service.
+    return case((total < Decimal("0.01"), total), else_=func.round(total, 2))

@@ -4,7 +4,7 @@ import { supplierIcon, receiptSummary } from "./supplier-ui.js";
 import { usageUnits } from "./pricing.js";
 import {
   status, date, short, orderStatus, buyerName, pair, pager, records, sideNames, personalSides,
-  input, currencyField, amountAttrs
+  input, currencyField, amountAttrs, watchPaymentLabels
 } from "./order-ui.js";
 
 const pageSize = 20;
@@ -64,7 +64,7 @@ function summary(report) {
       <dl>
         ${[gpu,api].map((v,i)=>`<div><dt>${i ? markets.TOKEN_API : markets.COMPUTE}</dt>
           <dd>${shares ? `<small>${(i ? 1000-percent : percent)/10}%</small>` : ""}${sum(v)}</dd></div>`).join("")}
-        <div data-pending><dt>${states.PENDING}</dt><dd>${sum(report.pending)}</dd></div>
+        <div data-pending><dt>${msg("wallet.unpaid_total")}</dt><dd>${sum(report.pending)}</dd></div>
         <div><dt>${states.VERIFYING}</dt><dd>${sum(report.verifying)}</dd></div>
       </dl>
     </section>
@@ -81,7 +81,7 @@ function entries(ctx, report, offset) {
     const cells = [dateText(item.occurred_at,"utc"),
       `<a href="#orders/${encodeURIComponent(item.order_id)}/bill" title="${ctx.escape(item.order_id)}">${ctx.escape(item.order_id.slice(0,8).toUpperCase())} ${glyph("arrow-up-right")}</a>`,
       `${ctx.escape(item.product_name)}<small>${markets[item.market]}</small>`,
-      states[item.kind] + (item.by_confirmation ? `<small>${msg("refund.by_confirmation")}</small>` : ""),
+      '<span data-payment-label></span>' + (item.by_confirmation ? `<small>${msg("refund.by_confirmation")}</small>` : ""),
       `<strong>${item.by_confirmation ? "" : refunded ? "+ " : item.kind === "PAID" ? "− " : ""}${money(item.amount,report.currency)}</strong>`,
       doc ? `<button type="button" data-document="${i}">${refunded ? msg("attachment.refund") : msg("attachment.receipt")}</button>` : "—"];
     return `<tr data-entry="${item.kind}">${cells.map((cell,i)=>`<td><span>${labels[i]}</span><div>${cell}</div></td>`).join("")}</tr>`;
@@ -111,6 +111,7 @@ function mountWallet(ctx, root) {
   const totals = root.querySelector("[data-summary]");
   const count = root.querySelector("[data-count]");
   const error = root.querySelector("[data-wallet-error]");
+  const labels = watchPaymentLabels(ctx, ledger);
   let sequence = 0;
   async function load(params, paging = false) {
     const id = ++sequence;
@@ -127,6 +128,10 @@ function mountWallet(ctx, root) {
       markup(totals,summary(report));
       setText(count,msg("wallet.count",{count:report.total}));
       markup(ledger,entries(ctx,report,state.offset));
+      labels(report.items.map(item => ({
+        ...item, order_state: ["VERIFYING", "PENDING"].includes(item.kind) ? "PAYMENT_PENDING" : null,
+        payment_pending_verification: item.kind === "VERIFYING",
+      })), item => states[item.kind]);
       ledger.querySelectorAll("[data-shift]").forEach(b => b.onclick = () =>
         load({...state,offset:state.offset+pageSize*Number(b.dataset.shift)},true));
       ledger.querySelectorAll("[data-document]").forEach(b => b.onclick = async () => {
@@ -174,6 +179,7 @@ function bindProcurement(ctx, panel) {
     ${pair(msg("payment.status.refunded"), money(row.verified_refunded, row.currency), escape)}
     ${pair(msg("procurement.field.spent"), money(row.net_spent, row.currency), escape)}`;
   const unit = (row) => usageUnits[row.unit] ?? (row.unit === "GPU_HOUR" ? msg("unit.gpu_hour") : row.unit) ?? "—";
+  const labels = watchPaymentLabels(ctx, results);
   let requestNumber = 0;
 
   async function load(month, offset = 0, paging = false) {
@@ -206,7 +212,7 @@ function bindProcurement(ctx, panel) {
     <section class="stack" data-history><h2>${msg("procurement.prices")}</h2>
       <div><button type="button" class="secondary" data-procurement-export>${msg("procurement.download")}</button></div>
       ${report.history.map((row) => `<article class="record"><h3>${escape(row.product_name ?? msg("procurement.products"))}</h3>
-        <p>${escape(row.supplier_name ?? msg("procurement.suppliers"))}${row.product_version == null ? "" : ` ${msg("procurement.version", { version: row.product_version })}`} · ${escape(orderStatus(row))}</p>
+        <p>${escape(row.supplier_name ?? msg("procurement.suppliers"))}${row.product_version == null ? "" : ` ${msg("procurement.version", { version: row.product_version })}`} · <span data-payment-label></span></p>
         <dl class="field-list">
           ${pair(msg("procurement.field.price"), `${money(row.unit_price, row.currency)} / ${unit(row)}`, escape)}
           ${pair(msg("procurement.field.quantity"), row.quantity, escape)}
@@ -216,6 +222,7 @@ function bindProcurement(ctx, panel) {
         <a class="secondary" href="#orders/${encodeURIComponent(row.order_id)}">${msg("procurement.view_order")}</a></article>`).join("") || `<p class="muted">${msg("procurement.empty_orders")}</p>`}
       <div class="actions"><button type="button" class="secondary" data-history-prev ${offset ? "" : "disabled"}>${msg("procurement.previous")}</button>
         <button type="button" class="secondary" data-history-next ${report.next_offset == null ? "disabled" : ""}>${msg("procurement.next")}</button></div></section>`);
+    labels(report.history);
     if (paging) results.querySelector("[data-history]").scrollIntoView({ block: "start" });
     results.querySelector("[data-history-prev]").onclick = () => load(report.month, Math.max(0, offset - pageSize), true);
     results.querySelector("[data-history-next]").onclick = () => load(report.month, report.next_offset, true);
@@ -261,7 +268,13 @@ export async function renderWallet(ctx) {
   if (supplier) void receiptSummary(ctx, panel.querySelector(".wallet-receipts"));
   if (procurement) bindProcurement(ctx, panel.querySelector("[data-procurement]"));
   const { escape } = ctx;
+  const labels = watchPaymentLabels(ctx, panel.querySelector("[data-results]"));
   const updateSummary = (items) => {
+    labels(items ?? [], item => {
+      const stage = orderStatus(item);
+      const payment = status(item.payment_status);
+      return stage === payment ? stage : `${stage} · ${payment}`;
+    });
     const count = items?.length ?? "—";
     const pending = items?.filter((item) => item.payment_status === "PENDING_VERIFICATION").length ?? "—";
     panel.querySelector("[data-page-count]").textContent = count;
@@ -276,13 +289,13 @@ export async function renderWallet(ctx) {
       ? pair(msg("order.image_count"), msg("fleet.count", { count: item.billed_images }), escape)
         + pair(msg("order.image_charges"), amount(item.image_usage_amount, item.currency), escape) : ""}
   </dl>`;
-  await records(ctx, panel, "/billing/statements", { offset: 0, with_buyer_type: true }, (item) => supplier ?
+  await records(ctx, panel, "/billing/statements", { offset: 0, with_buyer_type: true, with_reservation: true }, (item) => supplier ?
     `<article class="statement-line">
       <a href="#orders/${encodeURIComponent(item.order_id)}">
         <div><h3>${msg("order.reference", { id: short(item.order_id) })}</h3>
           ${item.buyer_title ? `<small>${escape(buyerName(item))}</small>` : ""}</div>
         <div><strong>${escape(amount(item.amount, item.currency))}</strong>
-          <small>${escape(orderStatus(item))} · ${escape(status(item.payment_status))}</small></div>
+          <small data-payment-label></small></div>
         ${supplierIcon("next")}
       </a>
       <details><summary>${msg("supplier_ui.payments")}</summary>
@@ -290,7 +303,7 @@ export async function renderWallet(ctx) {
       </details>
     </article>` :
     `<article class="record"><h2>${msg("order.reference", { id: short(item.order_id) })}</h2>
-      <p>${escape(orderStatus(item))}${orderStatus(item) === status(item.payment_status) ? "" : ` · ${escape(status(item.payment_status))}`}</p>
+      <p data-payment-label></p>
       ${item.buyer_title ? `<p class="muted">${msg("rfq.buyer", { name: buyerName(item) })}</p>` : ""}
       ${paymentDetails(item)}
       <a class="secondary" href="#orders/${encodeURIComponent(item.order_id)}">${msg("billing.details")}</a></article>`,

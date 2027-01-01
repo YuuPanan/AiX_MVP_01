@@ -4,9 +4,11 @@ from datetime import datetime
 from sqlalchemy import and_, case, func, literal, select, union_all
 from sqlalchemy.orm import Session
 
+from ..db import utcnow
 from ..domain.catalog import Currency
 from ..domain.wallet import WalletEvent
-from ..models import REF_PREFIX, Attachment, Order, Payment, PaymentReceipt, Refund
+from ..models import REF_PREFIX, Attachment, Order, Payment, PaymentReceipt, Refund, Reservation
+from .reservations import reservation_summary
 
 
 def wallet_events(
@@ -33,13 +35,16 @@ def wallet_events(
     rows = select(e.order_id, e.at.label("occurred_at"), e.kind, e.amount,
                   e.fallback.label("by_confirmation"), Order.market,
                   Order.snapshot["name"].as_string().label("product_name"), Attachment.id.label("document_id"),
-                  Attachment.filename, Attachment.kind.label("document_kind")
+                  Attachment.filename, Attachment.kind.label("document_kind"), Reservation
                   ).join_from(events, Order, Order.id == e.order_id).outerjoin(Attachment, and_(
                       Attachment.order_id == Order.id, REF_PREFIX + Attachment.id == e.proof,
                       Attachment.kind == case((e.kind == "REFUNDED", "REFUND"), else_="PAYMENT"),
+                  )).outerjoin(Reservation, and_(
+                      Reservation.order_id == Order.id, e.kind.in_(("PENDING", "VERIFYING")),
                   )).where(
                       Order.buyer_organization_id == organization_id, Order.currency == currency,
                       e.at >= start, e.at < end,
                   ).order_by(e.at.desc(), e.kind, e.key)
-    for row in db.execute(rows).yield_per(500).mappings():
-        yield WalletEvent(**row)
+    now = utcnow()
+    for row in db.execute(rows).yield_per(500):
+        yield WalletEvent(*row[:-1], compute_reservation=reservation_summary(row[-1], now))

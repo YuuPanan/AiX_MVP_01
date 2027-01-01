@@ -17,7 +17,7 @@ from aix.main import create_app
 from tests.aix02_authorization import create_company, credentials, funded_order, issue_quote, login, request, rfq_body
 from tests.aix03_trade import product
 from tests.aix04_gateway import chat
-from tests.aix05_compute import create_order
+from tests.aix05_compute import assert_shortage, create_order, scheduled_quote
 from tests.aix07_pause import change_pause
 from tests.scratch import verify_scratch
 
@@ -45,7 +45,7 @@ def single_market(auth, buyer, seller, company, gpu, token):
             assert not rows["TOKEN_API"]["enabled"] and rows["TOKEN_API"]["effective_paused"]
             assert rows["COMPUTE"]["enabled"] and not rows["COMPUTE"]["effective_paused"]
             request(client, "POST", "/rfqs", buyer, status=409, json=token)
-            assert create_order(client, gpu, company, buyer, seller, datetime.now(UTC) + timedelta(days=1))
+            assert create_order(client, gpu, company, buyer, seller, datetime.now(UTC) + timedelta(hours=8))
             set_market(client, auth, "TOKEN_API", False, rows["TOKEN_API"]["updated_at"], status=409)
     with patch.dict(environ, AIX_MARKET_MODE="token_api"), TestClient(create_app()) as client:
         assert markets(client, auth)["COMPUTE"]["effective_paused"]
@@ -106,7 +106,10 @@ def main():
         request(client, "POST", f"/quotes/{quote['id']}/accept", buyer, status=409)
         assert request(client, "POST", f"/quotes/{api_quote['id']}/accept", buyer).json()["id"] == active["id"]
         chat(client, active, buyer, str(uuid4()), status=409)
-        assert create_order(client, gpu, company, buyer, seller, datetime.now(UTC) + timedelta(days=1))
+        # The fixture's resource rights expire in 24 hours. Only the covered window can trade.
+        outside = scheduled_quote(client, gpu, company, buyer, seller, datetime.now(UTC) + timedelta(days=1))
+        assert_shortage(client, outside, buyer, seller, 0)
+        assert create_order(client, gpu, company, buyer, seller, datetime.now(UTC) + timedelta(hours=8))
         print("PASS parallel toggle has one winner, persisted block on API only, retries and GPU acceptance preserved")
         change_pause(client, "/admin/intake", ops, True)
         assert all(x["effective_paused"] for x in markets(client, ops).values())

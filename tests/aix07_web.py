@@ -18,6 +18,7 @@ from sqlalchemy.exc import ProgrammingError, TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session
 
 from tests.aix07_recovery import PROFILE, PYTHON, ROOT, clean_env, read_target
+from tests.scratch import LOCAL_WEB_LIMITS
 
 
 def forbidden_writes(runtime):
@@ -71,7 +72,9 @@ def exercise_web(env, runtime, fixtures, output, provider_key):
         port_probe.bind(("127.0.0.1", 0))
         port = port_probe.getsockname()[1]
     log_path = output / "web.log"
-    with log_path.open("wb") as log, httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=5) as client:
+    with log_path.open("wb") as log, httpx.Client(
+        base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=5, limits=httpx.Limits(**LOCAL_WEB_LIMITS)
+    ) as client:
         server = subprocess.Popen([*PYTHON, "-m", "aix", "serve", "--port", str(port)], cwd=ROOT,
                                   env=env, stdout=log, stderr=subprocess.STDOUT)
         try:

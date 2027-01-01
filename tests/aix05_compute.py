@@ -60,26 +60,40 @@ def prepare_pool(client, company, seller, operator, buyer_company, buyer):
     resource = request(client, "POST", "/compute/resources", seller, status=201,
                        json={**bad, "ownership_reference": rights}).json()
     assert resource["verified_at"] is None and resource["gpu_count"] == 1
-    unverified = create_order(client, sku, buyer_company, buyer, seller, datetime.now(UTC) + timedelta(hours=1))
-    request(client, "POST", f"/orders/{unverified['id']}/contract", operator, status=409,
-            json=contract_payload(client, unverified, operator))
-    reservation(client, unverified, buyer, status=404)
+    window = datetime.now(UTC) + timedelta(hours=1)
+    unverified = scheduled_quote(client, sku, buyer_company, buyer, seller, window)
+    assert_shortage(client, unverified, buyer, seller, 0)
     verification = f"/compute/resources/{resource['id']}/verification"
     note = {"note": "Reviewed the two scanned synthetic PDF files"}
     request(client, "POST", verification, seller, status=403, json=note)
     reviewed = request(client, "POST", verification, operator, json=note).json()
     assert reviewed["verified_by"] and reviewed["verified_at"]
+    oversized = scheduled_quote(client, sku, buyer_company, buyer, seller, window, count=2)
+    assert_shortage(client, oversized, buyer, seller, 1)
     assert reviewed["ownership_reference"] == rights and reviewed["benchmark_reference"] == benchmark
     print(f"PASS pool {resource['id']} distinct uploaded rights and benchmark reviewed by operations; "
-          "unscoped attachment and equal SHA 422, supplier self-review 403, unverified pool hold 409")
+          "unscoped attachment and equal SHA 422, supplier self-review 403, zero and insufficient capacity blocked before order creation")
     return sku, resource["id"]
 
 
-def create_order(client, sku, company, buyer, seller, starts_at):
-    offer = issue_quote(client, {
+def assert_shortage(client, offer, buyer, seller, available):
+    blocked = request(client, "POST", f"/quotes/{offer['id']}/accept", buyer, status=409)
+    assert blocked.headers["X-AIX-Error-Code"] == "error.capacity_short"
+    for auth in (buyer, seller):
+        rfq = request(client, "GET", f"/rfqs/{offer['rfq_id']}", auth).json()
+        assert rfq["available_gpus"] == available and rfq["state"] == "QUOTED"
+        assert not request(client, "GET", "/orders", auth, params={"rfq_id": rfq["id"]}).json()
+
+
+def scheduled_quote(client, sku, company, buyer, seller, starts_at, count=1):
+    return issue_quote(client, {
         "organization_id": company, "product_id": sku, "requirements": "AIX-05 synthetic single GPU window",
-        "compute_schedule": {"gpu_count": 1, "starts_at": starts_at.isoformat(), "duration_hours": 2},
+        "compute_schedule": {"gpu_count": count, "starts_at": starts_at.isoformat(), "duration_hours": 2},
     }, buyer, seller)
+
+
+def create_order(client, sku, company, buyer, seller, starts_at):
+    offer = scheduled_quote(client, sku, company, buyer, seller, starts_at)
     return request(client, "POST", f"/quotes/{offer['id']}/accept", buyer).json()
 
 
@@ -110,6 +124,18 @@ def exercise_reservation_race(client, sku, resource, company, buyer, seller, ope
     assert sorted(statuses) == [200, 409], [(result.status_code, result.text) for result in results]
     first = statuses.index(200)
     winner, loser = orders[first], orders[1 - first]
+    failed = payloads[1 - first]["evidence_ref"]
+    path = f"/orders/{loser['id']}/attachments"
+    for headers in (buyer, seller):
+        assert request(client, "GET", path, headers).json() == []
+        request(client, "GET", path + "/" + failed.split(":")[1], headers, status=404)
+    assert request(client, "GET", path, operator).json()[0]["reference"] == failed
+    for auth in (operator, buyer, seller):
+        stale = request(client, "GET", f"/orders/{loser['id']}", auth).json()
+        assert stale["available_gpus"] == 0 and stale["contract"] is None
+    retry = request(client, "POST", f"/quotes/{winner['quote_id']}/accept", buyer).json()
+    assert retry["id"] == winner["id"]
+    assert_shortage(client, scheduled_quote(client, sku, company, buyer, seller, starts_at), buyer, seller, 0)
     current = reservation(client, winner, buyer)
     assert current["status"] == "HELD" and current["gpu_count"] == 1 and current["resource_id"] == resource
     reservation(client, loser, buyer, status=404)
@@ -163,6 +189,21 @@ def expire_and_verify_credit(client, winner, loser, loser_contract, buyer, selle
             assert item["payment_pending_verification"] is pending
             assert "payment_instructions" not in item and "resource_id" not in item
 
+        for auth in (buyer, seller):
+            bills = request(client, "GET", "/billing/statements", auth, params={"with_reservation": True}).json()
+            row, = [line for line in bills if line["order_id"] == winner["id"]]
+            assert row["compute_reservation"] == item["compute_reservation"]
+        company = winner["buyer_organization_id"]
+        query = {"month": winner["created_at"][:7], "currency": winner["currency"]}
+        ledger = request(client, "GET", f"/organizations/{company}/wallet", buyer, params=query).json()
+        event, = [line for line in ledger["items"] if line["order_id"] == winner["id"]]
+        assert event["kind"] == ("VERIFYING" if pending else "PENDING")
+        assert event["compute_reservation"] == item["compute_reservation"]
+        report = request(client, "GET", f"/organizations/{company}/procurement", buyer,
+                         params={"month": query["month"]}).json()
+        price, = [line for line in report["history"] if line["order_id"] == winner["id"]]
+        assert price["compute_reservation"] == item["compute_reservation"]
+
     check_lists("HELD")
     expire_hold(winner)
     check_lists("EXPIRED")
@@ -173,6 +214,15 @@ def expire_and_verify_credit(client, winner, loser, loser_contract, buyer, selle
     assert request(client, "GET", path, operator).json()["contract"]["payment_instructions"] is None
     queue(client, operator, {**winner, "state": "PAYMENT_PENDING"}, "EXPIRED_RESERVATION")
     request(client, "POST", f"/orders/{loser['id']}/contract", operator, json=loser_contract)
+    other = contract_payload(client, loser, operator)
+    endpoint = f"/orders/{loser['id']}"
+    request(client, "POST", endpoint + "/contract", operator, json=loser_contract)
+    request(client, "POST", endpoint + "/contract", operator, json={**other, "version": "v2"}, status=409)
+    for auth in (buyer, seller):
+        file, = request(client, "GET", endpoint + "/attachments", auth).json()
+        assert file["reference"] == loser_contract["evidence_ref"]
+        request(client, "GET", endpoint + "/attachments/" + file["id"], auth)
+        request(client, "GET", endpoint + "/attachments/" + other["evidence_ref"].split(":")[1], auth, status=404)
     reused = reservation(client, loser, buyer)
     assert reused["resource_id"] == expired["resource_id"] and reused["starts_at"] == expired["starts_at"]
     print(f"PASS expired {winner['id']} hides buyer payment instructions; full window taken by {loser['id']}")

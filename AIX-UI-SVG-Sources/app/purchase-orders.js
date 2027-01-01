@@ -374,7 +374,7 @@ export async function purchaseBoard(ctx, panel, saved, focused, target, renderOr
         if (!facts) return;
         // Keep both editors intact when opening more information on the selected order.
         event.preventDefault();
-        if (event.currentTarget.hash !== location.hash) history.pushState(null, "", event.currentTarget.hash);
+        if (event.currentTarget.hash !== location.hash) ctx.updateFragment(event.currentTarget.hash);
         revealOrderSection(facts);
       };
       nav.querySelector("button").onclick = () => {
@@ -382,7 +382,7 @@ export async function purchaseBoard(ctx, panel, saved, focused, target, renderOr
         void choose(item);
       };
       if (kind === first && saved[kind] !== item.id) {
-        history.replaceState(null, "", "#orders/" + encodeURIComponent(item.id) + "/overview");
+        ctx.updateFragment("#orders/" + encodeURIComponent(item.id) + "/overview", true);
         panel.querySelector("select[name=state]").value = item.state;
       }
       saved[kind] = item.id;

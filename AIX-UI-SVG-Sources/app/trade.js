@@ -4,7 +4,8 @@ import { mobileProduct } from "./mobile-trade.js";
 import { showCover } from "./product-ui.js";
 import { glyph, marketIcon } from "./icons.js";
 import { restriction, eligibilityNote, productPath, requiredRegion, selectedConditions } from "./regions.js";
-import { bindContact, bindInquiry, bindBlockedInquiry, inquiryBlock, detailFacts } from "./listing.js";
+import { bindContact, bindInquiry, bindBlockedInquiry, inquiryBlock, detailFacts, capacityText } from "./listing.js";
+import { rescheduleInquiry } from "./navigation.js";
 import { buyerName, quoteBreakdown, short, watchDeadlines } from "./order-ui.js";
 import { buyerAvatar, markRead, renderInbox, watchMessages } from "./notifications.js";
 import { bindStatusFilters, statusFilters, supplierIcon } from "./supplier-ui.js";
@@ -43,6 +44,20 @@ function rfqStart(rfq) {
 
 function schedulePassed(rfq) {
   return rfqStart(rfq) <= Date.now();
+}
+
+function acceptanceDeadline(rfq, expiry) {
+  const start = rfqStart(rfq), end = Date.parse(expiry);
+  return Math.min(Number.isFinite(start) ? start : Infinity, Number.isFinite(end) ? end : Infinity);
+}
+
+function offerDeadline(rfq, quote) {
+  if (["ACCEPTED", "DECLINED"].includes(quote.state)) return quoteStates[quote.state];
+  const end = acceptanceDeadline(rfq, quote.expires_at);
+  const expired = quote.state === "EXPIRED" || end <= Date.now();
+  const status = expired ? quoteStates.EXPIRED : quoteStates[quote.state] ?? quote.state;
+  const key = end === rfqStart(rfq) ? "quote.cutoff_start" : "quote.expiration";
+  return msg(key, { status, expiry: time(end) });
 }
 
 function rfqStatus(rfq) {
@@ -102,10 +117,20 @@ function bindPager(ctx, panel, handler) {
   });
 }
 
-async function renderTrust(ctx, panel, productId) {
-  const body = panel.querySelector("[data-trust-content]");
+function bindTrust(ctx, panel, productId) {
+  const section = panel.querySelector("[data-trust]");
+  const body = section.querySelector("[data-trust-content]");
+  section.addEventListener("toggle", () => {
+    if (section.open && !body.hasAttribute("aria-busy")) void renderTrust(ctx, body, productId);
+  });
+}
+
+async function renderTrust(ctx, body, productId) {
+  body.setAttribute("aria-busy", "true");
+  markup(body, `<p role="status">${msg("trust.loading")}</p>`);
   try {
     const trust = await ctx.api(`/products/${itemId(productId)}/trust`);
+    if (!ctx.current()) return;
     const escape = ctx.escape;
     const stamp = (value) => value ? dateText(value, "utc") : "—";
     markup(body, `
@@ -124,7 +149,9 @@ async function renderTrust(ctx, panel, productId) {
           <dd>${msg("trust.metric_sample", { value, count: metric.sample_count })}<br><small>${msg("trust.definition." + metric.key)}</small></dd></div>`;
       }).join("")}</dl></section>`);
   } catch {
-    markup(body, `<p role="alert">${msg("trust.failed")}</p>`);
+    if (ctx.current()) markup(body, `<p role="alert">${msg("trust.failed")}</p>`);
+  } finally {
+    body.removeAttribute("aria-busy");
   }
 }
 
@@ -161,28 +188,28 @@ async function renderProduct(ctx, id) {
     </form></details>` : `<button type="button" class="primary" data-blocked-inquiry>${msg("rfq.create")}</button>`}
     </div>
     <details class="record" data-trust><summary>${msg("trust.profile")}</summary>
-      <div class="stack" data-trust-content><p role="status">${msg("trust.loading")}</p></div>
+      <div class="stack" data-trust-content></div>
     </details>
   </section>`, "beforeend");
 
   const hero = panel.querySelector(".product-hero");
   showCover(ctx, hero.querySelector("img"), product);
-  bindBlockedInquiry(ctx, panel, blocked);
+  const explainBlock = bindBlockedInquiry(ctx, panel, blocked, product);
   const form = panel.querySelector("[data-rfq]");
   bindContact(ctx,panel,product.supplier_id,id,() => {
-    if (blocked) return ctx.showPurchaseIssue(blocked);
+    if (blocked) return explainBlock(true);
     form.closest("details").open = true;
     ctx.notify(msg("vendor.first_item"));
     form.elements.requirements.focus();
   });
+  if (form) bindInquiry(ctx, form, product, scheduled);
+  bindTrust(ctx, panel, product.id);
   await detailFacts(ctx, product, panel, units[product.unit] ?? product.unit);
   if (!ctx.current()) return;
   if (form && location.hash.endsWith("/quote")) {
     form.closest("details").open = true;
     form.scrollIntoView({block: "center"});
   }
-  if (form) bindInquiry(ctx, form, product, scheduled);
-  await renderTrust(ctx, panel, product.id);
 }
 
 function lookupDialog() {
@@ -391,9 +418,7 @@ async function buyerInquiries(ctx, panel, header) {
         };
       }
       watch(items.map(rfq => {
-        const start = rfqStart(rfq);
-        const until = Date.parse(rfq.overview.quoted_until);
-        const end = Math.min(start || Infinity, until || Infinity);
+        const end = acceptanceDeadline(rfq, rfq.overview.quoted_until);
         return end > Date.now() && rfq.overview.status !== "EXPIRED" ? end : NaN;
       }), () => { if (current()) void load(state, offset, id); });
     } catch (error) {
@@ -598,7 +623,9 @@ async function renderRfq(ctx, id, route) {
   }
   const canQuote = ctx.role === "operator" || (ctx.role === "supplier" && ctx.organizationId === rfq.supplier_organization_id);
   const passed = schedulePassed(rfq);
-  const canAccept = !passed && buyer && ctx.organizationId === rfq.buyer_organization_id && rfq.state === "QUOTED";
+  const scheduled = product && rfq.compute_schedule && ["SUBMITTED", "QUOTED"].includes(rfq.state);
+  const shortfall = scheduled && rfq.available_gpus != null && rfq.available_gpus < rfq.compute_schedule.gpu_count;
+  const canAccept = !shortfall && !passed && buyer && ctx.organizationId === rfq.buyer_organization_id && rfq.state === "QUOTED";
   let matchingOrder;
   if (rfq.state === "ACCEPTED") {
     const related = await ctx.api(ctx.scoped("/orders", { rfq_id: rfq.id, limit: 1 }));
@@ -613,7 +640,12 @@ async function renderRfq(ctx, id, route) {
     `<div class="row"><a href="#messages/${itemId(id)}">${msg("quote.conversation")}</a>
       <button type="button" class="secondary" data-refresh-quotes>${msg("quote.refresh")}</button></div>
     ${rfqSummary(ctx, rfq, product, quotes)}`}
+    ${buyer && product && restriction(product) && ["SUBMITTED", "QUOTED"].includes(rfq.state)
+      ? `<p class="notice">${restriction(product)} <a href="#product/${itemId(product.id)}">${msg("market.details")}</a></p>` : ""}
     <p class="notice" role="status" data-rfq-window${passed ? "" : " hidden"}>${msg("rfq.reschedule")}</p>
+    ${scheduled ? `<p data-quote-capacity class="${shortfall ? "notice" : "muted"}"${passed ? " hidden" : ""}>
+      ${capacityText(rfq.available_gpus, rfq.compute_schedule.gpu_count)}</p>` : ""}
+    ${scheduled && buyer ? `<button type="button" class="secondary" data-reschedule${shortfall || passed ? "" : " hidden"}>${msg("capacity.change")}</button>` : ""}
     <section class="stack quote-history" aria-label="${msg("quote.supplier")}"${!buyer && !quotes.length && (passed || (ctx.role === "supplier" && product && rfq.state === "SUBMITTED")) ? " hidden" : ""}>
       ${buyer ? `<div class="purchase-heading"><h2>${msg("quote.supplier")} <span>${msg("purchase.offers", { count: decimal(quotes.length) })}</span></h2>
         <button type="button" class="secondary" data-refresh-quotes><span aria-hidden="true">↻</span> ${msg("quote.refresh")}</button></div>`
@@ -635,7 +667,9 @@ async function renderRfq(ctx, id, route) {
         <p>${escape(money(quote.snapshot.unit_price, quote.snapshot.currency))} / ${escape(units[quote.snapshot.unit] ?? quote.snapshot.unit)}</p>
         ${quoteBreakdown(quote.snapshot, quote.id, escape)}
         <p>${escape(quote.snapshot.terms)}</p>
-        <p data-offer-expiry>${msg("quote.expiration", { status: quoteStates[quote.state] ?? quote.state, expiry: time(quote.expires_at) })}</p>
+        <p data-offer-expiry>${offerDeadline(rfq, quote)}</p>
+        ${quote.state === "ACCEPTED" || quote.state === "DECLINED" || rfqStart(rfq) < Date.parse(quote.expires_at)
+          ? `<details><summary>${msg("quote.original")}</summary>${time(quote.expires_at)}</details>` : ""}
         ${unavailable ? `<p class="muted">${escape(unavailable)}</p>` : ""}
         ${canAccept && quote.state === "SENT" && !unavailable ? `<form data-accept-quote="${escape(quote.id)}">
           ${quote.snapshot.buyer_organization_name ? `<p data-procurement-subject>${msg("rfq.buyer", { name: buyerName(quote.snapshot) })}</p>` : ""}
@@ -664,6 +698,7 @@ async function renderRfq(ctx, id, route) {
           <div><strong>${msg("quote.total")}</strong><output data-quote-total></output></div>
           <p>${msg("quote.explanation", { quantity: decimal(rfq.quantity), unit: units[product.unit] ?? product.unit })}</p></aside>
         <label>${msg("quote.deadline")}<input name="expires_at" type="datetime-local" value="${localTime(24)}" required></label>
+        ${rfq.compute_schedule ? '<p class="muted" data-deadline-preview role="status"></p>' : ""}
         <label>${msg("quote.terms")}<textarea name="terms" maxlength="3000" required></textarea></label>
         <button type="submit" class="primary">${msg("quote.send")}</button>
       </form></section>` : ""}
@@ -674,12 +709,16 @@ async function renderRfq(ctx, id, route) {
   </div>`, "beforeend");
   if (buyer || ctx.role === "supplier") requestCover(ctx, panel.querySelector(".request-picture"), product);
   const watch = watchDeadlines(ctx);
-  const deadlines = [rfqStart(rfq)];
-  if (buyer) deadlines.push(...quotes.map(q => q.state === "SENT" ? Date.parse(q.expires_at) : NaN));
+  const reschedule = panel.querySelector("[data-reschedule]");
+  const changeWindow = () => rescheduleInquiry(ctx, rfq, "rfqs/" + itemId(id));
+  reschedule?.addEventListener("click", changeWindow);
+  const deadlines = [rfqStart(rfq), ...quotes.map(q => q.state === "SENT" ? Date.parse(q.expires_at) : NaN)];
   watch(deadlines, index => {
     const badge = panel.querySelector("[data-rfq-status]");
     if (index === 0) {
       panel.querySelector("[data-rfq-window]").hidden = false;
+      panel.querySelector("[data-quote-capacity]")?.setAttribute("hidden", "");
+      if (reschedule) reschedule.hidden = false;
       if (!buyer && !quotes.length) panel.querySelector(".quote-history").hidden = true;
       for (const action of panel.querySelectorAll("[data-quote] [type=submit], [data-accept-quote]")) action.hidden = true;
       if (!buyer) setText(badge, msg("rfq.start_passed"));
@@ -688,13 +727,14 @@ async function renderRfq(ctx, id, route) {
       const state = inquiryState(rfq, quotes);
       badge.dataset.state = state;
       setText(badge, inquiryStates[state]);
-      panel.querySelectorAll("[data-offer-expiry]").forEach((row, i) => {
-        const q = quotes[i];
-        if (q.state !== "SENT" || (!schedulePassed(rfq) && Date.parse(q.expires_at) > Date.now())) return;
-        setText(row, msg("quote.expiration", { status: quoteStates.EXPIRED, expiry: time(q.expires_at) }));
-        row.closest("article").querySelector("[data-accept-quote]")?.remove();
-      });
     }
+    panel.querySelectorAll("[data-offer-expiry]").forEach((row, i) => {
+      const q = quotes[i];
+      if (q.state !== "SENT" || acceptanceDeadline(rfq, q.expires_at) > Date.now()) return;
+      setText(row, offerDeadline(rfq, q));
+      row.closest("article").querySelector("[data-accept-quote]")?.remove();
+    });
+    if (schedulePassed(rfq)) panel.querySelector("[data-deadline-preview]")?.remove();
   });
   const refreshQuotes = () => {
     ctx.notify("");
@@ -703,6 +743,19 @@ async function renderRfq(ctx, id, route) {
   panel.querySelector("[data-refresh-quotes]").addEventListener("click", refreshQuotes);
   const quote = panel.querySelector("[data-quote]");
   if (quote) {
+    const deadline = quote.querySelector("[data-deadline-preview]");
+    if (deadline) {
+      const expiry = quote.elements.expires_at;
+      const previewDeadline = () => {
+        if (!expiry.value) return setText(deadline, msg("quote.deadline"));
+        const end = acceptanceDeadline(rfq, expiry.value);
+        const startsFirst = end === rfqStart(rfq);
+        deadline.classList.toggle("notice", startsFirst);
+        setText(deadline, msg(startsFirst ? "quote.start_limit" : "quote.accept_limit", { expiry: time(end) }));
+      };
+      expiry.addEventListener("input", previewDeadline);
+      previewDeadline();
+    }
     const total = quote.querySelector("[data-quote-total]");
     const rows = quote.querySelector("[data-fee-rows]");
     const add = quote.querySelector("[data-add-fee]");
@@ -784,7 +837,14 @@ async function renderRfq(ctx, id, route) {
         order = await post(ctx, `/quotes/${itemId(form.dataset.acceptQuote)}/accept`);
       } catch (error) {
         if (![403, 404, 409, 503].includes(error.status)) throw error;
-        ctx.showNotice(msg("quote.cannot_accept"), errorText(error), msg("quote.refresh"), refreshQuotes);
+        if (reschedule && ["error.capacity_short", "error.authorization_window", "error.start_time"].includes(error.code)) {
+          reschedule.hidden = false;
+          const preview = panel.querySelector("[data-quote-capacity]");
+          preview.className = "notice";
+          setText(preview, errorText(error));
+          for (const action of panel.querySelectorAll("[data-accept-quote]")) action.remove();
+          ctx.showNotice(msg("quote.cannot_accept"), errorText(error), msg("capacity.change"), changeWindow);
+        } else ctx.showNotice(msg("quote.cannot_accept"), errorText(error), msg("quote.refresh"), refreshQuotes);
         return;
       }
       ctx.notify(msg("quote.accepted"));
@@ -975,7 +1035,7 @@ async function renderThread(ctx, id) {
 
 export function renderTrade(ctx, page, id) {
   if (ctx.mobile) {
-    if (page === "product" && id) return mobileProduct(ctx, id, location.hash.split("/")[2] === "quote", renderTrust);
+    if (page === "product" && id) return mobileProduct(ctx, id, location.hash.split("/")[2] === "quote", bindTrust);
   }
   if (page === "product") return renderProduct(ctx, id);
   if (page === "messages" && id === "system" && ["supplier", "buyer"].includes(ctx.role)) return renderRfqList(ctx, page, true);

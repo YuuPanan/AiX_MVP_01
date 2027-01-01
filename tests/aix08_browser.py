@@ -72,6 +72,25 @@ def submit(page, text, route, status=200, method="POST"):
     return result
 
 
+def expect_local_rejection(page, action, error):
+    if language == "en":
+        check_labels(page)
+    writes = []
+
+    def observe(request):
+        if request.method == "POST":
+            writes.append(request.url.split("?")[0])
+
+    page.on("request", observe)
+    try:
+        target = form(page, ui(action))
+        button(target, ui(action)).click()
+        expect(target.get_by_role("alert")).to_contain_text(ui(error))
+        assert not writes, writes
+    finally:
+        page.remove_listener("request", observe)
+
+
 def form(page, label):
     return page.locator("form").filter(has=button(page, label))
 
@@ -95,7 +114,11 @@ def file(form, name):
 
 def view_trust(page, status):
     trust = page.locator("[data-trust]")
-    trust.locator("summary").click()
+    expect(trust).to_be_visible()
+    expect(trust.locator("[data-trust-content]")).to_be_empty()
+    with page.expect_response(lambda response: response.url.endswith("/trust")) as result:
+        trust.locator("summary").click()
+    assert result.value.status == 200
     expect(trust.locator("strong")).to_have_text(status)
     expect(trust.get_by_text(ui("trust.updated", time="").strip(), exact=False)).to_be_visible()
     return trust
@@ -260,15 +283,16 @@ def verify_credit(buyer, seller, ops, order, evidence_dir):
          currency=order["currency"], credited_at=local_time(), note="Synthetic bank statement checked")
     credit_bytes = file(credit, f"{market}-independent-credit")
     assert receipt_bytes != credit_bytes
-    submit(ops, ui("payment.confirm"), "/review", 422)
-    expect(credit.get_by_role("alert")).to_contain_text(ui("error.deposit_mismatch"))
+    expect_local_rejection(ops, "payment.confirm", "error.payment_mismatch")
+    fill(credit, amount=order["amount"], external_reference=str(uuid4()))
+    expect_local_rejection(ops, "payment.confirm", "error.deposit_mismatch")
     if market == "TOKEN_API":
         ops.screenshot(path=evidence_dir / "02-credit-mismatch.png")
-    fill(credit, amount=order["amount"])
+    fill(credit, external_reference=reference)
     ops.screenshot(path=evidence_dir / f"{market}-credit.png")
     submit(ops, ui("payment.confirm"), "/review")
     submit(ops, ui("ops.start"), "/start-fulfillment")
-    print(f"PASS Chromium {market} {order_id}: both signatures, original contract download, wrong credit 422, independent credit accepted")
+    print(f"PASS Chromium {market} {order_id}: both signatures, original contract download, wrong credit blocked before upload, independent credit accepted")
 
 
 def resolve_dispute(buyer, ops, output):
@@ -382,13 +406,12 @@ def verify_refund(buyer, ops, client, order, buyer_headers):
     confirmation = form(ops, ui("refund.verify"))
     fill(confirmation, external_reference=f"local-refund-{uuid4()}", received_at=local_time(), amount="3.00", currency=order["currency"])
     file(confirmation, "compute-synthetic-refund")
-    submit(ops, ui("refund.verify"), f"{refund_path}/confirm", 422)
-    expect(confirmation.get_by_role("alert")).to_contain_text(ui("error.refund_mismatch"))
+    expect_local_rejection(ops, "refund.verify", "error.refund_mismatch")
     fill(confirmation, amount="2.00")
     assert submit(ops, ui("refund.verify"), f"{refund_path}/confirm").json()["state"] == "PROCESSED"
     button(buyer, ui("order.refresh")).click()
     expect(buyer.get_by_text(ui("payment.status.partial"), exact=True).first).to_be_visible()
-    print(f"PASS Chromium Compute {refund['id']}: approved refund still zero, wrong amount 422, independent proof confirms CNY 2.00")
+    print(f"PASS Chromium Compute {refund['id']}: approved refund still zero, wrong amount blocked before upload, independent proof confirms CNY 2.00")
 
 
 def check_statement(page, client, order, headers, evidence_dir):

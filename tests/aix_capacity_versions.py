@@ -11,7 +11,7 @@ from aix.main import create_app
 from aix.models import AuditLog
 from tests.aix02_authorization import authorize, create_company, request
 from tests.aix03_trade import product
-from tests.aix05_compute import contract_payload, create_order, reservation
+from tests.aix05_compute import assert_shortage, contract_payload, create_order, reservation, scheduled_quote
 from tests.aix_operations import staff
 from tests.scratch import verify_scratch
 
@@ -44,12 +44,14 @@ def main():
         assert free(start) == 0
         later = start + timedelta(hours=3)
         assert free(later) == 1
+        awaiting_archive = create_order(client, key, company, buyer, seller, later)
         renewed = authorize(client, gpu["supplier_id"], seller, ops, kind="COMPUTE_RIGHTS")
         version = request(client, "POST", f"/products/{key}/publish", ops, json={"evidence_id": renewed}).json()["version"]
         assert version == resource["product_version"] + 1
         assert free(later) == 0, "Old pool still advertised under the new publication"
-        order = create_order(client, key, company, buyer, seller, later)
-        archive(order, 409)
+        archive(awaiting_archive, 409)
+        offer = scheduled_quote(client, key, company, buyer, seller, later)
+        assert_shortage(client, offer, buyer, seller, 0)
         path = f"/compute/resources/{resource['id']}/verification"
         body = {"note": "Review original evidence against renewed listing"}
         request(client, "POST", path, ops, status=409, json=body)
@@ -59,6 +61,7 @@ def main():
         assert reviewed.json()["id"] == resource["id"] and reviewed.json()["product_version"] == version
         request(client, "POST", path, ops, status=409, json={**body, "product_version": version})
         assert free(later) == 1 and free(start) == 0
+        order = request(client, "POST", f"/quotes/{offer['id']}/accept", buyer).json()
         archive(order, 200)
         assert reservation(client, order, buyer)["resource_id"] == previous["resource_id"]
         assert reservation(client, held, buyer) == previous

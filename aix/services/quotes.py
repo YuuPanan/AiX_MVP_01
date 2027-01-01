@@ -18,7 +18,7 @@ from ..settings import processing_country
 from .catalog import get_published_product, require_open_intake
 from .orders import BUYERS, get_order, get_rfq, require_order_state, SELLERS
 from .regions import require_regions
-from .reservations import check_reorder_compute_window, ensure_compute_reservation
+from .reservations import check_compute_window, ensure_compute_reservation
 
 
 def open_rfq_window(now):
@@ -100,7 +100,7 @@ def create_rfq(db: Session, user: User, payload: RFQInput, product: Product, *, 
     if supplier.organization_id == payload.organization_id:
         raise BusinessError(409, "Buyer and supplier must be different organizations")
     if source is not None and schedule is not None:
-        check_reorder_compute_window(db, product, schedule)
+        check_compute_window(db, product, schedule)
     rfq = RFQ(
         buyer_organization_id=payload.organization_id, supplier_organization_id=supplier.organization_id,
         product_id=product.id, quantity=quantity, requirements=payload.requirements or "", compute_schedule=schedule,
@@ -182,7 +182,7 @@ def issue_quote(db: Session, user: User, rfq_id: str, payload: QuoteInput) -> Qu
     if rfq.reorder_of_order_id is not None:
         require_matching_reorder_product(db.get(Order, rfq.reorder_of_order_id), product)
         if rfq.compute_schedule is not None:
-            check_reorder_compute_window(db, product, rfq.compute_schedule)
+            check_compute_window(db, product, rfq.compute_schedule)
     if payload.expires_at <= utcnow():
         raise BusinessError(422, "Quote expiration must be in the future")
     supplier = db.get(Supplier, product.supplier_id)
@@ -241,6 +241,10 @@ def accept_quote(db: Session, user: User, quote_id: str) -> Order:
         raise BusinessError(409, "Product changed after the quote was issued")
     if rfq.reorder_of_order_id is not None:
         require_matching_reorder_product(db.get(Order, rfq.reorder_of_order_id), product)
+    elif schedule := quote.snapshot.get("compute_schedule"):
+        # Standard RFQs can negotiate before stock is available. Reorders reserve below.
+        # Recheck again at archive: another contract may claim these cards meanwhile.
+        check_compute_window(db, product, schedule)
     snapshot = {**quote.snapshot, "quote_id": quote.id, "buyer_accepted_by": user.id, "amount": str(quote.amount)}
     # A gateway may have been assigned since quotation. Preserve the binding for future calls.
     if product.market == "TOKEN_API" and regions["deployment_country"]:

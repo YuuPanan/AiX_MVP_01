@@ -6,6 +6,7 @@ from typing import NamedTuple
 from pydantic import AwareDatetime, BaseModel
 
 from .catalog import Currency
+from .compute import ComputeReservationSummary
 from .trade import ZERO
 
 
@@ -24,6 +25,7 @@ class WalletEntry(BaseModel):
     amount: Decimal
     by_confirmation: bool
     document: WalletDocument | None
+    compute_reservation: ComputeReservationSummary | None = None
 
 
 class WalletDay(BaseModel):
@@ -57,6 +59,7 @@ class WalletEvent(NamedTuple):
     document_id: str | None
     filename: str | None
     document_kind: str | None
+    compute_reservation: ComputeReservationSummary | None = None
 
 
 def build_wallet(
@@ -74,7 +77,7 @@ def build_wallet(
             report.items.append(WalletEntry(
                 order_id=event.order_id, product_name=event.product_name, market=event.market,
                 occurred_at=event.occurred_at, kind=event.kind, amount=event.amount,
-                by_confirmation=event.by_confirmation, document=document,
+                by_confirmation=event.by_confirmation, document=document, compute_reservation=event.compute_reservation,
             ))
         report.total += 1
         if event.kind == "PENDING":

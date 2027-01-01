@@ -40,6 +40,7 @@ function productTerms(query = {}) {
     terms.starts_at = new Date(query.starts_at).toISOString();
   }
   if (query.renewal) terms.renewal = query.renewal;
+  if (query.reschedule) terms.reschedule = true;
   return terms;
 }
 
@@ -50,21 +51,33 @@ export function rememberRental(query) {
   }
 }
 
+export function rescheduleInquiry(ctx, source, parent) {
+  if (ctx.purchaseBlocked) return ctx.showPurchaseIssue();
+  const { product_id, compute_schedule, required_deployment_country } = source;
+  const { gpu_count, duration_hours } = compute_schedule;
+  ctx.marketSearch.returnTo = parent;
+  ctx.marketSearch.conditions = { ids: [product_id], query: {
+    gpu_count, duration_hours, required_deployment_country, reschedule: true,
+  }};
+  ctx.route("product/" + encodeURIComponent(product_id) + "/quote");
+}
+
 export function productNavigation(search, id, scope) {
   const saved = history.state?.productOrigin;
   const hash = location.hash;
-  if (saved?.hash === hash && saved.scope === scope && /^(?:market(?:\/(?:api|gpu|solutions|suppliers(?:\/[\da-f-]+)?))?|orders\/[\da-f-]+)$/.test(saved.parent)) {
+  if (saved?.hash === hash && saved.scope === scope && /^(?:market(?:\/(?:api|gpu|solutions|suppliers(?:\/[\da-f-]+)?))?|(?:orders|rfqs)\/[\da-f-]+)$/.test(saved.parent)) {
     search.returnTo = saved.parent;
     search.productReturn = {from: "#" + saved.parent, top: saved.top};
     search.conditions = {ids: [id], query: productTerms(saved.terms)};
   } else {
-    if (search.returnTo?.startsWith("orders/") && !search.conditions?.ids.includes(id)) search.returnTo = "market";
+    if (/^(orders|rfqs)\//.test(search.returnTo) && !search.conditions?.ids.includes(id)) search.returnTo = "market";
     const top = search.productReturn?.top ?? 0;
     const terms = productTerms(search.conditions?.ids.includes(id) ? search.conditions.query : {});
     history.replaceState({productOrigin: {hash, scope, parent: search.returnTo ?? "market", top, terms}}, "");
   }
   const parent = search.returnTo ?? "market";
   const backLabel = parent.startsWith("orders/") ? msg("renewal.back")
+    : parent.startsWith("rfqs/") ? msg("quote.back_rfqs")
     : parent === "market/solutions" ? msg("product.back_solutions")
     : parent === "market/suppliers" ? msg("vendor.back_list")
     : parent.startsWith("market/suppliers/") ? msg("product.back_supplier") : msg("product.back");

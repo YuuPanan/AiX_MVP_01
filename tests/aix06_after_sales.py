@@ -93,14 +93,13 @@ def refund_confirmation(client, path, operator, proof, *, status=200):
     return request(client, "POST", f"{path}/confirm", operator, status=status, json=proof).json()
 
 
-def overlap_order(client, sku, company, buyer, seller, operator, starts_at, *, status):
-    order = create_order(client, sku, company, buyer, seller, starts_at)
+def archive_overlap(client, order, operator, *, status):
     request(client, "POST", f"/orders/{order['id']}/contract", operator, status=status,
             json=contract_payload(client, order, operator))
     return order
 
 
-def verify_partial_then_full(client, order, other, sku, company, buyer, seller, operator, starts_at):
+def verify_partial_then_full(client, order, other, overlap, buyer, operator):
     path = f"/orders/{order['id']}"
     other_path = f"/orders/{other['id']}"
     total = Decimal(order["amount"])
@@ -112,9 +111,10 @@ def verify_partial_then_full(client, order, other, sku, company, buyer, seller, 
     other_proof = upload(client, other_path, "REFUND", operator)
     verify_ledger(client, order, buyer, "PAID", total, "0.00", "REFUND_REQUESTED")
     queue(client, operator, order, "PENDING_REFUND")
-    request(client, "POST", f"{path}/refund-requests", buyer, status=409, json={
+    pending = request(client, "POST", f"{path}/refund-requests", buyer, status=409, json={
         "amount": "1.00", "reason": "Synthetic duplicate pending refund",
     })
+    assert pending.headers["X-AIX-Error-Code"] == "error.refund_pending"
     refund_confirmation(client, refund, operator, proof, status=409)
     review(client, refund, buyer, status=403)
     approved = review(client, refund, operator)
@@ -138,19 +138,20 @@ def verify_partial_then_full(client, order, other, sku, company, buyer, seller, 
           f"event replay safe, partial CNY {part} recorded without releasing the pool; detail/list/CSV agree")
 
     remaining = total - part
-    request(client, "POST", f"{path}/refund-requests", buyer, status=422,
-            json={"amount": str(remaining + Decimal('0.01')), "reason": "Synthetic excessive amount"})
+    excess = request(client, "POST", f"{path}/refund-requests", buyer, status=422,
+                     json={"amount": str(remaining + Decimal('0.01')), "reason": "Synthetic excessive amount"})
+    assert excess.headers["X-AIX-Error-Code"] == "error.refund_excess"
     final_refund = refund_request(client, order, buyer, str(remaining))
     assert review(client, final_refund, operator)["state"] == "APPROVED"
     verify_ledger(client, order, buyer, "PAID", total, part, "REFUND_APPROVED")
     new_proof = confirmation(str(uuid4()), upload(client, path, "REFUND", operator), remaining, order["currency"])
     refund_confirmation(client, final_refund, operator, {**new_proof, "external_reference": reference}, status=409)
-    overlap_order(client, sku, company, buyer, seller, operator, starts_at, status=409)
+    archive_overlap(client, overlap, operator, status=409)
     recorded = refund_confirmation(client, final_refund, operator, new_proof)
     assert recorded["state"] == "PROCESSED" and recorded["capacity_review"] is None
     verify_ledger(client, order, buyer, "CANCELLED", total, total, "REFUNDED")
     assert reservation(client, order, buyer)["status"] == "RELEASED"
-    new_order = overlap_order(client, sku, company, buyer, seller, operator, starts_at, status=200)
+    new_order = archive_overlap(client, overlap, operator, status=200)
     assert reservation(client, new_order, buyer)["status"] == "HELD"
     timeline = request(client, "GET", f"{path}/timeline", buyer).json()
     assert sum(event["action"] == "refund.verified" for event in timeline) == 2
@@ -193,7 +194,7 @@ def exercise_dispute(client, order, buyer, seller, operator):
           "checked, operator re-delivery closes the queue item")
 
 
-def verify_manual_capacity_review(client, order, opening, sku, company, buyer, seller, operator, starts_at, duplicate):
+def verify_manual_capacity_review(client, order, opening, overlap, buyer, operator, duplicate):
     path = f"/orders/{order['id']}"
     total = Decimal(order["amount"])
     dispute = request(client, "POST", f"{path}/disputes", buyer, status=201, json={
@@ -221,7 +222,7 @@ def verify_manual_capacity_review(client, order, opening, sku, company, buyer, s
     }).json()
     assert closed["resolved_at"]
     queue(client, operator, cancelled, "OPEN_DISPUTE", present=False)
-    overlap_order(client, sku, company, buyer, seller, operator, starts_at, status=409)
+    archive_overlap(client, overlap, operator, status=409)
     manual = f"{refund}/capacity-review"
     disposition = upload(client, path, "DELIVERY", operator)
     opening_download = request(client, "GET", f"{path}/attachments/{opening['opening_attachment_id']}", operator)
@@ -234,7 +235,7 @@ def verify_manual_capacity_review(client, order, opening, sku, company, buyer, s
     assert done["capacity_review"] == "RESOLVED" and done["state"] == "PROCESSED"
     queue(client, operator, cancelled, "GPU_REFUND_REVIEW", present=False)
     assert reservation(client, order, buyer)["status"] == "PROVISIONED"
-    overlap_order(client, sku, company, buyer, seller, operator, starts_at, status=409)
+    archive_overlap(client, overlap, operator, status=409)
     verify_ledger(client, order, buyer, "CANCELLED", total, total, "REFUNDED")
     print(f"PASS closed refund {order['id']} with opened GPU: shared reference rejected; CNY {total} actual refund "
           "posted and evidenced manual review clears its task while overlapping capacity stays blocked")
@@ -276,18 +277,19 @@ def main():
         seller_company, seller = create_company(client, operator, "AIX-06 synthetic supplier")
         sku = product(client, seller_company, seller, operator, "COMPUTE")["id"]
         starts_at = datetime.now(UTC) + timedelta(hours=1)
-        booked = paid_compute(client, sku, buyer_company, buyer, seller, operator, starts_at)
         opened_at = starts_at + timedelta(hours=2)
+        # Create both competitors while the pool is free. Their archiving races with the paid orders below.
+        first = create_order(client, sku, buyer_company, buyer, seller, starts_at)
+        second = create_order(client, sku, buyer_company, buyer, seller, opened_at)
+        booked = paid_compute(client, sku, buyer_company, buyer, seller, operator, starts_at)
         opened = paid_compute(client, sku, buyer_company, buyer, seller, operator, opened_at)
-        used_reference = verify_partial_then_full(client, booked, opened, sku, buyer_company, buyer, seller,
-                                                  operator, starts_at)
+        used_reference = verify_partial_then_full(client, booked, opened, first, buyer, operator)
         opening, proof = open_gpu(client, opened, buyer, seller, operator)
         path = f"/orders/{opened['id']}"
         delivery(client, path, seller, proof)
         exercise_dispute(client, opened, buyer, seller, operator)
         delivery(client, path, seller, proof)
-        verify_manual_capacity_review(client, opened, opening, sku, buyer_company, buyer, seller, operator,
-                                      opened_at, used_reference)
+        verify_manual_capacity_review(client, opened, opening, second, buyer, operator, used_reference)
         verify_unresolved_usage(client, operator)
     print("AIX-06 after-sales regression: 5 passed, 0 failed, 0 skipped")
 

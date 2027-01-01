@@ -1,4 +1,4 @@
-import { msg, errorText, markup, setText, dateText, decimal, amount } from "./i18n.js";
+import { msg, errorText, markup, setText, dateText, dateRange, decimal, amount } from "./i18n.js";
 import { price, usageUnits } from "./pricing.js";
 
 export const capacityReviewReasons = {
@@ -141,9 +141,26 @@ export function pendingVerification(order) {
 
 export function orderStatus(order) {
   const state = order.state ?? order.order_state;
+  if (hasExpiredHold(order)) return msg("event.expired_reservation");
   if (state !== "PAYMENT_PENDING") return status(state);
-  if (pendingVerification(order)) return status("PENDING_VERIFICATION");
-  return hasExpiredHold(order) ? msg("event.expired_reservation") : msg("order.status.pending_payment");
+  return pendingVerification(order) ? status("PENDING_VERIFICATION") : msg("order.status.pending_payment");
+}
+
+// Update only the status text so open receipts, filters and disclosure controls stay in place.
+export function watchPaymentLabels(ctx, root) {
+  const watch = watchDeadlines(ctx);
+  return (items = [], label = orderStatus) => {
+    const nodes = root.querySelectorAll("[data-payment-label]");
+    const refresh = () => nodes.forEach((node, index) => {
+      const item = items[index];
+      const expired = hasExpiredHold(item);
+      node.toggleAttribute("data-payment-stop", expired);
+      const note = pendingVerification(item) ? ` ${status("PENDING_VERIFICATION")}` : "";
+      setText(node, expired ? msg("order.guide.expired") + note : label(item));
+    });
+    refresh();
+    watch(items.map(holdDeadline), refresh);
+  };
 }
 
 export const buyerName = (record) => record.buyer_account_type === "PERSONAL"
@@ -364,6 +381,10 @@ function usageContent(order, escape) {
     ${measured ? `<small>${msg("monitor.usage_updated", { time: date(usage.updated_at) })}</small>` : ""}`;
 }
 
+export function orderWindow(times) {
+  return times ? `<p data-service-period>${dateRange(times.start, times.end)}</p>` : "";
+}
+
 export function supplierOrderCard(order, escape, monitor = false) {
   const id = encodeURIComponent(order.id);
   return `<article class="record supplier-order" data-order-id="${escape(order.id)}">
@@ -374,6 +395,7 @@ export function supplierOrderCard(order, escape, monitor = false) {
     ${reservationWarning(order)}
     <p>${escape(order.product_name)} · ${escape(buyerName(order))}</p>
     <p class="row between"><strong>${escape(amount(order.amount, order.currency))}</strong><small>${date(order.created_at)}</small></p>
+    ${orderWindow(serviceTimes(order))}
     ${orderUsage(order, escape)}
     <div class="actions">
       <a class="secondary" href="#orders/${id}">${monitor && order.state === "FULFILLING" ? msg("monitor.manage") : msg("quote.order")}</a>

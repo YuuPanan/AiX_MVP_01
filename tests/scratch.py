@@ -1,10 +1,13 @@
-"""Test-only guards for the disposable databases used by both profiles."""
+"""Test-only safeguards for disposable databases and local Web clients."""
 
 import os
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
+
+# Retire idle connections before the local Uvicorn server closes them at five seconds.
+LOCAL_WEB_LIMITS = {"max_connections": 100, "max_keepalive_connections": 20, "keepalive_expiry": 2.0}
 
 
 def scratch_url(variable, database, role):

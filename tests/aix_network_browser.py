@@ -78,6 +78,59 @@ def script_recovery(page, out, width):
     print("PASS initial bundle failure and stalled route script, same buyer destination without writes", width)
 
 
+def hold_response(page, path, event):
+    # Delay a real result until the next link is pressed or its URL takes effect.
+    page.evaluate("""([path, event]) => {
+        const original = Response.prototype.json;
+        delete document.documentElement.dataset.qaReady;
+        Response.prototype.json = async function (...args) {
+            const result = await original.apply(this, args);
+            if (this.url.endsWith(path)) {
+                Response.prototype.json = original;
+                await new Promise(done => {
+                    addEventListener(event, done, {capture:true, once:true});
+                    document.documentElement.dataset.qaReady = event;
+                });
+            }
+            return result;
+        };
+    }""", [path, event])
+
+
+def leave_while_signing_in(page, entry, account, mobile):
+    for event in (("pointerdown",) if mobile else ("popstate", "keydown")):
+        page.goto(entry + "#login")
+        form = page.locator('form[data-auth="login"]')
+        for field, value in account.items():
+            form.locator(f"input[name={field}]").fill(value)
+        hold_response(page, "/auth/login", event)
+        form.locator('button[type="submit"]').click()
+        expect(page.locator("html")).to_have_attribute("data-qa-ready", event)
+        with page.expect_response("**/api/v1/auth/logout") as logout:
+            link = page.locator('.auth-switch a[href="#register"]')
+            if event == "keydown":
+                link.press("Enter")
+            elif mobile:
+                link.tap()
+            else:
+                link.click()
+        assert logout.value.status == 204
+        expect(page.locator('a[href="#register/buyer"]')).to_be_visible()
+
+
+def finish_save_during_navigation(page, submit, mobile):
+    for event in ("popstate", "pointerdown"):
+        hold_response(page, "/users/me/supplier-regions", event)
+        submit.click()
+        expect(page.locator("html")).to_have_attribute("data-qa-ready", event)
+        link = page.locator(NAV + ' a[href="#market"]')
+        link.tap() if mobile else link.click()
+        landed(page, "market")
+        page.locator('.workspace a[href="#profile"]').click()
+        page.locator("[data-preferences]").click()
+        expect(page.locator('form[data-regions] [value="SG"]')).to_be_checked()
+
+
 def run(client, browser, out):
     data = seed_market(client)
     base = str(client.base_url).rstrip("/") + "/"
@@ -96,6 +149,7 @@ def run(client, browser, out):
         errors, calls, held = [], [], []
         page.on("pageerror", lambda e: errors.append(str(e)))
         try:
+            leave_while_signing_in(page, entry, data.buyer_account, mobile)
             sign_in(page, entry, data.buyer_account, "buyer")
             if mobile:
                 page.locator("button[data-language]").click()
@@ -142,6 +196,7 @@ def run(client, browser, out):
             assert len(calls) == 6
             page.locator("[data-preferences]").click()
             expect(choice).to_be_checked()
+            finish_save_during_navigation(page, submit, mobile)
 
             page.route("**/auth/workspaces", lambda route: held.append(route), times=1)
             page.evaluate("window.qaShort = true")

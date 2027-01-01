@@ -1,6 +1,6 @@
 import { msg, decimal, amount, markup, dateText, errorText, setText } from "./i18n.js";
 
-import { region, restriction, selectedConditions } from "./regions.js";
+import { region, restriction, reviewLink, selectedConditions } from "./regions.js";
 import { rememberRental } from "./navigation.js";
 import { bindEstimate } from "./pricing.js";
 
@@ -173,17 +173,64 @@ export function estimateArgs(query) {
   return {};
 }
 
+async function offerFor(ctx, product, params, signal = ctx.viewSignal) {
+  const query = new URLSearchParams({market:product.market,ids:product.id,...params});
+  const required = selectedConditions(ctx, product.id).required_deployment_country;
+  if (required) query.set("required_deployment_country",required);
+  const {items} = await ctx.api("/market/offers?" + query, {
+    signal: AbortSignal.any?.([ctx.viewSignal, signal, AbortSignal.timeout(10000)]) ?? signal,
+  });
+  return items.find(p => p.id === product.id);
+}
+
+export function capacityText(available, requested) {
+  if (available == null) return msg("capacity.unknown");
+  const key = available < requested ? "capacity.short" : "capacity.enough";
+  return msg(key, { available: decimal(available), requested: decimal(requested) });
+}
+
+function watchCapacity(ctx, form, product) {
+  const { starts_at, duration_hours, gpu_count } = form.elements;
+  const estimate = form.querySelector(".figma-estimate");
+  markup(estimate, '<p data-capacity-preview role="status"></p>', "beforeend");
+  const output = estimate.querySelector("[data-capacity-preview]");
+  const group = form.closest("details");
+  let request, timer;
+  function cancel() {
+    clearTimeout(timer);
+    request?.abort();
+  }
+  function update() {
+    cancel();
+    output.textContent = "";
+    if (group && !group.open) return;
+    if (![starts_at, duration_hours, gpu_count].every(field => field.validity.valid)) return;
+    const start = new Date(starts_at.value);
+    if (!(start > Date.now())) return setText(output, msg("store.rental_future"));
+    const count = gpu_count.valueAsNumber;
+    const params = { starts_at: start.toISOString(), duration_hours: duration_hours.value };
+    setText(output, msg("common.loading"));
+    request = new AbortController();
+    const {signal} = request;
+    timer = setTimeout(async () => {
+      const offer = await offerFor(ctx, product, params, signal).catch(() => null);
+      if (!ctx.current() || signal.aborted) return;
+      const stock = offer?.available_gpus;
+      output.classList.toggle("notice", stock == null || stock < count);
+      setText(output, capacityText(stock, count));
+    }, 240);
+  }
+  for (const field of [starts_at, duration_hours, gpu_count]) field.addEventListener("input", update);
+  group?.addEventListener("toggle", update);
+  ctx.viewSignal.addEventListener("abort", cancel, { once: true });
+  update();
+}
+
 export async function detailFacts(ctx, product, panel, unit, offerForWindow) {
   const query = selectedConditions(ctx, product.id);
   const args = estimateArgs(query);
   const facts = panel.querySelector("[data-listing-facts]");
-  const offer = async params => {
-    const search = new URLSearchParams({market:product.market,ids:product.id,...params});
-    if (query.required_deployment_country) search.set("required_deployment_country",query.required_deployment_country);
-    const signal = AbortSignal.any?.([ctx.viewSignal, AbortSignal.timeout(10000)]) ?? ctx.viewSignal;
-    const {items} = await ctx.api("/market/offers?" + search, {signal});
-    return items.find(p => p.id === product.id);
-  };
+  const offer = params => offerFor(ctx, product, params);
   let item = offerForWindow, failed = false;
   if (!item && (product.market === "COMPUTE" || args.monthly_input != null)) {
     markup(facts, `<p class="loading" role="status">${msg("common.loading")}</p>`);
@@ -210,7 +257,7 @@ export async function detailFacts(ctx, product, panel, unit, offerForWindow) {
     const rfq = panel.querySelector("[data-rfq]");
     if (rfq) {
       useRentalWindow(ctx,rfq);
-      rfq.elements.duration_hours.dispatchEvent(new Event("input"));
+      rfq.elements.duration_hours.dispatchEvent(new Event("input", { bubbles: true }));
     }
     await detailFacts(ctx,product,panel,unit,latest);
     facts.querySelector("[data-product-tab=availability]").click();
@@ -225,14 +272,30 @@ export function inquiryBlock(ctx, product) {
     product.market !== "COMPUTE" || draft.unit !== product.unit || draft.supplier !== product.supplier_id ||
     (draft.gpu_model && draft.gpu_model !== product.specification?.gpu_model)
   )) return msg("error.product_changed");
-  return restriction(product) || ctx.purchaseBlocked;
+  return ctx.purchaseBlocked || restriction(product);
 }
 
-export function bindBlockedInquiry(ctx, panel, blocked) {
+export function bindBlockedInquiry(ctx, panel, blocked, product) {
   if (!blocked) return;
-  const explain = () => ctx.showPurchaseIssue(blocked);
-  panel.querySelector("[data-blocked-inquiry]").addEventListener("click", explain);
+  const button = panel.querySelector("[data-blocked-inquiry]");
+  const review = blocked === restriction(product) && reviewLink(product);
+  const origin = () => { ctx.marketSearch.regionReturn = "product/" + encodeURIComponent(product.id); };
+  markup(button.parentElement, `<p class="muted" data-first-contact-hint>${msg("vendor.contact_rule")} ${review || ""}</p>`, "beforebegin");
+  panel.querySelector("[data-review-path]")?.addEventListener("click", origin);
+  const explain = (contact = false) => {
+    const title = contact ? msg("vendor.contact") : msg("workspace.inquiry_failed");
+    const message = contact ? `${msg("vendor.first_item")} ${blocked}` : blocked;
+    if (!review || ctx.productBack.back.startsWith("#orders/")) {
+      return ctx.showPurchaseIssue(blocked, title);
+    }
+    ctx.showNotice(title, message, msg("region.next"), () => {
+      origin();
+      ctx.route("profile/regions");
+    });
+  };
+  button.addEventListener("click", () => explain());
   if (location.hash.endsWith("/quote")) explain();
+  return explain;
 }
 
 export function bindInquiry(ctx, form, product, scheduled) {
@@ -247,13 +310,21 @@ export function bindInquiry(ctx, form, product, scheduled) {
       form.elements.duration_hours.value = query.duration_hours ?? "";
     } else form.elements.quantity.value = draft.quantity;
   }
+  if (scheduled && query.reschedule) {
+    markup(form, `<p class="notice" data-reschedule-draft>${msg("capacity.draft")}</p>`, "afterbegin");
+    form.elements.gpu_count.value = query.gpu_count;
+    form.elements.duration_hours.value = query.duration_hours;
+    form.elements.starts_at.value = "";
+  }
   if (scheduled) useRentalWindow(ctx, form);
   bindEstimate(form, product, scheduled);
+  if (scheduled) watchCapacity(ctx, form, product);
   ctx.bind(form, async fields => {
     const body = { organization_id: ctx.organizationId, product_id: product.id, requirements: fields.requirements.trim() };
     if (scheduled) {
       const start = new Date(fields.starts_at);
       if (!Number.isFinite(start.getTime())) throw new Error(msg("rfq.invalid_start"));
+      if (start <= Date.now()) throw new Error(msg("store.rental_future"));
       body.compute_schedule = {
         gpu_count: Number(fields.gpu_count), starts_at: start.toISOString(), duration_hours: Number(fields.duration_hours),
       };

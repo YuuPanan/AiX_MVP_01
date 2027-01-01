@@ -1,7 +1,8 @@
 import { msg, errorText, markup, setText, decimal, amount } from "./i18n.js";
 import { glyph, marketIcon } from "./icons.js";
 import { bindStatusFilters, statusFilters } from "./supplier-ui.js";
-import { usageUnits } from "./pricing.js";
+import { fixedDigits, price, usageUnits } from "./pricing.js";
+import { rescheduleInquiry } from "./navigation.js";
 import { computeResources, hourMs, serviceProgress, watchServiceProgress } from "./order-resources.js";
 import {
   orderPages, readOrderUsage, purchaseList, purchaseBoard, purchaseSummary, modelUsage,
@@ -10,7 +11,7 @@ import {
 import {
   status, reservationLabels, timelineLabels, orderStates, date, short, orderDeadlines, orderLabel, buyerName, pair,
   capacityReviewReasons, usageLabels, reviewReasons, pager, records, sideNames, personalSides, followOrders,
-  supplierOrderCard, reservationWarning, watchOrderCards, watchDeadlines, holdDeadline, hasExpiredHold,
+  supplierOrderCard, orderWindow, reservationWarning, watchOrderCards, watchDeadlines, holdDeadline, hasExpiredHold,
   quoteBreakdown, usageRows, orderBadge, orderSteps, serviceTimes, servicePhase, checkOrderStatement, statementFields, input, currencyField, amountAttrs
 } from "./order-ui.js";
 
@@ -28,15 +29,6 @@ function currentOrder(ctx, order) {
 function servicePeriod(times) {
   if (!times) return "";
   return `<span>${msg("buyerorder.period")} · ${date(times.start)} – ${date(times.end)}</span>`;
-}
-
-function compactPeriod(times) {
-  if (!times) return "";
-  const day = value => new Date(value).toISOString().slice(0, 10);
-  const start = day(times.start), end = day(times.end);
-  const from = start.slice(0, 4) === end.slice(0, 4) ? 5 : 0;
-  const label = iso => iso.slice(from).replaceAll("-", ".");
-  return `<p title="${date(times.start)} – ${date(times.end)}">${label(start)} – ${label(end)} UTC</p>`;
 }
 
 function purchaseCard(order, escape, now) {
@@ -57,7 +49,7 @@ function purchaseCard(order, escape, now) {
     if (order.market === "TOKEN_API") {
       detail = `<div class="service-progress" data-quota>${msg("common.loading")}</div>`;
     } else {
-      detail = compactPeriod(times) + serviceProgress(order, times, true, now);
+      detail = serviceProgress(order, times, true, now);
     }
   } else if (payment || contract) {
     target = "overview";
@@ -84,6 +76,7 @@ function purchaseCard(order, escape, now) {
         ${orderBadge(order, escape, now)}</header>
       <p><span title="${escape(order.id)}">${escape(short(order.id))}</span><span class="sr-only">${escape(order.id)}</span>
         / ${escape(info.supplier_organization_name) || msg("common.not_provided")}${region && !completed ? ` / ${escape(region)}` : ""}</p>
+      ${orderWindow(times)}
       ${detail}
     </div>
     <div class="purchase-price"><strong>${total}</strong>
@@ -130,6 +123,7 @@ export async function renderOrders(ctx, id, target) {
       <h2>${ctx.escape(info.name)}</h2>
       <p>${orderBadge(order, ctx.escape)} · ${ctx.escape(amount(order.amount, order.currency))}</p>
       ${reservationWarning(order)}
+      ${orderWindow(serviceTimes(order))}
       ${buyerName(info) ? `<p class="muted">${msg("rfq.buyer", { name: buyerName(info) })}</p>` : ""}
       <p class="muted">${short(order.id)} · ${date(order.created_at)}</p>
       <div class="actions"><a class="secondary" href="#orders/${encodeURIComponent(order.id)}">${msg("quote.order")}</a>
@@ -168,6 +162,33 @@ const fileField = (title, required = true) => input("file", title,
   `<button type="button" class="secondary" data-clear-attachment hidden>${msg("common.clear_file")}</button>`;
 const timeAttrs = 'type="datetime-local" step="1" required';
 const confirmation = (value) => value ? msg("contract.confirmed_at", { time: date(value) }) : msg("quote.status.sent");
+
+function proofTime(value, earliest, message, wholeSeconds = false) {
+  const instant = Date.parse(value);
+  const start = Date.parse(earliest);
+  const minimum = wholeSeconds ? Math.floor(start / 1000) * 1000 : start;
+  if (!Number.isFinite(instant) || instant < minimum || instant > Date.now()) throw new Error(message);
+  return new Date(instant).toISOString();
+}
+
+function moneyCents(value) {
+  const text = price(value.trim());
+  if (!/^(?:\d{1,21}(?:\.\d{0,2})?|\.\d{1,2})$/.test(text)) return null;
+  return fixedDigits(text, 2);
+}
+
+function centsLabel(cents, currency) {
+  return amount(`${cents / 100n}.${String(cents % 100n).padStart(2, "0")}`, currency);
+}
+
+function refundError(value, remaining, currency) {
+  const requested = moneyCents(value);
+  if (requested == null || requested <= 0n) return msg("refund.invalid");
+  if (requested <= remaining) return "";
+  return msg("refund.excess", {
+    limit: centsLabel(remaining, currency), excess: centsLabel(requested - remaining, currency),
+  });
+}
 
 function creditText(credit) {
   return `${amount(credit.amount, credit.currency)} · ${credit.channel} · ${credit.external_reference}`;
@@ -326,7 +347,7 @@ async function renderOrder(ctx, id, target, slot) {
   const usePath = ctx.scoped(usagePath, { order_id: order.id, limit: 200 });
   const mayReadPayment = platform || buyer || finance;
   const [files, timeline, reservation, provision, receipts, usage, metering] = await Promise.all([
-    orderPages(ctx, `${orderPath}/attachments`),
+    orderPages(ctx, `${orderPath}/attachments`, { with_status: true }),
     orderHistory(ctx, orderPath, buyer),
     compute && order.compute_reservation ? ctx.api(`${computePath}/reservation`) : null,
     compute && !["CONTRACT_PENDING", "PAYMENT_PENDING", "PAID"].includes(order.state)
@@ -339,8 +360,13 @@ async function renderOrder(ctx, id, target, slot) {
   if ([reservation, provision, ...receipts, ...files, ...usage].some(row => row?.order_id != null && row.order_id !== id)) {
     throw new Error(msg("order.inconsistent"));
   }
-  const attachments = files.filter(({kind}) => verifyFunds || (kind !== "BANK_CREDIT" &&
-    (mayReadPayment || !["PAYMENT", "REFUND"].includes(kind))));
+  const contractFile = contract && files.find(item => item.kind === "CONTRACT" &&
+    item.reference === contract.evidence_ref && item.sha256 === contract.sha256);
+  const attachments = files.filter(item => {
+    if (item.kind === "CONTRACT") return operator || item === contractFile;
+    if (item.kind === "BANK_CREDIT") return verifyFunds;
+    return mayReadPayment || !["PAYMENT", "REFUND"].includes(item.kind);
+  });
   const activeReceipt = receipts.find((receipt) => receipt.state === "PENDING");
   // Suppliers can read the statement but not the buyer's payment receipts.
   const awaitingCredit = Boolean(activeReceipt) || order.statement.payment_status === "PENDING_VERIFICATION";
@@ -380,7 +406,6 @@ async function renderOrder(ctx, id, target, slot) {
   let reservationExpired = hasExpiredHold(summaryOrder);
   const paymentInstructions = !reservationExpired && mayReadPayment && contractConfirmed && !capacityReview && (!scheduledCompute ||
     (reservation && !["EXPIRED", "RELEASED"].includes(reservation.status))) ? contract.payment_instructions : null;
-  const contractFile = contract && attachments.find((attachment) => attachment.reference === contract.evidence_ref);
   const actionHandlers = [];
   const form = (fields, label, handler, variant = "primary") => {
     const index = actionHandlers.push(handler) - 1;
@@ -410,16 +435,34 @@ async function renderOrder(ctx, id, target, slot) {
   };
   const downloadAttachment = (attachment, label) => download(ctx.scoped(`${orderPath}/attachments/${encodeURIComponent(attachment.id)}`), attachment.filename, label);
 
+  const schedule = order.snapshot.compute_schedule;
+  const shortage = !contract && schedule && order.available_gpus != null && order.available_gpus < schedule.gpu_count;
   let actions = "";
   if (order.state === "CONTRACT_PENDING") {
-    if (!contract && operator) {
+    if (shortage) {
+      actions = `<p class="notice" data-archive-capacity>${msg("capacity.archive", {
+        available: decimal(order.available_gpus), requested: decimal(schedule.gpu_count),
+      })}</p>`;
+      if (buyer) actions += `<button class="secondary" type="button" data-reschedule>${msg("capacity.change")}</button>`;
+      if (operator) actions += `<button type="button" class="primary" disabled>${msg("contract.archive")}</button>`;
+    } else if (!contract && operator) {
       actions = `<p class="muted">${msg("contract.archive_hint")}</p>`;
+      const archive = change(`${orderPath}/contract`, async (fields, el) => {
+        const attachment = await upload(fields, el, "CONTRACT");
+        return { version: fields.version, payment_instructions: fields.payment_instructions,
+          evidence_ref: attachment.reference, sha256: attachment.sha256 };
+      }, msg("contract.archived"));
       actions += form(input("version", msg("contract.version"), "required maxlength=160") + textarea("payment_instructions", msg("contract.instructions")) + fileField(msg("contract.file")),
-        msg("contract.archive"), change(`${orderPath}/contract`, async (fields, el) => {
-          const attachment = await upload(fields, el, "CONTRACT");
-          return { version: fields.version, payment_instructions: fields.payment_instructions,
-            evidence_ref: attachment.reference, sha256: attachment.sha256 };
-        }, msg("contract.archived")));
+        msg("contract.archive"), async (fields, el) => {
+          try {
+            await archive(fields, el);
+          } catch (error) {
+            if (["error.capacity_short", "error.authorization_window", "error.start_time"].includes(error.code)) {
+              ctx.showNotice(msg("contract.not_archived"), msg("capacity.recheck"), msg("order.refresh"), ctx.refresh);
+            }
+            throw error;
+          }
+        });
     } else if (!contract) {
       actions = `<p class="muted">${msg("contract.waiting")}</p>`;
     } else {
@@ -449,7 +492,14 @@ async function renderOrder(ctx, id, target, slot) {
         input("amount", msg("payment.credit_amount"), amountAttrs) + currencyField(msg("payment.credit_currency")) + input("credited_at", msg("payment.credited_at"), timeAttrs) +
         fileField(msg("attachment.deposit")) + textarea("note", msg("payment.notes")), reservationExpired ? msg("payment.verify") : msg("payment.confirm"),
         change(reviewPath, async (fields, el) => {
-          const creditedAt = new Date(fields.credited_at).toISOString();
+          if (fields.currency !== activeReceipt.currency || moneyCents(fields.amount) !== fixedDigits(activeReceipt.amount, 2)) {
+            throw new Error(msg("error.payment_mismatch"));
+          }
+          if (fields.channel.trim().toLowerCase() !== activeReceipt.channel.toLowerCase() ||
+              fields.external_reference.trim() !== activeReceipt.external_reference) {
+            throw new Error(msg("error.deposit_mismatch"));
+          }
+          const creditedAt = proofTime(fields.credited_at, order.created_at, msg("error.deposit_time"));
           const proof = await upload(fields, el, "BANK_CREDIT");
           return { decision: "APPROVE", note: fields.note, bank_credit: { channel: fields.channel,
             external_reference: fields.external_reference, amount: fields.amount.trim(), currency: fields.currency,
@@ -782,9 +832,17 @@ async function renderOrder(ctx, id, target, slot) {
     afterSale.push(form(textarea("reason", msg("dispute.reason")) + `<p class="muted">${msg("dispute.hint")}</p>`, msg("dispute.open"),
       change(`${orderPath}/disputes`, (fields) => ({ reason: fields.reason }), msg("event.dispute_opened")), "secondary"));
   }
-  if ((buyer || finance) && order.payment && order.state !== "CANCELLED" && !pendingRefund) {
-    afterSale.push(form(input("amount", msg("refund.amount"), amountAttrs) + textarea("reason", msg("refund.reason")), msg("refund.request"),
-      change(`${orderPath}/refund-requests`, (fields) => ({ amount: fields.amount.trim(), reason: fields.reason }), msg("event.refund_requested")), "secondary"));
+  const bill = order.statement;
+  const remaining = fixedDigits(bill.verified_paid, 2) - fixedDigits(bill.verified_refunded, 2);
+  if ((buyer || finance) && order.payment && order.state !== "CANCELLED" && !pendingRefund && remaining > 0n) {
+    afterSale.push(form(input("amount", msg("refund.amount"), amountAttrs) +
+      `<p data-refund-limit role="status">${msg("refund.limit", { limit: centsLabel(remaining, bill.currency) })}</p>` +
+      textarea("reason", msg("refund.reason")), msg("refund.request"),
+      change(`${orderPath}/refund-requests`, fields => {
+        const error = refundError(fields.amount, remaining, bill.currency);
+        if (error) throw new Error(error);
+        return { amount: fields.amount.trim(), reason: fields.reason };
+      }, msg("event.refund_requested")), "secondary"));
   }
   for (const item of order.disputes) {
     const path = `${orderPath}/disputes/${encodeURIComponent(item.id)}`;
@@ -813,9 +871,15 @@ async function renderOrder(ctx, id, target, slot) {
       afterSale.push(form(input("external_reference", msg("refund.reference"), "required maxlength=160") +
         input("received_at", msg("refund.received_at"), timeAttrs) +
         input("amount", msg("refund.amount_paid"), amountAttrs) + currencyField(msg("refund.currency")) + fileField(msg("refund.proof")),
-        msg("refund.verify"), change(`${path}/confirm`, async (fields, el) => ({ external_reference: fields.external_reference.trim(),
-          received_at: new Date(fields.received_at).toISOString(), amount: fields.amount.trim(),
-          currency: fields.currency, evidence_ref: (await upload(fields, el, "REFUND")).reference }), msg("refund.verified"))));
+        msg("refund.verify"), change(`${path}/confirm`, async (fields, el) => {
+          if (fields.currency !== order.currency || moneyCents(fields.amount) !== fixedDigits(item.amount, 2)) {
+            throw new Error(msg("error.refund_mismatch"));
+          }
+          const paidAt = order.payment?.bank_credited_at ?? order.payment?.verified_at;
+          const receivedAt = proofTime(fields.received_at, paidAt, msg("error.refund_time"), true);
+          return { external_reference: fields.external_reference.trim(), received_at: receivedAt,
+            amount: fields.amount.trim(), currency: fields.currency, evidence_ref: (await upload(fields, el, "REFUND")).reference };
+        }, msg("refund.verified"))));
     }
     if (item.capacity_review === "PENDING") {
       afterSale.push(`<p class="notice">${msg("refund.manual_review")}</p>`);
@@ -849,7 +913,6 @@ async function renderOrder(ctx, id, target, slot) {
           msg("usage.confirmed_no_charge")), "secondary")}</div></details>`;
     }).join("") : "";
 
-  const bill = order.statement;
   const details = [
     [msg("message.buyer"), buyerName(order.snapshot)],
     [msg("message.supplier"), order.snapshot.supplier_organization_name], [msg("order.created"), date(order.created_at)],
@@ -900,6 +963,7 @@ async function renderOrder(ctx, id, target, slot) {
       return [msg("order.guide.expired"), "actions"];
     }
     if (state === "CONTRACT_PENDING") {
+      if (shortage) return [operator ? msg("capacity.recheck") : msg("error.capacity_short"), "actions"];
       if (!contract) return [msg("order.guide.archive"), operator ? "actions" : "history"];
       if (canConfirm) return [msg("order.guide.confirm"), "actions"];
       return [pendingParty ? msg("order.guide.pending_confirmation", { parties: pendingParty }) : msg("order.guide.confirmed"), "history"];
@@ -932,14 +996,26 @@ async function renderOrder(ctx, id, target, slot) {
     return [msg("order.guide.latest"), "history"];
   };
 
-  const statement = `<section class="record stack purchase-statement"><h2 data-step="bill" tabindex="-1">${supplier ? msg("nav.sales_billing") : msg("billing.statement")}</h2><dl>
+  const statement = `<section class="record stack purchase-statement"><h2 data-step="bill" tabindex="-1">${supplier ? msg("nav.sales_billing") : msg("billing.statement")}</h2>
+      ${reservationWarning(summaryOrder)}<dl>
       ${bill.buyer_title ? pair(msg("billing.buyer"), buyerName(order.snapshot) ?? bill.buyer_title, escape) : ""}
       ${statementFields(bill, escape, supplier)}</dl>
       ${bill.billed_images != null ? `<dl data-image-statement>${imageBillDetails(bill)}</dl>` : ""}
       ${download(ctx.scoped(`${orderPath}/statement.csv`), `aix-statement-${order.id}.csv`, msg("billing.download"))}</section>`;
-  const fileList = attachments.length ? `${attachments.map((item) => `<div class="attachment-row">
-      <div><strong>${escape(labelRef(item.kind))}</strong><span>${escape(item.filename)}</span></div>
-      ${downloadAttachment(item, provision?.opening_attachment_id === item.id ? msg("order.download_proof") : msg("order.download_file", { name: labelRef(item.kind) }))}</div>`).join("")}` : "";
+  const fileList = attachments.map(item => {
+    const draft = item.kind === "CONTRACT" && item !== contractFile;
+    const kind = labelRef(item.kind);
+    const name = draft ? msg("contract.unarchived")
+      : item.use_status === "UNLINKED" ? msg("attachment.unlinked", { kind })
+      : item.use_status === "REJECTED" ? msg("attachment.rejected")
+      : kind;
+    const review = item.use_status === "PENDING" ? status("PENDING_VERIFICATION")
+      : item.use_status === "APPROVED" ? msg("purchase.approved") : "";
+    const label = provision?.opening_attachment_id === item.id ? msg("order.download_proof") : msg("order.download_file", { name });
+    return `<div class="attachment-row" data-use-status="${escape(item.use_status ?? "")}">
+      <div><strong>${escape(name)}</strong>${review ? `<small> · ${review}</small>` : ""}<span>${escape(item.filename)}</span></div>
+      ${downloadAttachment(item, label)}</div>`;
+  }).join("");
   const events = timeline.map(event => {
     const note = event.action === "order.delivered" ? event.details?.summary :
       event.action === "COMPUTE_CAPACITY_REVIEW" ? capacityReviewReasons[event.details?.reason] : null;
@@ -974,6 +1050,7 @@ async function renderOrder(ctx, id, target, slot) {
     title="${msg("renewal.recipient")}">${msg("renewal.contact")}</a>` : "";
   const actionPanel = `<section class="record stack purchase-payment">
     <h2 data-step="actions" tabindex="-1">${actionTitle}</h2>
+    ${reservationWarning(summaryOrder)}
     ${actions || `<p class="muted">${msg("order.no_action")}</p>`}
     ${verified ? `<dl data-verification>${orderFacts(details.filter(([, , kind]) => kind === "verification"))}</dl>` : ""}</section>`;
   const renderResources = () => computeResources(ctx, order, provision, supportInCard ? contact : "");
@@ -1010,6 +1087,8 @@ async function renderOrder(ctx, id, target, slot) {
     ${body}
   </div>`);
   bindPurchaseFacts(panel);
+  panel.querySelector("[data-reschedule]")?.addEventListener("click", () =>
+    rescheduleInquiry(ctx, order.snapshot, "orders/" + encodeURIComponent(order.id)));
   if (!slot && compute && order.state === "FULFILLING") watchServiceProgress(ctx, panel);
   function bindRenewal() {
     panel.querySelector("[data-renew-order]")?.addEventListener("click", () => openRenewal(ctx, order, provision));
@@ -1050,6 +1129,7 @@ async function renderOrder(ctx, id, target, slot) {
     const watch = slot?.watch ?? watchDeadlines(ctx);
     watch([deadline], () => {
       reservationExpired = true;
+      for (const node of panel.querySelectorAll("[data-reservation-warning]")) node.hidden = false;
       for (const node of panel.querySelectorAll("[data-payment-instructions]")) node.remove();
       const pending = panel.querySelector("[data-credit-pending]");
       if (pending) setText(pending, msg("payment.capacity_submitted"));
@@ -1090,6 +1170,13 @@ async function renderOrder(ctx, id, target, slot) {
       if (el.elements.stream) el.elements.stream.checked = Boolean(previous.streamed);
     }
     const handler = actionHandlers[Number(el.dataset.orderAction)];
+    const limit = el.querySelector("[data-refund-limit]");
+    if (limit) el.elements.amount.addEventListener("input", event => {
+      const value = event.target.value.trim();
+      const error = value && refundError(value, remaining, bill.currency);
+      limit.classList.toggle("notice", Boolean(error));
+      setText(limit, error || msg("refund.limit", { limit: centsLabel(remaining, bill.currency) }));
+    });
     if (el.querySelector("[data-drop-receipt]")) {
       bindReceipt(el);
       ctx.bind(el, async (fields, form) => {

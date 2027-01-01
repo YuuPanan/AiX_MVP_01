@@ -194,7 +194,7 @@ def check(browser):
     page.route("http://127.0.0.1/", lambda route: route.fulfill(
         content_type="text/html", body='<main class="board-body"></main>'))
     for module in ("monitor.js", "orders.js", "purchase-orders.js", "order-ui.js", "order-resources.js", "product-ui.js", "pricing.js", "supplier-ui.js",
-                   "icons.js", "network.js", "storage.js", "i18n.js", "zh-CN.json", "en.json"):
+                   "icons.js", "navigation.js", "network.js", "storage.js", "i18n.js", "zh-CN.json", "en.json"):
         page.route(f"http://127.0.0.1/{module}", lambda route: route.fulfill(
             content_type="application/json" if route.request.url.endswith(".json") else "text/javascript",
             path=app / route.request.url.rsplit("/", 1)[-1]))

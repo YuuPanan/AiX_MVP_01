@@ -429,6 +429,8 @@ p:last-child { margin-bottom: 0; }
 }
 .rfq-query::backdrop { background: rgb(23 25 24 / 48%); }
 .rfq-query-actions { justify-content: flex-end; }
+[data-payment-stop] { color: #842e08; font-weight: 650; }
+[data-step="bill"], [data-step="actions"] { scroll-margin-block-start: 76px; }
 .notice, .form-error { padding: 9px 11px; background: #fff0e4; color: #752b12; overflow-wrap: anywhere; }
 .notice-filters { display: flex; gap: 6px; flex-wrap: wrap; }
 .notice-filter {
@@ -674,7 +676,8 @@ summary { cursor: pointer; font-weight: 650; min-height: 44px; padding-block: 10
 .startup-recovery { padding: 18px; max-width: 32rem; margin: auto; animation: startup-delay 5s step-end; }
 .startup-recovery button { gap: 8px; }
 @keyframes startup-delay { from { visibility: hidden; } to { visibility: visible; } }
-.sr-only {
+/* Keep a page-level status from moving controls when the main content is ready. */
+.sr-only, [data-page-loading]:not(:last-child) {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
 }

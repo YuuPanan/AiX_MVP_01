@@ -85,6 +85,9 @@ def main():
             search(422, **{k: v for k, v in args.items() if k != key})
         assert search(market="TOKEN_API", q=tag, api_type="IMAGE")["total"] == 0
         assert search(**dict(args, monthly_input=0, monthly_output=0))["items"][0]["monthly_estimate"] == "0.00"
+        for multiplier, expected in ((1, "0.0027"), (2, "0.0054"), (1000, "2.70")):
+            result = search(**dict(args, ids=ids[0], monthly_input=1000 * multiplier, monthly_output=2000 * multiplier))
+            assert result["items"][0]["monthly_estimate"] == expected
         assert search(**dict(args, offset=8)) == {"total": 4, "items": [], "unmapped": 0}
         search(422, **dict(args, monthly_input=10**15))
         path = f"/suppliers/{items[0]['supplier_id']}/products/{ids[0]}/market-info"
@@ -108,7 +111,9 @@ def main():
         assert all(order["snapshot"][k] == v for k, v in quote["snapshot"].items())
 
         for unit, incoming, outgoing, count, total in (
-            ("MILLION_TOKEN", "0.0025", "0.0025", 10**6, "0.01"),
+            ("MILLION_TOKEN", "0.0025", "0.0025", 10**6, "0.005"),
+            ("MILLION_TOKEN", "0.0025", "0.0225", 10**6, "0.03"),
+            ("MILLION_TOKEN", "0.000000000001", "0", 1, "0.000000000000000001"),
             ("MILLION_TOKEN", "0", "0", 10**6, "0.00"),
             ("MILLION_TOKEN", None, "0", 10**6, None),
             ("SINGLE_TOKEN", "0.000000000001", "0.000000000009", 10**15 - 1, "10000.00"),

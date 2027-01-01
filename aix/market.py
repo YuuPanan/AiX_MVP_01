@@ -1,6 +1,7 @@
 """Published offers and non-binding purchasing estimates. No order writes here."""
 
 from datetime import timedelta
+from decimal import Decimal
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
@@ -116,7 +117,9 @@ def offers(
     for product, cost, _ in data:
         item = Offer.model_validate(product)
         if cost is not None:
-            item.monthly_estimate = format(cost, ".2f")
+            item.monthly_estimate = (
+                format(cost, "f").rstrip("0") if 0 < cost < Decimal("0.01") else format(cost, ".2f")
+            )
         rows.append(item)
     if market == "COMPUTE":
         pools = capacity_snapshot(db, rows, starts_at, end, now)

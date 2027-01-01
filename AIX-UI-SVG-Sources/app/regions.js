@@ -17,13 +17,22 @@ const reasons = {
 };
 
 export function restriction(p) {
-  return p.eligibility?.can_inquire === false ? reasons[p.eligibility.code] : "";
+  const rule = p.eligibility;
+  if (rule?.can_inquire !== false) return "";
+  if (rule.review_target === "buyer") return msg("region.buyer_review");
+  if (rule.review_target === "product") return msg("region.product_review");
+  return reasons[rule.code] ?? msg("error.region_unknown");
+}
+
+export function reviewLink(p) {
+  if (!restriction(p) || p.eligibility.code === "market_paused") return "";
+  return `<a href="#profile/regions" data-review-path>${msg("region.next")}</a>`;
 }
 
 export function eligibilityNote(p) {
   const rule = p.eligibility;
   if (!rule) return "";
-  return `<small class="eligibility ${rule.can_inquire ? rule.code : "blocked"}">${reasons[rule.code]}</small>`;
+  return `<small class="eligibility ${rule.can_inquire ? rule.code : "blocked"}">${restriction(p) || reasons[rule.code]}</small>`;
 }
 
 export function selectedConditions(ctx, id) {
@@ -96,33 +105,36 @@ export function bindChoices(form, countries, policy = false) {
   return () => unset ? null : checked();
 }
 
-function currentPolicy(ctx, subject, policy) {
+function currentPolicy(ctx, subject, policy, product) {
   if (!policy) return "";
   if (subject !== ctx.organizationId) throw new Error(msg("error.workspace_changed"));
   const scope = codes => codes == null ? msg("review_area.unset") :
     codes.length ? codes.map(region).join(" · ") : msg("review_area.blocked");
-  return `<details data-current-policy>
+  return `<details data-current-policy${product ? " open" : ""}>
     <summary>${msg("region.policy")}</summary>
-    <p>${ctx.escape(ctx.organizationName)} · ${ctx.escape(subject)}</p>
+    <p>${ctx.escape(ctx.organizationName)} · ${msg("region.subject_id")} <code>${ctx.escape(subject)}</code></p>
+    ${product ? `<p>${msg("region.product_id")} <code>${ctx.escape(product)}</code></p>` : ""}
     <dl>
       <dt>${msg("review_area.buyer")}</dt><dd>${region(policy.buyer_country)}</dd>
       <dt>${msg("review_area.suppliers")}</dt><dd>${scope(policy.supplier_countries)}</dd>
       <dt>${msg("review_area.deployment")}</dt><dd>${scope(policy.deployment_countries)}</dd>
     </dl>
     <p class="muted">${msg("region.subject_help")}</p>
+    ${ctx.hasCompanies ? `<p><a href="#profile">${msg("region.identity")}</a></p>` : ""}
   </details>`;
 }
 
 export async function renderRegions(ctx) {
   const back = ctx.marketSearch.regionReturn ?? "profile";
+  const product = /^product\/([\da-f-]+)$/i.exec(back)?.[1];
   const {panel} = ctx.mount({loading:true, title:msg("region.title"), back:"#" + back});
   const {countries, choices, subject_id, policy} = await ctx.api("/users/me/supplier-regions");
   if (!ctx.current()) return;
   markup(panel, `<form class="region-editor" data-regions>
+    ${currentPolicy(ctx, subject_id, policy, product)}
     <p>${msg("region.hint")}</p>
     ${countryChoices(choices, countries)}
     <p class="muted">${msg("region.rules")}</p>
-    ${currentPolicy(ctx, subject_id, policy)}
     <button class="primary" type="submit">${msg("region.save")}</button>
   </form>`);
   const form = panel.querySelector("form");
